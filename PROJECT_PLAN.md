@@ -497,10 +497,12 @@ undo_last_change
 - HTML；
 - CSS；
 - 原生 JavaScript ESM；
+- 使用独立 `styles/` 与 `scripts/` 目录组织样式和脚本；
+- JavaScript 按职责拆分为 ESM 模块，通过 `import` / `export` 组合；入口在 HTML 中使用 `modulepreload` 预加载模块依赖；
 - 可选 JSDoc 与 `// @ts-check`；
 - 第一版不使用 React、Streamlit 或大型状态管理框架。
 
-建议模块：
+建议模块（供参考）：
 
 ```text
 frontend/
@@ -509,7 +511,7 @@ frontend/
 │  ├─ main.css
 │  ├─ controls.css
 │  └─ viewer.css
-└─ js/
+└─ scripts/
    ├─ main.js
    ├─ http.js
    ├─ socket.js
@@ -523,6 +525,8 @@ frontend/
 ```
 
 前端是响应式单页面应用。手机和电脑使用同一套页面，窄屏下折叠次要指标和历史面板。
+
+静态文件挂载到根路径，资源分别使用 `/styles/` 和 `/scripts/`；`/index.html` 以 HTTP 308 重定向到 `/`。API 和重定向路由先注册，根静态挂载最后注册。项目启动入口默认端口为 `6127`，需要调整监听地址、端口等运行选项时直接使用 Uvicorn 命令行。
 
 ### 14.3 复用边界
 
