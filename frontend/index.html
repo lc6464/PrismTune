@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<meta name="theme-color" content="#f6f8fa" media="(prefers-color-scheme: light)" />
+	<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)" />
+	<title>PrismTune</title>
+	<link rel="stylesheet" href="styles/main.css">
+	<link rel="modulepreload" href="scripts/main.js">
+	<link rel="modulepreload" href="scripts/panels.js">
+	<link rel="modulepreload" href="scripts/service-status.js">
+	<script type="module" src="scripts/main.js"></script>
+</head>
+
+<body>
+	<header>
+		<a href="/">PrismTune</a>
+		<p>未打开项目</p>
+		<p id="service-status" role="status" aria-live="polite" data-state="pending">正在检查 API</p>
+		<button type="button" disabled title="项目保存尚未接入">保存项目</button>
+	</header>
+	<nav aria-label="工作区面板">
+		<button type="button" data-panel="editor" aria-controls="editor" aria-pressed="true">预览</button>
+		<button type="button" data-panel="parameters" aria-controls="parameters" aria-pressed="false">参数</button>
+		<button type="button" data-panel="agent" aria-controls="agent" aria-pressed="false">Agent</button>
+		<button type="button" data-panel="files" aria-controls="files" aria-pressed="false">工程</button>
+	</nav>
+	<div class="workbench">
+		<aside id="files" aria-label="工程">
+			<header>
+				<h2>工程</h2>
+			</header>
+			<div class="panel-content">
+				<section aria-label="项目操作">
+					<h3>项目</h3>
+					<div class="file-actions">
+						<button type="button" disabled title="项目创建尚未接入">新建项目</button>
+						<button type="button" disabled title="项目读取尚未接入">打开项目</button>
+						<button type="button" disabled title="图像导入尚未接入">导入图片</button>
+						<button type="button" disabled title="图像导出尚未接入">导出图像</button>
+					</div>
+				</section>
+				<section aria-label="当前图片">
+					<h3>当前图片</h3>
+					<p>未载入图片</p>
+				</section>
+				<section aria-label="操作历史">
+					<h3>操作历史</h3>
+					<p>历史记录尚未接入</p>
+				</section>
+			</div>
+		</aside>
+		<main id="editor" class="is-active" aria-label="图像编辑工作区">
+			<section class="preview" aria-label="图像预览">
+				<header>
+					<h1 class="visually-hidden">图像预览</h1>
+					<div role="group" aria-label="预览模式">
+						<button type="button" disabled>原图</button>
+						<button type="button" disabled>结果</button>
+						<button type="button" disabled>对比</button>
+					</div>
+					<div role="group" aria-label="预览操作">
+						<button type="button" disabled>撤销</button>
+						<button type="button" disabled>重做</button>
+						<button type="button" disabled>适应窗口</button>
+					</div>
+				</header>
+				<div class="preview-stage">
+					<p>未载入图片</p>
+				</div>
+				<footer>图像导入与预览尚未接入</footer>
+			</section>
+			<section class="analysis" aria-label="确定性图像分析">
+				<header>
+					<h2>确定性图像分析</h2>
+					<span>尚未接入</span>
+				</header>
+				<div class="analysis-content">
+					<figure>
+						<figcaption>亮度直方图</figcaption>
+						<p>暂无分析结果</p>
+					</figure>
+					<dl>
+						<div>
+							<dt>平均亮度</dt>
+							<dd>—</dd>
+						</div>
+						<div>
+							<dt>亮度中位数</dt>
+							<dd>—</dd>
+						</div>
+						<div>
+							<dt>亮度动态范围 P5–P95</dt>
+							<dd>—</dd>
+						</div>
+						<div>
+							<dt>RMS 对比度</dt>
+							<dd>—</dd>
+						</div>
+						<div>
+							<dt>暗部裁剪</dt>
+							<dd>—</dd>
+						</div>
+						<div>
+							<dt>高光裁剪</dt>
+							<dd>—</dd>
+						</div>
+						<div>
+							<dt>RGB 通道均值</dt>
+							<dd>—</dd>
+						</div>
+						<div>
+							<dt>颜色饱和度均值</dt>
+							<dd>—</dd>
+						</div>
+					</dl>
+				</div>
+			</section>
+		</main>
+		<aside id="parameters" aria-label="全局参数">
+			<header>
+				<h2>全局参数</h2>
+				<button type="button" disabled>重算建议</button>
+			</header>
+			<div class="panel-content">
+				<p>图像处理与参数建议尚未接入</p>
+				<fieldset disabled>
+					<legend>亮度</legend>
+					<label>曝光补偿<input type="number" placeholder="未接入" /></label>
+					<label>Gamma<input type="number" placeholder="未接入" /></label>
+					<label>对比度<input type="number" placeholder="未接入" /></label>
+				</fieldset>
+				<fieldset disabled>
+					<legend>颜色</legend>
+					<label>白平衡 · R 增益<input type="number" placeholder="未接入" /></label>
+					<label>白平衡 · G 增益<input type="number" placeholder="未接入" /></label>
+					<label>白平衡 · B 增益<input type="number" placeholder="未接入" /></label>
+					<label>饱和度<input type="number" placeholder="未接入" /></label>
+				</fieldset>
+				<fieldset disabled>
+					<legend>细节</legend>
+					<label>降噪强度<input type="number" placeholder="未接入" /></label>
+					<label>锐化强度<input type="number" placeholder="未接入" /></label>
+				</fieldset>
+			</div>
+			<footer>
+				<button type="button" disabled>应用全部建议</button>
+				<button type="button" disabled>全部重置</button>
+			</footer>
+		</aside>
+		<aside id="agent" aria-label="Agent">
+			<header>
+				<h2>Agent</h2>
+				<span>尚未接入</span>
+			</header>
+			<div class="panel-content">
+				<p>暂无对话</p>
+			</div>
+			<form aria-label="Agent 对话">
+				<label>修图要求<textarea rows="3" placeholder="Agent 服务尚未接入" disabled></textarea></label>
+				<button type="submit" disabled>发送</button>
+			</form>
+		</aside>
+	</div>
+	<footer>
+		<span>未打开项目</span>
+		<span>PrismTune</span>
+	</footer>
+</body>
+
+</html>
