@@ -1,4 +1,4 @@
-/** 检查测试 API 的可达性，不代表图像处理或 Agent 服务已经就绪 */
+/** API 可达性检测，返回测试接口的就绪状态 */
 export async function checkServiceStatus() {
 	const response = await fetch("/api/hello");
 	if (!response.ok) {

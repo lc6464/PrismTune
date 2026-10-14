@@ -1,4 +1,4 @@
-/** 初始化窄屏工作区的面板切换，不修改项目状态 */
+/** 窄屏工作区面板切换的初始化方法 */
 export function initializePanels() {
 	const tabs = document.querySelectorAll("nav [data-panel]");
 	for (const tab of tabs) {
