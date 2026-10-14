@@ -7,7 +7,11 @@ name = "prismtune"
 version = "0.1.0"
 description = "基于确定性图像分析与视觉 Agent 的个性化全局图像增强系统"
 requires-python = ">=3.12"
-dependencies = ["fastapi>=0.143,<1.0", "uvicorn[standard]>=0.54,<1.0"]
+dependencies = [
+    "fastapi>=0.143,<1.0",
+    "uvicorn[standard]>=0.54,<1.0",
+    "pydantic>=2.14,<3",
+]
 
 [tool.setuptools.packages.find]
 include = ["prismtune*"]
