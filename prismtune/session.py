@@ -1,6 +1,9 @@
 """项目参数状态与同步提交逻辑"""
 
-from .models import ImageParameters, ParameterSnapshot, ParameterUpdate
+from .history import ParameterHistory
+from .models.parameters import ImageParameters
+from .models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
+from .models.snapshot import ParameterSnapshot
 
 
 class RevisionConflictError(ValueError):
@@ -15,10 +18,12 @@ class RevisionConflictError(ValueError):
 
 
 class ProjectSession:
-    """项目会话，负责参数状态的读取与提交"""
+    """项目会话，负责参数状态、历史与版本的统一提交"""
 
-    def __init__(self) -> None:
-        self._snapshot = ParameterSnapshot()
+    def __init__(self, history_limit: int = 100) -> None:
+        self._snapshot = ParameterSnapshot(
+            history=ParameterHistory(limit=history_limit)
+        )
 
     @property
     def snapshot(self) -> ParameterSnapshot:
@@ -32,22 +37,48 @@ class ProjectSession:
         """
         # 调用方负责授权，此处只校验数据有效性
         # 提交须在同一事件循环内同步完成，不能跨线程修改会话
-        # 补丁及其参数字典仍可修改，提交时必须重新校验
+        # frozen 仅冻结字段赋值，补丁字典仍可修改，提交时必须重新校验
         update = ParameterUpdate.model_validate(update.model_dump())
-        previous = self._snapshot
-        if update.expected_revision != previous.revision:
-            raise RevisionConflictError(update.expected_revision, previous.revision)
+        previous = self._get_snapshot_for_update(update.expected_revision)
 
         # model_copy(update=...) 不校验更新值，不能用于参数提交
         candidate = ImageParameters.model_validate(
             previous.current_parameters.model_dump() | update.parameters
         )
-        if candidate == previous.current_parameters:
-            return previous
+        history = previous.history.with_entry(candidate)
+        return self._submit_history(history)
 
+    def undo(self, request: RevisionRequest) -> ParameterSnapshot:
+        """撤销一项参数操作，返回当前状态快照"""
+        previous = self._get_snapshot_for_update(request.expected_revision)
+        return self._submit_history(previous.history.undo())
+
+    def redo(self, request: RevisionRequest) -> ParameterSnapshot:
+        """重做一项参数操作，返回当前状态快照"""
+        previous = self._get_snapshot_for_update(request.expected_revision)
+        return self._submit_history(previous.history.redo())
+
+    def restore(self, request: HistoryRestore) -> ParameterSnapshot:
+        """直接恢复指定历史项的参数与位置"""
+        previous = self._get_snapshot_for_update(request.expected_revision)
+        return self._submit_history(previous.history.restore(request.target_id))
+
+    def _get_snapshot_for_update(self, expected_revision: int) -> ParameterSnapshot:
+        """获取用于状态修改的当前快照，版本冲突时抛出异常"""
+        previous = self._snapshot
+        if expected_revision != previous.revision:
+            raise RevisionConflictError(expected_revision, previous.revision)
+        return previous
+
+    def _submit_history(self, history: ParameterHistory) -> ParameterSnapshot:
+        """一次性提交历史、当前参数与递增版本"""
+        previous = self._snapshot
+        if history is previous.history:
+            return previous
         self._snapshot = ParameterSnapshot(
             revision=previous.revision + 1,
-            current_parameters=candidate,
+            current_parameters=history.current.parameters,
             suggested_parameters=previous.suggested_parameters,
+            history=history,
         )
         return self._snapshot

@@ -1,0 +1,25 @@
+"""参数修改与历史恢复的请求模型"""
+
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class RevisionRequest(BaseModel):
+    """带有预期项目版本的状态修改请求"""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    expected_revision: int = Field(ge=0)
+
+
+class ParameterUpdate(RevisionRequest):
+    """参数更新补丁，需提供调用方读取状态时的版本，具体参数由完整模型校验"""
+
+    parameters: dict[str, float] = Field(min_length=1)
+
+
+class HistoryRestore(RevisionRequest):
+    """恢复指定历史状态的请求"""
+
+    target_id: UUID
