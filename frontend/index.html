@@ -10,15 +10,15 @@
 	<link rel="stylesheet" href="styles/main.css" />
 	<link rel="modulepreload" href="scripts/main.js" />
 	<link rel="modulepreload" href="scripts/panels.js" />
-	<link rel="modulepreload" href="scripts/service-status.js" />
+	<link rel="modulepreload" href="scripts/socket.js" />
 	<script type="module" src="scripts/main.js"></script>
 </head>
 
 <body>
 	<header>
-		<a href="/">PrismTune</a>
+		<a href="./">PrismTune</a>
 		<p>未打开项目</p>
-		<p id="service-status" role="status" aria-live="polite" data-state="pending">正在检查 API</p>
+		<p id="service-status" role="status" aria-live="polite" data-state="pending">正在连接服务</p>
 		<button type="button" disabled title="项目保存尚未接入">保存项目</button>
 	</header>
 	<nav aria-label="工作区面板">

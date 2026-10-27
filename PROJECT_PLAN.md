@@ -5,6 +5,8 @@
 > 日期：2026-10-01
 > 状态：用于选题确认、两人协作、后续编码 Agent 上下文与课程报告准备
 
+本文描述项目目标与大致设计；已实现的 HTTP / WebSocket 接口及字段见 [API 文档](API.md)，随代码变更同步维护。
+
 ## 1. 项目摘要
 
 本项目拟实现一个面向普通用户的、非破坏性的全局图像增强系统。
@@ -527,7 +529,7 @@ frontend/
 
 前端是响应式单页面应用。手机和电脑使用同一套页面，窄屏下折叠次要指标和历史面板。
 
-静态文件挂载到根路径，资源分别使用 `/styles/` 和 `/scripts/`；`/index.html` 以 HTTP 308 重定向到 `/`。API 和重定向路由先注册，根静态挂载最后注册。项目启动入口默认端口为 `6127`，需要调整监听地址、端口等运行选项时直接使用 Uvicorn 命令行。
+静态文件挂载到应用根路径，页面以相对 URL 引用 `styles/` 和 `scripts/`；`index.html` 以 HTTP 308 和 `Location: ./` 重定向到所在目录。首页链接与 WebSocket 地址同样基于页面所在目录解析，保留潜在的反代子目录前缀。API 和重定向路由先注册，根静态挂载最后注册。项目启动入口默认端口为 `6127`，需要调整监听地址、端口等运行选项时直接使用 Uvicorn 命令行。
 
 ### 14.3 复用边界
 
@@ -604,10 +606,10 @@ WebSocket 负责：
 - Agent 工具状态和取消；
 - 断线重连和快照恢复。
 
-建议只保留一个控制端点：
+只保留一个控制端点，与 HTTP 页面按协议区分，并在根静态挂载之前注册：
 
 ```text
-/ws
+/
 ```
 
 ## 16. WebSocket 保活与断线判定
@@ -622,17 +624,6 @@ WebSocket 负责：
 Ping interval: 5 秒
 Ping timeout:  10 秒
 ```
-
-应用只处理：
-
-- WebSocket 建立；
-- 正常业务消息；
-- WebSocketDisconnect；
-- 重连握手。
-
-业务包是否在最近 3 秒内发送，不在第一版中用于抑制协议 Ping。这样能够保持实现简单，并避免下探 ASGI 传输层。协议控制帧流量可以忽略不计。
-
-如果后续确认所用服务器实现支持“有业务流量时自动推迟 Ping”，可以直接采用其内置能力，但不得为此自行重写 WebSocket 传输层。
 
 ### 16.2 断线后的控制权恢复
 
@@ -662,13 +653,15 @@ resumeToken        控制权恢复凭证，保存于 sessionStorage
 
 ### 18.1 请求
 
+请求的 `payload` 为对象或 `null`，具体参数由业务方法定义。
+
 ```json
 {
   "type": "request",
   "id": "request-775b011f",
   "method": "parameters.set",
-  "expectedRevision": 27,
   "payload": {
+    "expected_revision": 27,
     "parameters": {
       "exposure": 0.35,
       "saturation": 0.92
@@ -682,10 +675,10 @@ resumeToken        控制权恢复凭证，保存于 sessionStorage
 ```json
 {
   "type": "response",
-  "id": "request-775b011f",
+  "request_id": "request-775b011f",
   "success": true,
-  "revision": 28,
   "payload": {
+    "revision": 28,
     "changedParameters": ["exposure", "saturation"]
   }
 }
@@ -697,32 +690,36 @@ resumeToken        控制权恢复凭证，保存于 sessionStorage
 {
   "type": "event",
   "event": "project.state.changed",
-  "revision": 28,
   "payload": {
+    "revision": 28,
     "source": "user",
     "changedFields": ["currentParameters", "currentMetrics"]
   }
 }
 ```
 
-### 18.4 错误
+### 18.4 失败与错误
+
+版本冲突、权限不足或方法参数不符合要求等可预期业务失败，返回 `response` 和 `success: false`：
 
 ```json
 {
-  "type": "error",
-  "id": "request-775b011f",
+  "type": "response",
+  "request_id": "request-775b011f",
   "success": false,
-  "error": {
-    "code": "REVISION_CONFLICT",
-    "message": "项目状态已经发生变化",
-    "currentRevision": 29
+  "code": "REVISION_CONFLICT",
+  "message": "项目状态已经发生变化",
+  "payload": {
+    "revision": 28
   }
 }
 ```
 
+非法 JSON、信封结构错误、未知方法等解析或分派错误使用 `"type": "error"`，通过 `request_id` 关联原请求，`code` 和 `message` 描述错误，`payload` 携带附加数据。无法关联请求时 `request_id` 为 `null`。
+
 ### 18.5 重连原则
 
-不实现永久消息重放。连接或重连成功后，服务器发送完整项目状态快照。客户端以快照覆盖本地镜像。
+连接或重连成功后，服务器发送完整项目状态快照。客户端以快照覆盖本地镜像。
 
 同步可靠性只依赖：
 

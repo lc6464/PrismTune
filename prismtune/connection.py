@@ -1,0 +1,62 @@
+"""客户端物理连接的响应与事件编码和发送"""
+
+from fastapi import WebSocket
+from pydantic import JsonValue
+
+from .models.socket import SocketError, SocketEvent, SocketFailure, SocketResponse
+
+
+class ClientConnection:
+    """单个客户端的物理连接，负责响应与主动事件的编码和发送"""
+
+    def __init__(self, websocket: WebSocket) -> None:
+        self.websocket = websocket
+
+    async def send(
+        self, message: SocketResponse | SocketFailure | SocketError | SocketEvent
+    ) -> None:
+        """编码并发送已构造的响应或事件消息"""
+        await self.websocket.send_json(message.model_dump(mode="json"))
+
+    async def send_event(
+        self, event: str, payload: dict[str, JsonValue] | None = None
+    ) -> None:
+        """发送指定名称的主动事件及数据载荷"""
+        message = SocketEvent(event=event, payload=payload)
+        await self.send(message)
+
+    async def send_response(
+        self, request_id: str, payload: dict[str, JsonValue] | None = None
+    ) -> None:
+        """发送与原请求关联的成功响应"""
+        response = SocketResponse(request_id=request_id, payload=payload)
+        await self.send(response)
+
+    async def send_failure(
+        self,
+        request_id: str,
+        code: str,
+        message: str,
+        payload: dict[str, JsonValue] | None = None,
+    ) -> None:
+        """发送已识别请求的业务失败结果及附加数据"""
+        response = SocketFailure(
+            request_id=request_id, code=code, message=message, payload=payload
+        )
+        await self.send(response)
+
+    async def send_error(
+        self,
+        request_id: str | None,
+        code: str,
+        message: str,
+        payload: dict[str, JsonValue] | None = None,
+    ) -> None:
+        """发送请求解析或分派阶段的协议错误"""
+        response = SocketError(
+            request_id=request_id,
+            code=code,
+            message=message,
+            payload=payload,
+        )
+        await self.send(response)
