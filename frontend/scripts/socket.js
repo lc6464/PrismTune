@@ -40,8 +40,8 @@ export class SocketConnection extends EventTarget {
 
 	constructor() {
 		super();
-		// 连接沿用页面的主机和端口，随页面协议选择 WS 或 WSS
-		this.#url = new URL("/", location.href);
+		// 连接沿用页面的 URL，清除查询参数和锚点，随页面协议选择 WS 或 WSS
+		this.#url = new URL("./", location.href);
 		this.#url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
 	}
 

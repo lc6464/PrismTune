@@ -23,7 +23,7 @@ def create_app() -> FastAPI:
     @app.get("/index.html", include_in_schema=False)
     async def redirect_index() -> RedirectResponse:
         """将首页文件地址统一到根路径"""
-        return RedirectResponse(url="/", status_code=308)
+        return RedirectResponse(url="./", status_code=308)
 
     @app.get("/api/hello", tags=["system"])
     async def hello():
