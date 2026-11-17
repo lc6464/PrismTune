@@ -4,7 +4,7 @@ import numpy as np
 
 from .validation import validate_image
 
-
+# 原来每个单元格保存三个颜色数字，现在每个单元格只保存一个亮度数字。
 # Rec.709 / sRGB 的常用 RGB 亮度权重。这里计算的是基于 RGB 通道的
 # weighted luminance approximation：输入遵循 PrismTune Image Core 的
 # [0, 1] RGB 约定，但暂时不进行完整的 sRGB linearization / gamma decoding。
