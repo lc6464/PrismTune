@@ -11,6 +11,9 @@ dependencies = [
     "fastapi>=0.143,<1.0",
     "uvicorn[standard]>=0.54,<1.0",
     "pydantic>=2.14,<3",
+    "numpy>=2.5.5,<3",
+    "numba>=0.68.1,<1",
+    "pillow>=13.0.0,<14",
 ]
 
 [tool.setuptools.packages.find]
