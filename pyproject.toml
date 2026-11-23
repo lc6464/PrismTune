@@ -14,6 +14,7 @@ dependencies = [
     "numpy>=2.5.5,<3",
     "numba>=0.68.1,<1",
     "pillow>=13.0.0,<14",
+    "colour-science>=0.4.7,<1",
 ]
 
 [tool.setuptools.packages.find]
