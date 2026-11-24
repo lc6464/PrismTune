@@ -152,7 +152,7 @@ def _filter_row(variant: str, image: np.ndarray) -> FilterComparisonRow:
 
 
 def create_texture_images(size: int = 256) -> dict[str, np.ndarray]:
-    """创建棋盘格、细条纹、平坦/纹理混合和大面积平滑渐变。"""
+    """创建棋盘格、细条纹、平坦与纹理混合图以及平滑渐变图"""
     indices = np.indices((size, size))
     checkerboard = (0.1 + 0.8 * (indices.sum(axis=0) % 2)).astype(np.float32)
     stripes = (0.1 + 0.8 * (indices[1] % 2)).astype(np.float32)

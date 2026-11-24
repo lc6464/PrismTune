@@ -114,7 +114,7 @@ def run_experiments(
 
 
 def save_rgb_image(image: np.ndarray, path: Path) -> None:
-    """将实验变体保存为 8-bit PNG；统计始终基于保存前数组。"""
+    """将实验变体量化并保存为 8-bit PNG"""
     from PIL import Image
 
     validate_image(image)
