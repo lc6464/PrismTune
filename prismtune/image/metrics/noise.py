@@ -11,6 +11,7 @@ import math
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
+from scipy import ndimage
 
 from ..core import srgb_to_luma
 
@@ -51,34 +52,24 @@ class NoiseMetrics(BaseModel):
     )
 
 
-def _cross_neighborhoods(array: np.ndarray) -> tuple[np.ndarray, ...]:
-    """获取镜像填充后的中心及四邻域视图"""
-    padded = np.pad(array, ((1, 1), (1, 1)), mode="reflect")
-    return (
-        padded[1:-1, 1:-1],
-        padded[:-2, 1:-1],
-        padded[2:, 1:-1],
-        padded[1:-1, :-2],
-        padded[1:-1, 2:],
-    )
-
-
 def _flat_mask(luma: np.ndarray) -> np.ndarray:
     """提取候选平坦区域，返回形状 (H-2, W-2) 的布尔掩码
 
     先对中心和四邻域取中值，再计算该中值图上相同十字邻域的范围。
     按固定阈值筛选局部范围较小的像素，并排除一像素边界。
     """
-    # 提取中心及四邻域，并堆叠为形状 (5, H, W) 的数组
-    cross = np.stack(_cross_neighborhoods(luma), axis=0)
+    # 定义中心和上下左右四邻域组成的十字采样范围
+    footprint = np.array(
+        [[False, True, False], [True, True, True], [False, True, False]],
+        dtype=bool,
+    )
 
     # 十字中值预滤波，降低随机噪声对结构判定的影响
-    prefiltered = np.median(cross, axis=0).astype(np.float32, copy=False)
+    prefiltered = ndimage.median_filter(luma, footprint=footprint, mode="mirror")
 
     # 计算预滤波图像的局部灰度跨度
-    structure_cross = _cross_neighborhoods(prefiltered)
-    local_max = np.maximum.reduce(structure_cross)
-    local_min = np.minimum.reduce(structure_cross)
+    local_max = ndimage.maximum_filter(prefiltered, footprint=footprint, mode="mirror")
+    local_min = ndimage.minimum_filter(prefiltered, footprint=footprint, mode="mirror")
     local_structure_range = local_max - local_min
 
     # 按跨度阈值筛选平坦像素，排除一像素边界

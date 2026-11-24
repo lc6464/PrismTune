@@ -2,6 +2,7 @@
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
+from scipy import ndimage
 
 from ..core import srgb_to_luma
 
@@ -28,40 +29,12 @@ class SharpnessMetrics(BaseModel):
 
 def _spatial_responses(luma: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """计算灰度图的 Sobel X/Y 响应和四邻域 Laplacian 响应"""
-    # 镜像填充使响应保持原图尺寸，长度为 1 的轴重复唯一像素
-    padded = np.pad(luma, ((1, 1), (1, 1)), mode="reflect")
-
-    # 获取 3x3 邻域切片
-    top_left = padded[:-2, :-2]
-    top = padded[:-2, 1:-1]
-    top_right = padded[:-2, 2:]
-    left = padded[1:-1, :-2]
-    center = padded[1:-1, 1:-1]
-    right = padded[1:-1, 2:]
-    bottom_left = padded[2:, :-2]
-    bottom = padded[2:, 1:-1]
-    bottom_right = padded[2:, 2:]
-
     # 计算列、行方向的 Sobel 响应，系数除以 8 进行归一化
-    gx = (
-        -top_left
-        + top_right
-        - np.float32(2.0) * left
-        + np.float32(2.0) * right
-        - bottom_left
-        + bottom_right
-    ) / np.float32(8.0)
-    gy = (
-        -top_left
-        - np.float32(2.0) * top
-        - top_right
-        + bottom_left
-        + np.float32(2.0) * bottom
-        + bottom_right
-    ) / np.float32(8.0)
+    gx = ndimage.sobel(luma, axis=1, mode="mirror") / np.float32(8.0)
+    gy = ndimage.sobel(luma, axis=0, mode="mirror") / np.float32(8.0)
 
     # 计算四邻域 Laplacian 响应
-    laplacian = top + left - np.float32(4.0) * center + right + bottom
+    laplacian = ndimage.laplace(luma, mode="mirror")
     return gx, gy, laplacian
 
 

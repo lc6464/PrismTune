@@ -9,6 +9,7 @@
 import math
 
 import numpy as np
+from scipy import ndimage
 
 from ..core.validation import validate_rgb_array
 
@@ -41,36 +42,6 @@ def gaussian_kernel_1d(sigma: float, radius: int | None = None) -> np.ndarray:
     return weights.astype(np.float32)
 
 
-def _convolve_axis(image: np.ndarray, kernel: np.ndarray, axis: int) -> np.ndarray:
-    """沿指定空间轴使用对称高斯核执行一维卷积
-
-    axis=1 表示水平方向，axis=0 表示垂直方向。
-    为每个核位置提取同尺寸窗口并加权累加，返回与输入独立的 float32 数组。
-    镜像填充配合归一化核，使常量输入在图像边界处仍保持原值。
-    """
-    # 根据核半径确定补边宽度，为边界像素提供完整的卷积窗口
-    radius = len(kernel) // 2
-    # 只在当前空间轴两端镜像填充，另一个空间轴和 RGB 通道保持原样
-    pad_width = (
-        ((0, 0), (radius, radius), (0, 0))
-        if axis == 1
-        else ((radius, radius), (0, 0), (0, 0))
-    )
-    padded = np.pad(image, pad_width, mode="reflect") if radius else image
-
-    # 逐个核位置提取整图窗口，累加该位置的加权贡献
-    result = np.zeros_like(image, dtype=np.float32)
-    for index, weight in enumerate(kernel):
-        # 将核位置映射到填充数组中的窗口起点
-        offset = index
-        if axis == 1:
-            window = padded[:, offset : offset + image.shape[1], :]
-        else:
-            window = padded[offset : offset + image.shape[0], :, :]
-        result += window * weight
-    return result
-
-
 def gaussian_blur(image: np.ndarray, sigma: float) -> np.ndarray:
     """通过水平和垂直卷积平滑 RGB 中间数组
 
@@ -83,6 +54,7 @@ def gaussian_blur(image: np.ndarray, sigma: float) -> np.ndarray:
 
     # 生成一维高斯核
     kernel = gaussian_kernel_1d(sigma)
-    # 利用高斯核的可分离性，先水平平滑，再垂直平滑
-    horizontal = _convolve_axis(image, kernel, axis=1)
-    return _convolve_axis(horizontal, kernel, axis=0)
+
+    # 利用高斯核的可分离性，先沿宽度平滑，再沿高度平滑，RGB 通道分别计算
+    horizontal = ndimage.convolve1d(image, kernel, axis=1, mode="mirror")
+    return ndimage.convolve1d(horizontal, kernel, axis=0, mode="mirror")
