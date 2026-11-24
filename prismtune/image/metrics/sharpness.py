@@ -1,21 +1,29 @@
 """基于 sRGB 加权灰度的梯度与 Laplacian 清晰度指标"""
 
-from dataclasses import dataclass
-
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..core import srgb_to_luma
 
 
-@dataclass(frozen=True)
-class SharpnessMetrics:
+class SharpnessMetrics(BaseModel):
     """sRGB 加权灰度的两项全局清晰度描述指标"""
 
-    luma_gradient_magnitude_mean: float
-    """sRGB 加权灰度的平均梯度幅值，Sobel X/Y 响应均除以 8"""
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+    )
 
-    luma_laplacian_variance: float
-    """sRGB 加权灰度的四邻域 Laplacian 响应总体方差"""
+    luma_gradient_magnitude_mean: float = Field(
+        ge=0.0,
+        description="sRGB 加权灰度的平均梯度幅值，Sobel X/Y 响应均除以 8",
+    )
+    luma_laplacian_variance: float = Field(
+        ge=0.0,
+        description="sRGB 加权灰度的四邻域 Laplacian 响应总体方差",
+    )
 
 
 def _spatial_responses(luma: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

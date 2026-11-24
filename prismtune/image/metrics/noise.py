@@ -8,9 +8,9 @@
 """
 
 import math
-from dataclasses import dataclass
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..core import srgb_to_luma
 
@@ -27,18 +27,28 @@ MAD_TO_GAUSSIAN_SIGMA = 1.4826
 LAPLACIAN_NOISE_GAIN = math.sqrt(20.0)
 
 
-@dataclass(frozen=True)
-class NoiseMetrics:
+class NoiseMetrics(BaseModel):
     """加权灰度噪声的估计结果与可用性状态"""
 
-    estimated_luma_noise_std: float | None
-    """sRGB 加权灰度噪声的估计标准差，估计不可用时为 None"""
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+    )
 
-    flat_region_ratio: float
-    """候选平坦像素占全图像素的比例"""
-
-    is_reliable: bool
-    """本次估计是否通过平坦样本数量、覆盖比例和异常残差比例检查"""
+    estimated_luma_noise_std: float | None = Field(
+        ge=0.0,
+        description="sRGB 加权灰度噪声的估计标准差，估计不可用时为 None",
+    )
+    flat_region_ratio: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="候选平坦像素占全图像素的比例",
+    )
+    is_reliable: bool = Field(
+        description="本次估计是否通过平坦样本数量、覆盖比例和异常残差比例检查",
+    )
 
 
 def _cross_neighborhoods(array: np.ndarray) -> tuple[np.ndarray, ...]:

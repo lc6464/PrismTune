@@ -1,21 +1,29 @@
 """基于 sRGB 加权灰度的全局对比度指标"""
 
-from dataclasses import dataclass
-
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..core import srgb_to_luma
 
 
-@dataclass(frozen=True)
-class ContrastMetrics:
+class ContrastMetrics(BaseModel):
     """sRGB 加权灰度的两项全局对比度测量结果"""
 
-    luma_std: float
-    """加权灰度的总体标准差，反映全图灰度分布的离散程度"""
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+    )
 
-    luma_percentile_span: float
-    """加权灰度第 95 与第 5 百分位数之差"""
+    luma_std: float = Field(
+        ge=0.0,
+        description="加权灰度的总体标准差，反映全图灰度分布的离散程度",
+    )
+    luma_percentile_span: float = Field(
+        ge=0.0,
+        description="加权灰度第 95 与第 5 百分位数之差",
+    )
 
 
 def compute_contrast_metrics(image: np.ndarray) -> ContrastMetrics:
