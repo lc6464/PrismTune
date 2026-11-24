@@ -7,7 +7,6 @@ import numpy as np
 
 from prismtune.image.algorithms import (
     bilateral_filter,
-    bilateral_filter_numba,
     gaussian_blur,
 )
 
@@ -18,12 +17,9 @@ def _naive_bilateral_reference(
     sigma_space: float,
     sigma_color: float,
 ) -> np.ndarray:
-    """用于测试的朴素 Bilateral Filter 参考实现。
+    """逐像素计算双边滤波公式的小图数值参考
 
-    该函数故意采用逐像素、逐邻域循环，
-    与正式实现的 NumPy 向量化路径不同。
-
-    它只用于小图测试，目标不是性能，而是作为独立的数值 oracle。
+    分别计算空间和颜色权重并归一化，供正式内核核对数值。
     """
     height, width, _ = image.shape
 
@@ -85,7 +81,7 @@ class BilateralFilterTests(unittest.TestCase):
     """验证 Bilateral Filter 的公式、接口和核心滤波性质。"""
 
     def test_matches_independent_naive_reference(self) -> None:
-        """正式向量化实现应与独立朴素实现逐像素一致。"""
+        """双边滤波结果与独立朴素实现逐像素一致"""
         image = np.array(
             [
                 [
@@ -400,7 +396,7 @@ class BilateralFilterTests(unittest.TestCase):
 
         self.assertLess(color_mixing_contrast, edge_preserving_contrast)
 
-    def test_both_paths_preserve_intermediate_values(self) -> None:
+    def test_preserves_intermediate_values(self) -> None:
         image = np.array(
             [[[-0.4, 0.2, 1.3], [-0.2, 0.6, 1.5], [-0.1, 0.4, 1.7]]],
             dtype=np.float32,
@@ -410,19 +406,18 @@ class BilateralFilterTests(unittest.TestCase):
             expected = _naive_bilateral_reference(
                 image, radius=radius, sigma_space=1.2, sigma_color=0.5
             )
-            for operation in (bilateral_filter, bilateral_filter_numba):
-                with self.subTest(operation=operation.__name__, radius=radius):
-                    actual = operation(
-                        image, radius=radius, sigma_space=1.2, sigma_color=0.5
-                    )
-                    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
-                    self.assertEqual(actual.dtype, np.float32)
-                    self.assertFalse(np.shares_memory(actual, image))
-                    self.assertLess(float(actual.min()), 0.0)
-                    self.assertGreater(float(actual.max()), 1.0)
+            with self.subTest(radius=radius):
+                actual = bilateral_filter(
+                    image, radius=radius, sigma_space=1.2, sigma_color=0.5
+                )
+                np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+                self.assertEqual(actual.dtype, np.float32)
+                self.assertFalse(np.shares_memory(actual, image))
+                self.assertLess(float(actual.min()), 0.0)
+                self.assertGreater(float(actual.max()), 1.0)
         np.testing.assert_array_equal(image, before)
 
-    def test_numba_handles_readonly_strided_input(self) -> None:
+    def test_handles_readonly_strided_input(self) -> None:
         image = np.random.default_rng(2026).random((7, 11, 3), dtype=np.float32)[
             ::2, 1::2
         ]
@@ -432,7 +427,7 @@ class BilateralFilterTests(unittest.TestCase):
             image, radius=3, sigma_space=1.2, sigma_color=0.3
         )
 
-        actual = bilateral_filter_numba(
+        actual = bilateral_filter(
             image, radius=3, sigma_space=1.2, sigma_color=0.3
         )
 

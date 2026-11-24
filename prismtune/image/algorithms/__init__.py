@@ -6,13 +6,12 @@
 所有调节关闭时也应执行该输出收尾；指标和保存入口继续使用严格图像校验。
 """
 
-from .bilateral import bilateral_filter, bilateral_filter_numba
+from .bilateral import bilateral_filter
 from .gaussian import gaussian_blur, gaussian_kernel_1d
 from .unsharp import unsharp_mask
 
 __all__ = [
     "bilateral_filter",
-    "bilateral_filter_numba",
     "gaussian_blur",
     "gaussian_kernel_1d",
     "unsharp_mask",

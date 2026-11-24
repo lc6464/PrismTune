@@ -4,8 +4,8 @@
 F(p) = sum(w_space(p, q) * w_color(p, q) * I(q)) / sum(w_space(p, q) * w_color(p, q))
 空间权重随像素距离增大而减小，颜色权重随 RGB 差异增大而减小，以减少跨边缘混合。
 
-NumPy 实现按邻域偏移遍历，每次同时处理整图；Numba 实现按行并行，逐像素遍历邻域。
-两条路径均处理有限的 RGB float32 中间数组，保留 [0, 1] 之外的值。
+Numba 内核按行并行，逐像素遍历邻域。
+处理有限的 RGB float32 中间数组，保留 [0, 1] 之外的值。
 最终裁剪由完整管线的输出边界承担。
 
 参考：https://en.wikipedia.org/wiki/Bilateral_filter
@@ -25,7 +25,7 @@ def bilateral_filter(
     sigma_space: float = 2.0,
     sigma_color: float = 0.1,
 ) -> np.ndarray:
-    """对 RGB 中间数组执行 NumPy 双边滤波
+    """对 RGB 中间数组执行双边滤波
 
     输入为有限的 (H, W, 3) float32 数组，允许数值超出 [0, 1]。
     radius 为像素邻域半径，sigma_space 为像素距离的标准差，
@@ -62,44 +62,24 @@ def bilateral_filter(
                 -0.5 * scaled_distance * scaled_distance
             )
 
-    # 获取图像尺寸，并为边界像素补齐空间邻域，保留 RGB 通道
-    height, width, _ = image.shape
+    # 沿空间轴镜像填充，为边界像素补齐邻域，保留 RGB 通道
     padded = np.pad(image, ((radius, radius), (radius, radius), (0, 0)), mode="reflect")
 
-    # 为各 RGB 通道的加权和及共同权重和准备累加器，使用 float64 累计
-    weighted_sum = np.zeros(image.shape, dtype=np.float64)
-    weight_sum = np.zeros((height, width), dtype=np.float64)
-
-    # 遍历邻域偏移，每次通过数组切片同时处理整张图像
-    for row_index in range(size):
-        for column_index in range(size):
-            # 提取与中心图像同尺寸的邻居数组，对应当前邻域偏移
-            neighbor = padded[
-                row_index : row_index + height, column_index : column_index + width
-            ]
-
-            # 计算邻居与中心像素的 RGB 差异，得到归一化颜色距离的平方
-            color_difference = np.subtract(neighbor, image, dtype=np.float64)
-            with np.errstate(over="ignore"):
-                scaled_difference = color_difference / sigma_color
-                distance_squared = np.sum(scaled_difference * scaled_difference, axis=2)
-
-            # 以颜色高斯权重乘空间权重，得到每个像素的联合权重
-            weight = spatial_weights[row_index, column_index] * np.exp(
-                -0.5 * distance_squared
-            )
-
-            # 同一像素的三个通道共用权重，分别累加加权颜色和权重和
-            weighted_sum += neighbor * weight[..., np.newaxis]
-            weight_sum += weight
-
-    # 按权重和归一化，转换为 float32 中间结果
-    output = weighted_sum / weight_sum[..., np.newaxis]
-    return output.astype(np.float32)
+    # 由并行内核计算独立的 float32 加权结果
+    return _bilateral_filter_kernel(
+        image,
+        padded,
+        spatial_weights,
+        float(sigma_color),
+    )
 
 
+# 基准对照 381c3a6：i7-13700H、内存 48GB、Numba 0.68.1、20 线程
+# radius=2、sigma_space=2、sigma_color=0.1，六类 float32 RGB 图像各测三轮
+# 768×1024 函数耗时中位数约 35 ms，原 NumPy 约 1189 ms，更大的图片差异更显著
+# 64×96 小图慢于原串行 JIT，存在并行调度开销
 @jit(nogil=True, cache=True, parallel=True)
-def _bilateral_filter_numba_kernel(
+def _bilateral_filter_kernel(
     image: np.ndarray,
     padded: np.ndarray,
     spatial_weights: np.ndarray,
@@ -162,51 +142,3 @@ def _bilateral_filter_numba_kernel(
             output[y, x, 2] = output_b
 
     return output
-
-
-def bilateral_filter_numba(
-    image: np.ndarray,
-    radius: int = 2,
-    sigma_space: float = 2.0,
-    sigma_color: float = 0.1,
-) -> np.ndarray:
-    """使用按行并行的 Numba 内核对 RGB 中间数组执行双边滤波
-
-    输入、参数及输出约定与 bilateral_filter 一致，保留越界中间值。
-    参数校验、空间权重生成和边界填充由本方法完成。
-    """
-    # 校验 RGB 中间数组
-    validate_rgb_array(image)
-
-    # 校验邻域半径和两类高斯尺度
-    if isinstance(radius, bool) or not isinstance(radius, int):
-        raise TypeError("radius 必须是非负整数")
-    if radius < 0:
-        raise ValueError("radius 不能小于 0")
-    for name, sigma in (("sigma_space", sigma_space), ("sigma_color", sigma_color)):
-        if isinstance(sigma, bool) or not isinstance(sigma, (int, float)):
-            raise TypeError(f"{name} 必须是有限正数")
-        if not math.isfinite(sigma) or sigma <= 0:
-            raise ValueError(f"{name} 必须大于 0 且为有限值")
-    if radius == 0:
-        return image.copy()
-
-    # 生成邻域空间高斯权重
-    size = 2 * radius + 1
-    spatial_weights = np.empty((size, size), dtype=np.float64)
-    for row_index, dy in enumerate(range(-radius, radius + 1)):
-        for column_index, dx in enumerate(range(-radius, radius + 1)):
-            scaled_distance = math.hypot(dy, dx) / sigma_space
-            spatial_weights[row_index, column_index] = math.exp(
-                -0.5 * scaled_distance * scaled_distance
-            )
-
-    # 沿空间轴镜像填充，保留 RGB 通道
-    padded = np.pad(image, ((radius, radius), (radius, radius), (0, 0)), mode="reflect")
-    # 由 JIT 内核计算加权结果
-    return _bilateral_filter_numba_kernel(
-        image,
-        padded,
-        spatial_weights,
-        float(sigma_color),
-    )
