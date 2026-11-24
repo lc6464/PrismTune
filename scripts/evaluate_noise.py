@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import math
-from pathlib import Path
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -15,9 +15,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from prismtune.image.algorithms import bilateral_filter
-from prismtune.image.core import validate_image
+from prismtune.image.core import validate_image, validate_rgb_array
 from prismtune.image.metrics import compute_noise_metrics, compute_sharpness_metrics
-
 
 RGB_NOISE_SIGMAS = (0.0, 0.01, 0.03, 0.05)
 RANDOM_SEED = 2026
@@ -124,9 +123,7 @@ def _known_noise_row(
     estimate = metrics.estimated_luma_noise_std
     absolute_error = None if estimate is None else abs(estimate - theoretical)
     relative_error = (
-        None
-        if estimate is None or theoretical == 0.0
-        else absolute_error / theoretical
+        None if estimate is None or theoretical == 0.0 else absolute_error / theoretical
     )
     return KnownNoiseRow(
         sigma_rgb=sigma_rgb,
@@ -161,9 +158,7 @@ def create_texture_images(size: int = 256) -> dict[str, np.ndarray]:
     stripes = (0.1 + 0.8 * (indices[1] % 2)).astype(np.float32)
     mixed = checkerboard.copy()
     mixed[:, : size // 2] = 0.5
-    gradient = np.tile(
-        np.linspace(0.1, 0.9, size, dtype=np.float32), (size, 1)
-    )
+    gradient = np.tile(np.linspace(0.1, 0.9, size, dtype=np.float32), (size, 1))
 
     return {
         name: np.repeat(values[..., np.newaxis], 3, axis=2).astype(np.float32)
@@ -205,10 +200,17 @@ def run_experiments(
         raise RuntimeError("Bilateral 实验所需的噪声变体未生成")
     # 比较去噪前后的灰度噪声估计及清晰度
     denoised = bilateral_filter(noisy_for_bilateral, **BILATERAL_PARAMETERS)
+    # 单算法实验在此生成最终图像：先校验有限性，再裁剪供统计和保存
+    # TODO(完整管线接入)：render_image 在所有调节后统一执行本段，包括调节全关闭时
+    # 本实验直接调用算法时保留；改为读取管线最终结果后，移除此处重复校验与裁剪
+    validate_rgb_array(denoised)
+    denoised = np.clip(denoised, 0.0, 1.0)
     generated["bilateral_denoised"] = denoised
     filter_rows = [
         _filter_row("Original", image),
-        _filter_row(f"Noisy sRGB sigma={BILATERAL_INPUT_SIGMA:.2f}", noisy_for_bilateral),
+        _filter_row(
+            f"Noisy sRGB sigma={BILATERAL_INPUT_SIGMA:.2f}", noisy_for_bilateral
+        ),
         _filter_row("Bilateral denoised", denoised),
     ]
 
@@ -249,7 +251,9 @@ def print_known_noise_table(rows: list[KnownNoiseRow]) -> None:
         f"{'Flat %':>10} {'Reliable':>9}"
     )
     for row in rows:
-        relative = "N/A" if row.relative_error is None else f"{100*row.relative_error:.6f}"
+        relative = (
+            "N/A" if row.relative_error is None else f"{100*row.relative_error:.6f}"
+        )
         print(
             f"{row.sigma_rgb:9.2f} {row.theoretical_luma_noise_std:16.10f} "
             f"{_number(row.estimated_luma_noise_std):>14} {_number(row.absolute_error):>12} "
@@ -293,7 +297,11 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if not args.image.is_file():
         raise FileNotFoundError(f"输入图片不存在或不是普通文件: {args.image}")
-    if args.output_dir is not None and args.output_dir.exists() and not args.output_dir.is_dir():
+    if (
+        args.output_dir is not None
+        and args.output_dir.exists()
+        and not args.output_dir.is_dir()
+    ):
         raise NotADirectoryError(f"输出路径不是目录: {args.output_dir}")
     if args.output_dir is not None:
         output_names = [

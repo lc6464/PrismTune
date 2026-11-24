@@ -78,7 +78,10 @@ class GaussianTests(unittest.TestCase):
             gaussian_kernel_1d(1.0, radius=-1)
 
         for radius in (True, False, 1.5, "2"):
-            with self.subTest(radius=radius), self.assertRaisesRegex(TypeError, "radius"):
+            with (
+                self.subTest(radius=radius),
+                self.assertRaisesRegex(TypeError, "radius"),
+            ):
                 gaussian_kernel_1d(1.0, radius=radius)  # type: ignore[arg-type]
 
     def test_blur_matches_independent_two_dimensional_reference(self) -> None:
@@ -121,11 +124,25 @@ class GaussianTests(unittest.TestCase):
         image = np.full((1, 2, 3), 0.5, dtype=np.float32)
         np.testing.assert_allclose(gaussian_blur(image, sigma=1.0), image, atol=1e-6)
 
-    def test_blur_reuses_image_validation(self) -> None:
+    def test_blur_preserves_intermediate_values(self) -> None:
+        image = np.array(
+            [[[-0.4, 0.2, 1.3], [-0.2, 0.6, 1.5], [-0.1, 0.4, 1.7]]],
+            dtype=np.float32,
+        )
+        expected = _naive_gaussian_reference(image, sigma=0.7)
+
+        actual = gaussian_blur(image, sigma=0.7)
+
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+        self.assertLess(float(actual.min()), 0.0)
+        self.assertGreater(float(actual.max()), 1.0)
+
+    def test_blur_reuses_array_validation(self) -> None:
         invalid_images = (
             np.zeros((2, 2), dtype=np.float32),
             np.zeros((2, 2, 3), dtype=np.float64),
-            np.full((2, 2, 3), 1.1, dtype=np.float32),
+            np.full((2, 2, 3), np.nan, dtype=np.float32),
+            np.full((2, 2, 3), np.inf, dtype=np.float32),
         )
 
         for image in invalid_images:

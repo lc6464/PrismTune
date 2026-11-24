@@ -1,10 +1,11 @@
 """在同一张 sRGB 图片上评估受控模糊和高斯噪声对清晰度指标的影响"""
+
 from __future__ import annotations
 
 import argparse
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-import sys
 
 import numpy as np
 
@@ -13,9 +14,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from prismtune.image.algorithms import gaussian_blur
-from prismtune.image.core import validate_image
+from prismtune.image.core import validate_image, validate_rgb_array
 from prismtune.image.metrics import compute_sharpness_metrics
-
 
 BLUR_SIGMAS = (0.5, 1.0, 2.0, 3.0)
 NOISE_SIGMAS = (0.0, 0.01, 0.03, 0.05)
@@ -92,6 +92,11 @@ def run_experiments(
     blur_rows = [calculate_row(image, "Original", 0.0)]
     for sigma in BLUR_SIGMAS:
         blurred = gaussian_blur(image, sigma)
+        # 单算法实验在此生成最终图像：先校验有限性，再裁剪供统计和保存
+        # TODO(完整管线接入)：render_image 在所有调节后统一执行本段，包括调节全关闭时
+        # 本实验直接调用算法时保留；改为读取管线最终结果后，移除此处重复校验与裁剪
+        validate_rgb_array(blurred)
+        blurred = np.clip(blurred, 0.0, 1.0)
         key = f"blur_sigma_{str(sigma).replace('.', '_')}"
         generated[key] = blurred
         blur_rows.append(calculate_row(blurred, "Gaussian blur", sigma))

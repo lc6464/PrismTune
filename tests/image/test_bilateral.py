@@ -5,7 +5,11 @@ import unittest
 
 import numpy as np
 
-from prismtune.image.algorithms import bilateral_filter, gaussian_blur
+from prismtune.image.algorithms import (
+    bilateral_filter,
+    bilateral_filter_numba,
+    gaussian_blur,
+)
 
 
 def _naive_bilateral_reference(
@@ -53,8 +57,7 @@ def _naive_bilateral_reference(
                     # 像素位置越远，空间权重越小。
                     spatial_distance_squared = dx * dx + dy * dy
                     spatial_weight = math.exp(
-                        -spatial_distance_squared
-                        / (2.0 * sigma_space * sigma_space)
+                        -spatial_distance_squared / (2.0 * sigma_space * sigma_space)
                     )
 
                     # Range Gaussian：
@@ -65,8 +68,7 @@ def _naive_bilateral_reference(
                     )
 
                     range_weight = math.exp(
-                        -color_distance_squared
-                        / (2.0 * sigma_color * sigma_color)
+                        -color_distance_squared / (2.0 * sigma_color * sigma_color)
                     )
 
                     weight = spatial_weight * range_weight
@@ -76,7 +78,7 @@ def _naive_bilateral_reference(
 
             output[y, x] = weighted_sum / weight_sum
 
-    return np.clip(output, 0.0, 1.0).astype(np.float32)
+    return output
 
 
 class BilateralFilterTests(unittest.TestCase):
@@ -186,9 +188,7 @@ class BilateralFilterTests(unittest.TestCase):
         image[::2, ::2, :] = 0.55
         image[1::2, 1::2, :] = 0.45
 
-        before_error = float(
-            np.mean(np.abs(image - 0.5))
-        )
+        before_error = float(np.mean(np.abs(image - 0.5)))
 
         output = bilateral_filter(
             image,
@@ -197,9 +197,7 @@ class BilateralFilterTests(unittest.TestCase):
             sigma_color=0.15,
         )
 
-        after_error = float(
-            np.mean(np.abs(output - 0.5))
-        )
+        after_error = float(np.mean(np.abs(output - 0.5)))
 
         self.assertLess(after_error, before_error)
 
@@ -226,15 +224,9 @@ class BilateralFilterTests(unittest.TestCase):
 
         row = image.shape[0] // 2
 
-        bilateral_edge_contrast = float(
-            bilateral[row, 6, 0]
-            - bilateral[row, 5, 0]
-        )
+        bilateral_edge_contrast = float(bilateral[row, 6, 0] - bilateral[row, 5, 0])
 
-        gaussian_edge_contrast = float(
-            gaussian[row, 6, 0]
-            - gaussian[row, 5, 0]
-        )
+        gaussian_edge_contrast = float(gaussian[row, 6, 0] - gaussian[row, 5, 0])
 
         original_edge_contrast = 0.60
 
@@ -280,7 +272,7 @@ class BilateralFilterTests(unittest.TestCase):
         )
 
     def test_preserves_output_contract_and_input_immutability(self) -> None:
-        """输出必须继续满足 Image Core 数据约定。"""
+        """标准范围输入的滤波结果保持数值范围，并与输入隔离"""
         image = np.random.default_rng(3).random(
             (6, 7, 3),
             dtype=np.float32,
@@ -298,9 +290,7 @@ class BilateralFilterTests(unittest.TestCase):
         self.assertEqual(output.dtype, np.float32)
         self.assertFalse(np.shares_memory(output, image))
 
-        self.assertTrue(
-            np.all((output >= 0.0) & (output <= 1.0))
-        )
+        self.assertTrue(np.all((output >= 0.0) & (output <= 1.0)))
 
         np.testing.assert_array_equal(image, before)
 
@@ -406,11 +396,31 @@ class BilateralFilterTests(unittest.TestCase):
         edge_preserving_contrast = float(
             edge_preserving[row, 4, 0] - edge_preserving[row, 3, 0]
         )
-        color_mixing_contrast = float(
-            color_mixing[row, 4, 0] - color_mixing[row, 3, 0]
-        )
+        color_mixing_contrast = float(color_mixing[row, 4, 0] - color_mixing[row, 3, 0])
 
         self.assertLess(color_mixing_contrast, edge_preserving_contrast)
+
+    def test_both_paths_preserve_intermediate_values(self) -> None:
+        image = np.array(
+            [[[-0.4, 0.2, 1.3], [-0.2, 0.6, 1.5], [-0.1, 0.4, 1.7]]],
+            dtype=np.float32,
+        )
+        before = image.copy()
+        for radius in (0, 2):
+            expected = _naive_bilateral_reference(
+                image, radius=radius, sigma_space=1.2, sigma_color=0.5
+            )
+            for operation in (bilateral_filter, bilateral_filter_numba):
+                with self.subTest(operation=operation.__name__, radius=radius):
+                    actual = operation(
+                        image, radius=radius, sigma_space=1.2, sigma_color=0.5
+                    )
+                    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+                    self.assertEqual(actual.dtype, np.float32)
+                    self.assertFalse(np.shares_memory(actual, image))
+                    self.assertLess(float(actual.min()), 0.0)
+                    self.assertGreater(float(actual.max()), 1.0)
+        np.testing.assert_array_equal(image, before)
 
     def test_rejects_invalid_image(self) -> None:
         """Bilateral 应复用 Image Core 的输入校验。"""
