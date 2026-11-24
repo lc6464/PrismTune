@@ -8,13 +8,14 @@ version = "0.1.0"
 description = "基于确定性图像分析与视觉 Agent 的个性化全局图像增强系统"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.143,<1.0",
-    "uvicorn[standard]>=0.54,<1.0",
-    "pydantic>=2.14,<3",
-    "numpy>=2.5.5,<3",
-    "numba>=0.68.1,<1",
-    "pillow>=13.0.0,<14",
     "colour-science>=0.4.7,<1",
+    "fastapi>=0.143,<1.0",
+    "numba>=0.68.1,<1",
+    "numpy>=2.5.5,<3",
+    "pillow>=13.0.0,<14",
+    "pydantic>=2.14,<3",
+    "scipy>=1.18.1,<2",
+    "uvicorn[standard]>=0.54,<1.0",
 ]
 
 [tool.setuptools.packages.find]

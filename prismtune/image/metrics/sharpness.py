@@ -1,37 +1,29 @@
-""" 基于公共亮度图的确定性清晰度指标。
-    该指标通过计算图像的梯度和拉普拉斯响应来评估图像的清晰度。
-    """
+"""基于 sRGB 加权灰度的梯度与 Laplacian 清晰度指标"""
 
 from dataclasses import dataclass
 
 import numpy as np
 
-# 将 RGB 三个通道转换为一张亮度图。
-from ..core import rgb_to_luminance
+from ..core import srgb_to_luma
 
 
-# frozen = True 表示对象创建之后，不能直接修改它的字段。
 @dataclass(frozen=True)
 class SharpnessMetrics:
-    """清晰度的两项原始测量结果，不包含经验评分或建议。"""
+    """sRGB 加权灰度的两项全局清晰度描述指标"""
 
-    mean_gradient_magnitude: float
-    laplacian_variance: float
+    luma_gradient_magnitude_mean: float
+    """sRGB 加权灰度的平均梯度幅值，Sobel X/Y 响应均除以 8"""
 
-# 接受一张二维的亮度图
-# 返回三个二维数组，分别是 Sobel X 响应、Sobel Y 响应和四邻域 Laplacian 响应。
-# gx：水平方向的梯度响应。（导数方向）
-# gy：垂直方向的梯度响应。
-# laplacian：拉普拉斯响应。
-def _spatial_responses(luminance: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """返回固定 3x3 Sobel X/Y 和四邻域 Laplacian 响应。"""
-    # reflect 对长度为 1 的轴重复唯一值，因此合法的小图仍会产生与输入
-    # 同尺寸的响应，并且常量图的响应为零。
-    # 使用镜像填充而不是零填充，避免边缘产生不自然的梯度。
-    padded = np.pad(luminance, ((1, 1), (1, 1)), mode="reflect")
+    luma_laplacian_variance: float
+    """sRGB 加权灰度的四邻域 Laplacian 响应总体方差"""
 
-    # 一次性取出整张图片所有像素对应位置的邻居。
-    # 使用NumPy 向量化的思想
+
+def _spatial_responses(luma: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """计算灰度图的 Sobel X/Y 响应和四邻域 Laplacian 响应"""
+    # 镜像填充使响应保持原图尺寸，长度为 1 的轴重复唯一像素
+    padded = np.pad(luma, ((1, 1), (1, 1)), mode="reflect")
+
+    # 获取 3x3 邻域切片
     top_left = padded[:-2, :-2]
     top = padded[:-2, 1:-1]
     top_right = padded[:-2, 2:]
@@ -42,12 +34,7 @@ def _spatial_responses(luminance: np.ndarray) -> tuple[np.ndarray, np.ndarray, n
     bottom = padded[2:, 1:-1]
     bottom_right = padded[2:, 2:]
 
-    # 计算 Sobel X、Sobel Y 和四邻域 Laplacian 响应。
-    # gx Sobel x 响应
-    # gy Sobel y 响应
-    # laplacian 四邻域 Laplacian 响应
-    # Sobel 算子是一个离散微分算子，用于计算图像的梯度。它通过卷积操作来检测图像中的边缘。Sobel 算子通常有两个方向：水平（Sobel X）和垂直（Sobel Y）。它们分别用于检测图像中水平和垂直方向的边缘
-    # gx = (-1 * top_left) + (0 * top) + (1 * top_right) + (-2 * left) + (0 * center) + (2 * right) + (-1 * bottom_left) + (0 * bottom) + (1 * bottom_right)
+    # 计算列、行方向的 Sobel 响应，系数除以 8 进行归一化
     gx = (
         -top_left
         + top_right
@@ -64,32 +51,29 @@ def _spatial_responses(luminance: np.ndarray) -> tuple[np.ndarray, np.ndarray, n
         + np.float32(2.0) * bottom
         + bottom_right
     ) / np.float32(8.0)
+
+    # 计算四邻域 Laplacian 响应
     laplacian = top + left - np.float32(4.0) * center + right + bottom
     return gx, gy, laplacian
 
-# 输入一张 RGB 图像，返回两个清晰度指标：平均梯度幅值和拉普拉斯方差。
-def compute_sharpness_metrics(image: np.ndarray) -> SharpnessMetrics:
-    """计算平均 Sobel 梯度幅值和四邻域 Laplacian 总体方差。
 
-    输入校验由公共 ``rgb_to_luminance`` 统一执行。空间响应保留正负值，
-    不裁剪、不取绝对值；统计阶段使用 float64 以减少累计舍入误差。
+def compute_sharpness_metrics(image: np.ndarray) -> SharpnessMetrics:
+    """计算 sRGB 加权灰度的平均梯度幅值和 Laplacian 方差
+
+    输入为 sRGB 编码图像，先转换为加权灰度，再统计空间响应。
+    指标受图像尺度和噪声影响，适合比较同图、同尺寸下的处理结果。
     """
-    # luminance 是将 RGB 图像转换为亮度图，得到一个二维数组
-    luminance = rgb_to_luminance(image)
-    # 获取三个空间响应
-    gx, gy, laplacian = _spatial_responses(luminance)
-    # 计算gradient_magnitude，使用 np.hypot 计算每个像素点的梯度幅值，即 sqrt(gx^2 + gy^2)
-    # 保持逐像素响应为 float32，避免为 gx、gy 和 laplacian 分别创建
-    # 全尺寸 float64 副本；只在归约阶段使用 float64 累计。
+    # 将 sRGB 编码图像转换为加权灰度图，并计算空间响应
+    luma = srgb_to_luma(image)
+    gx, gy, laplacian = _spatial_responses(luma)
+
+    # 计算每个像素的梯度幅值
     gradient_magnitude = np.hypot(gx, gy)
 
+    # 汇总平均梯度幅值和 Laplacian 方差，使用 float64 累计
     return SharpnessMetrics(
-        # 计算平均梯度幅值和拉普拉斯方差
-        mean_gradient_magnitude=float(
+        luma_gradient_magnitude_mean=float(
             np.mean(gradient_magnitude, dtype=np.float64)
         ),
-        # 计算拉普拉斯方差，使用 np.var 计算方差，ddof=0 表示使用总体方差
-        laplacian_variance=float(
-            np.var(laplacian, dtype=np.float64, ddof=0)
-        ),
+        luma_laplacian_variance=float(np.var(laplacian, dtype=np.float64, ddof=0)),
     )
