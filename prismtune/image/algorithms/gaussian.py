@@ -55,6 +55,8 @@ def gaussian_blur(image: np.ndarray, sigma: float) -> np.ndarray:
     # 生成一维高斯核
     kernel = gaussian_kernel_1d(sigma)
 
-    # 利用高斯核的可分离性，先沿宽度平滑，再沿高度平滑，RGB 通道分别计算
-    horizontal = ndimage.convolve1d(image, kernel, axis=1, mode="mirror")
-    return ndimage.convolve1d(horizontal, kernel, axis=0, mode="mirror")
+    # 沿宽度平滑到独立数组，RGB 通道分别计算
+    output = ndimage.convolve1d(image, kernel, axis=1, mode="mirror")
+
+    # 沿高度平滑并写回结果缓冲区，完成可分离卷积
+    return ndimage.convolve1d(output, kernel, axis=0, output=output, mode="mirror")

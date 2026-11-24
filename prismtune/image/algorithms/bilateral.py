@@ -4,7 +4,7 @@
 F(p) = sum(w_space(p, q) * w_color(p, q) * I(q)) / sum(w_space(p, q) * w_color(p, q))
 空间权重随像素距离增大而减小，颜色权重随 RGB 差异增大而减小，以减少跨边缘混合。
 
-NumPy 实现按邻域偏移遍历，每次同时处理整图；串行 Numba 实现逐像素遍历邻域。
+NumPy 实现按邻域偏移遍历，每次同时处理整图；Numba 实现按行并行，逐像素遍历邻域。
 两条路径均处理有限的 RGB float32 中间数组，保留 [0, 1] 之外的值。
 最终裁剪由完整管线的输出边界承担。
 
@@ -14,7 +14,7 @@ NumPy 实现按邻域偏移遍历，每次同时处理整图；串行 Numba 实�
 import math
 
 import numpy as np
-from numba import njit
+from numba import jit, prange
 
 from ..core.validation import validate_rgb_array
 
@@ -98,7 +98,7 @@ def bilateral_filter(
     return output.astype(np.float32)
 
 
-@njit
+@jit(nogil=True, cache=True, parallel=True)
 def _bilateral_filter_numba_kernel(
     image: np.ndarray,
     padded: np.ndarray,
@@ -108,15 +108,15 @@ def _bilateral_filter_numba_kernel(
     """逐像素计算双边加权结果，返回 float32 中间数组
 
     接收外层已校验的图像、镜像填充结果和空间权重。
-    外层两重循环定位中心像素，内层两重循环遍历其邻域，
-    累加颜色与空间联合权重后归一化，得到三个颜色通道的输出。
+    外层按行并行，每个像素独立累加其邻域的颜色与空间联合权重，
+    再归一化得到三个颜色通道的输出。像素内部按固定顺序使用 float64 累计。
     """
     height, width, _ = image.shape
     size = spatial_weights.shape[0]
     output = np.empty(image.shape, dtype=np.float32)
 
-    # 逐像素读取中心颜色，并初始化本像素的加权累加器
-    for y in range(height):
+    # 并行处理各行，每个像素使用独立的累加器并写入自己的输出位置
+    for y in prange(height):
         for x in range(width):
             center_r = np.float64(image[y, x, 0])
             center_g = np.float64(image[y, x, 1])
@@ -170,7 +170,7 @@ def bilateral_filter_numba(
     sigma_space: float = 2.0,
     sigma_color: float = 0.1,
 ) -> np.ndarray:
-    """使用串行 Numba 内核对 RGB 中间数组执行双边滤波
+    """使用按行并行的 Numba 内核对 RGB 中间数组执行双边滤波
 
     输入、参数及输出约定与 bilateral_filter 一致，保留越界中间值。
     参数校验、空间权重生成和边界填充由本方法完成。

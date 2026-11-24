@@ -35,10 +35,13 @@ def unsharp_mask(
     if amount == 0:
         return image.copy()
 
-    # 计算高斯低频结果，并提取高频细节
-    blurred = gaussian_blur(image, sigma)
-    detail = image - blurred
+    # 计算高斯低频结果，复用其独立缓冲区保存后续细节与增强结果
+    output = gaussian_blur(image, sigma)
+
+    # 从原图减去低频结果，提取高频细节
+    np.subtract(image, output, out=output)
 
     # 按强度叠加细节，返回保留中间数值范围的结果
-    output = image + amount * detail
-    return output.astype(np.float32, copy=False)
+    np.multiply(output, amount, out=output)
+    np.add(image, output, out=output)
+    return output

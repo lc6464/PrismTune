@@ -422,6 +422,25 @@ class BilateralFilterTests(unittest.TestCase):
                     self.assertGreater(float(actual.max()), 1.0)
         np.testing.assert_array_equal(image, before)
 
+    def test_numba_handles_readonly_strided_input(self) -> None:
+        image = np.random.default_rng(2026).random((7, 11, 3), dtype=np.float32)[
+            ::2, 1::2
+        ]
+        before = image.copy()
+        image.flags.writeable = False
+        expected = _naive_bilateral_reference(
+            image, radius=3, sigma_space=1.2, sigma_color=0.3
+        )
+
+        actual = bilateral_filter_numba(
+            image, radius=3, sigma_space=1.2, sigma_color=0.3
+        )
+
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+        np.testing.assert_array_equal(image, before)
+        self.assertEqual(actual.dtype, np.float32)
+        self.assertFalse(np.shares_memory(actual, image))
+
     def test_rejects_invalid_image(self) -> None:
         """Bilateral 应复用 Image Core 的输入校验。"""
         image = np.zeros(

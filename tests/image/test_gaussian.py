@@ -137,6 +137,21 @@ class GaussianTests(unittest.TestCase):
         self.assertLess(float(actual.min()), 0.0)
         self.assertGreater(float(actual.max()), 1.0)
 
+    def test_blur_handles_readonly_strided_input(self) -> None:
+        image = np.random.default_rng(2026).random((7, 11, 3), dtype=np.float32)[
+            ::2, 1::2
+        ]
+        before = image.copy()
+        image.flags.writeable = False
+        expected = _naive_gaussian_reference(image, sigma=0.7)
+
+        actual = gaussian_blur(image, sigma=0.7)
+
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+        np.testing.assert_array_equal(image, before)
+        self.assertEqual(actual.dtype, np.float32)
+        self.assertFalse(np.shares_memory(actual, image))
+
     def test_blur_reuses_array_validation(self) -> None:
         invalid_images = (
             np.zeros((2, 2), dtype=np.float32),
