@@ -34,9 +34,6 @@ def bilateral_filter(
     增大 sigma_color 会减弱颜色差异对像素混合的抑制。
     返回同尺寸的独立 float32 加权结果，保留中间数值范围。
     """
-    # 校验 RGB 中间数组
-    validate_rgb_array(image)
-
     # 校验邻域半径和两类高斯尺度
     if isinstance(radius, bool) or not isinstance(radius, int):
         raise TypeError("radius 必须是非负整数")
@@ -48,7 +45,8 @@ def bilateral_filter(
         if not math.isfinite(sigma) or sigma <= 0:
             raise ValueError(f"{name} 必须大于 0 且为有限值")
 
-    # 半径为零时邻域仅含中心像素，返回独立副本
+    # 校验 RGB 中间数组，半径为零时返回独立副本
+    validate_rgb_array(image)
     if radius == 0:
         return image.copy()
 

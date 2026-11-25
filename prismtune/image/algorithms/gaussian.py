@@ -53,11 +53,11 @@ def gaussian_blur(image: np.ndarray, sigma: float) -> np.ndarray:
     返回同尺寸的独立 float32 平滑结果，保留中间数值范围。
     最终图像的范围裁剪由调用方在完整处理链结束后执行。
     """
+    # 生成一维高斯核，同时校验高斯尺度
+    kernel = gaussian_kernel_1d(sigma)
+
     # 校验 RGB 中间数组的格式和数值有限性
     validate_rgb_array(image)
-
-    # 生成一维高斯核
-    kernel = gaussian_kernel_1d(sigma)
 
     # 沿宽度平滑到独立数组，RGB 通道分别计算
     output = ndimage.convolve1d(image, kernel, axis=1, mode="mirror")
