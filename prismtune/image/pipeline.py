@@ -5,40 +5,31 @@
 import numpy as np
 
 # 图像处理算法
-from .algorithms import bilateral_filter, bilateral_filter_numba, unsharp_mask
+from .algorithms import bilateral_filter, unsharp_mask
 
-# 图像输入校验
-from .core import validate_image
+# 图像校验（输入和输出共用）
+from .core import validate_image, validate_rgb_array
 
 # 定义渲染参数
 from .render_params import RenderParams
 
 
 def render_image(source: np.ndarray, params: RenderParams) -> np.ndarray:
-    """从不可变源图执行 Bilateral -> Unsharp 固定渲染流程。
+    """输入不可变源图和渲染参数，按固定顺序返回新的渲染结果。
 
-    所有阶段关闭时仍返回独立副本。每次调用都从 ``source`` 重新开始，
-    不缓存或复用先前渲染结果。
-    输入原始图片和参数，返回渲染后的图片。
+    执行顺序为 Bilateral 降噪，再 Unsharp Mask 锐化，参数无法改变顺序。
+    每次调用都从 ``source`` 重新开始，不缓存或复用先前结果；所有阶段关闭时
+    也返回独立副本。
     """
-    # 校验输入，检查一些图像参数
     validate_image(source)
     if not isinstance(params, RenderParams):
         raise TypeError("params 必须是 RenderParams")
 
-    # 复制图像，不直接在原图修改
+    # 各阶段可能返回新数组，但这里先复制一次，保证任何情况下都不改动 source
     result = source.copy()
 
-    # 根据参数决定是否执行 Bilateral 降噪
     if params.denoise.enabled:
-        # 根据参数选择使用 Numba 加速的双边滤波器或纯 NumPy 实现
-        denoise = (
-            bilateral_filter_numba
-            if params.denoise.use_numba
-            else bilateral_filter
-        )
-        # 执行降噪
-        result = denoise(
+        result = bilateral_filter(
             result,
             radius=params.denoise.radius,
             sigma_space=params.denoise.sigma_space,
@@ -53,6 +44,8 @@ def render_image(source: np.ndarray, params: RenderParams) -> np.ndarray:
             amount=params.sharpen.amount,
         )
 
-    # 校验输出图像，确保其仍然是有效的 RGB float32 图像
+    # 中间结果允许超出 [0, 1]；先检查有限性和布局，再统一裁剪
+    validate_rgb_array(result)
+    np.clip(result, 0.0, 1.0, out=result)
     validate_image(result)
     return result

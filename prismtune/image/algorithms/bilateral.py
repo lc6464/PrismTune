@@ -14,45 +14,30 @@ Numba 内核按行并行，逐像素遍历邻域。
 import math
 
 import numpy as np
-from numba import jit, prange
+from numba import njit, prange
 
 from ..core.validation import validate_rgb_array
 
 
-def bilateral_filter(
+def _validate_filter_arguments(
     image: np.ndarray,
-    radius: int = 2,
-    sigma_space: float = 2.0,
-    sigma_color: float = 0.1,
-) -> np.ndarray:
-    """对 RGB 中间数组执行双边滤波
-
-    输入为有限的 (H, W, 3) float32 数组，允许数值超出 [0, 1]。
-    radius 为像素邻域半径，sigma_space 为像素距离的标准差，
-    sigma_color 为 RGB 颜色距离的标准差。
-    邻域大小为 (2 * radius + 1) 的平方；增大 sigma_space 会扩大空间影响，
-    增大 sigma_color 会减弱颜色差异对像素混合的抑制。
-    返回同尺寸的独立 float32 加权结果，保留中间数值范围。
-    """
-    # 校验 RGB 中间数组
+    radius: int,
+    sigma_space: float,
+    sigma_color: float,
+) -> None:
     validate_rgb_array(image)
-
-    # 校验邻域半径和两类高斯尺度
     if isinstance(radius, bool) or not isinstance(radius, int):
         raise TypeError("radius 必须是非负整数")
     if radius < 0:
         raise ValueError("radius 不能小于 0")
     for name, sigma in (("sigma_space", sigma_space), ("sigma_color", sigma_color)):
         if isinstance(sigma, bool) or not isinstance(sigma, (int, float)):
-            raise TypeError(f"{name} 必须是有限正数")
+            raise TypeError(f"{name} 必须是数字")
         if not math.isfinite(sigma) or sigma <= 0:
             raise ValueError(f"{name} 必须大于 0 且为有限值")
 
-    # 半径为零时邻域仅含中心像素，返回独立副本
-    if radius == 0:
-        return image.copy()
 
-    # 预计算每个邻域偏移的空间高斯权重，供整图共用
+def _spatial_weights(radius: int, sigma_space: float) -> np.ndarray:
     size = 2 * radius + 1
     spatial_weights = np.empty((size, size), dtype=np.float64)
     for row_index, dy in enumerate(range(-radius, radius + 1)):
@@ -61,6 +46,29 @@ def bilateral_filter(
             spatial_weights[row_index, column_index] = math.exp(
                 -0.5 * scaled_distance * scaled_distance
             )
+    return spatial_weights
+
+
+def bilateral_filter(
+    image: np.ndarray,
+    radius: int = 2,
+    sigma_space: float = 2.0,
+    sigma_color: float = 0.1,
+) -> np.ndarray:
+    """对 RGB 中间数组执行手写 Numba 内核的双边滤波
+
+    输入为有限的 (H, W, 3) float32 数组，允许数值超出 [0, 1]。
+    radius 为像素邻域半径，sigma_space 为像素距离的标准差，
+    sigma_color 为 RGB 颜色距离的标准差。
+    邻域大小为 (2 * radius + 1) 的平方；增大 sigma_space 会扩大空间影响，
+    增大 sigma_color 会减弱颜色差异对像素混合的抑制。
+    返回同尺寸的独立 float32 加权结果，保留中间数值范围。
+    """
+    _validate_filter_arguments(image, radius, sigma_space, sigma_color)
+    if radius == 0:
+        return image.copy()
+
+    spatial_weights = _spatial_weights(radius, sigma_space)
 
     # 沿空间轴镜像填充，为边界像素补齐邻域，保留 RGB 通道
     padded = np.pad(image, ((radius, radius), (radius, radius), (0, 0)), mode="reflect")
@@ -74,11 +82,8 @@ def bilateral_filter(
     )
 
 
-# 基准对照 381c3a6：i7-13700H、内存 48GB、Numba 0.68.1、20 线程
-# radius=2、sigma_space=2、sigma_color=0.1，六类 float32 RGB 图像各测三轮
-# 768×1024 函数耗时中位数约 35 ms，原 NumPy 约 1189 ms，更大的图片差异更显著
-# 64×96 小图慢于原串行 JIT，存在并行调度开销
-@jit(nogil=True, cache=True, parallel=True)
+# 小图（如 64×96）上并行调度开销大于计算收益，因此大图才明显更快
+@njit(nogil=True, cache=True, parallel=True)
 def _bilateral_filter_kernel(
     image: np.ndarray,
     padded: np.ndarray,
@@ -111,9 +116,11 @@ def _bilateral_filter_kernel(
             # 遍历填充图像中对应的邻域，读取各邻居的 RGB 值
             for row_index in range(size):
                 for column_index in range(size):
-                    neighbor_r = np.float64(padded[y + row_index, x + column_index, 0])
-                    neighbor_g = np.float64(padded[y + row_index, x + column_index, 1])
-                    neighbor_b = np.float64(padded[y + row_index, x + column_index, 2])
+                    neighbor_y = y + row_index
+                    neighbor_x = x + column_index
+                    neighbor_r = np.float64(padded[neighbor_y, neighbor_x, 0])
+                    neighbor_g = np.float64(padded[neighbor_y, neighbor_x, 1])
+                    neighbor_b = np.float64(padded[neighbor_y, neighbor_x, 2])
 
                     # 计算归一化 RGB 距离，再转换为颜色高斯权重
                     scaled_r = (neighbor_r - center_r) / sigma_color

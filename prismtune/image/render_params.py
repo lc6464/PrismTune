@@ -5,49 +5,47 @@ from dataclasses import dataclass, field
 import math
 
 
-# 校验参数
 def _validate_bool(name: str, value: object) -> None:
     if not isinstance(value, bool):
         raise TypeError(f"{name} 必须是 bool")
 
-# 校验参数
+
 def _validate_radius(radius: object) -> None:
     if isinstance(radius, bool) or not isinstance(radius, int):
         raise TypeError("radius 必须是非负整数")
     if radius < 0:
         raise ValueError("radius 不能小于 0")
 
-# 校验参数
+
 def _validate_positive_number(name: str, value: object) -> None:
+    # bool 是 int 的子类，需要显式排除，否则 True 会被当作 1 通过校验
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} 必须是有限正数")
+        raise TypeError(f"{name} 必须是数字")
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} 必须大于 0 且为有限值")
 
-#校验参数
+
 def _validate_non_negative_number(name: str, value: object) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} 必须是有限非负数")
+        raise TypeError(f"{name} 必须是数字")
     if not math.isfinite(value) or value < 0:
         raise ValueError(f"{name} 必须大于或等于 0 且为有限值")
 
 
 @dataclass(frozen=True)
 class DenoiseParams:
-    """Bilateral 降噪参数；默认关闭并使用 NumPy 实现。"""
+    """Bilateral 降噪参数；默认关闭。"""
 
     enabled: bool = False
     radius: int = 2
     sigma_space: float = 2.0
     sigma_color: float = 0.1
-    use_numba: bool = False
 
     def __post_init__(self) -> None:
         _validate_bool("enabled", self.enabled)
         _validate_radius(self.radius)
         _validate_positive_number("sigma_space", self.sigma_space)
         _validate_positive_number("sigma_color", self.sigma_color)
-        _validate_bool("use_numba", self.use_numba)
 
 
 @dataclass(frozen=True)
@@ -58,7 +56,6 @@ class SharpenParams:
     sigma: float = 1.0
     amount: float = 0.5
 
-    # 自动调用
     def __post_init__(self) -> None:
         _validate_bool("enabled", self.enabled)
         _validate_positive_number("sigma", self.sigma)

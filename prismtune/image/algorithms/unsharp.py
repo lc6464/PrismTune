@@ -25,11 +25,11 @@ def unsharp_mask(
 
     # 校验高斯平滑尺度和细节增强倍率
     if isinstance(sigma, bool) or not isinstance(sigma, (int, float)):
-        raise TypeError("sigma 必须是有限正数")
+        raise TypeError("sigma 必须是数字")
     if not math.isfinite(sigma) or sigma <= 0:
         raise ValueError("sigma 必须大于 0 且为有限值")
     if isinstance(amount, bool) or not isinstance(amount, (int, float)):
-        raise TypeError("amount 必须是有限非负数")
+        raise TypeError("amount 必须是数字")
     if not math.isfinite(amount) or amount < 0:
         raise ValueError("amount 必须大于或等于 0 且为有限值")
     if amount == 0:
