@@ -1,23 +1,38 @@
-"""RGB 图像到统一亮度图的转换。"""
+"""sRGB 图像的加权灰度与线性相对亮度转换"""
 
 import numpy as np
+from colour import RGB_COLOURSPACES
+from colour.models import eotf_sRGB
 
 from .validation import validate_image
 
-# 原来每个单元格保存三个颜色数字，现在每个单元格只保存一个亮度数字。
-# Rec.709 / sRGB 的常用 RGB 亮度权重。这里计算的是基于 RGB 通道的
-# weighted luminance approximation：输入遵循 PrismTune Image Core 的
-# [0, 1] RGB 约定，但暂时不进行完整的 sRGB linearization / gamma decoding。
-# 如果后续需要更严格的物理亮度，再在此处统一升级，而不是由各指标
-# 分别定义不同的 RGB 权重或转换流程。（看完成程度的需要性）
-# Y=0.2126R+0.7152G+0.0722B
-_LUMINANCE_WEIGHTS = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+# 从线性 sRGB -> XYZ 矩阵取 Y 行，统一两种计算的通道权重
+_LUMINANCE_WEIGHTS = RGB_COLOURSPACES["sRGB"].matrix_RGB_to_XYZ[1].astype(np.float32)
 
 
-def rgb_to_luminance(image: np.ndarray) -> np.ndarray:
-    """将 Image Core RGB 图像转换为独立的 float32 亮度图。"""
+def srgb_to_luma(image: np.ndarray) -> np.ndarray:
+    """将 sRGB 编码图像转换为加权灰度图
+
+    输入为形状 (H, W, 3)、范围 [0, 1] 的 float32 sRGB 编码数组。
+    直接按 sRGB 亮度权重对编码后的通道值加权，
+    输出形状 (H, W)、范围 [0, 1] 的 float32 编码域灰度图。
+    """
     validate_image(image)
 
-    # np.matmul 在这里按最后一个 RGB 轴加权，结果形状为 (H, W)。
-    # float32 输入和权重确保公共亮度图继续使用 Image Core 的数值精度。
+    # 直接对 sRGB 编码通道加权，计算灰度图
     return np.matmul(image, _LUMINANCE_WEIGHTS)
+
+
+def srgb_to_luminance(image: np.ndarray) -> np.ndarray:
+    """将 sRGB 编码图像转换为线性相对亮度图
+
+    输入为形状 (H, W, 3)、范围 [0, 1] 的 float32 sRGB 编码数组。
+    先通过标准 sRGB 传递函数解码为线性 sRGB，再按亮度权重加权，
+    输出形状 (H, W)、范围 [0, 1] 的 float32 线性相对亮度图。
+    """
+    validate_image(image)
+
+    # 使用标准 sRGB 传递函数将输入解码为线性 sRGB
+    linear_rgb = eotf_sRGB(image)
+    # 对线性 sRGB 通道加权，计算线性相对亮度图
+    return np.matmul(linear_rgb, _LUMINANCE_WEIGHTS).astype(np.float32)

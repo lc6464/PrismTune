@@ -4,7 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class ImageParameters(BaseModel):
-    """已接入的参数定义，默认值为中性值"""
+    """图像调节参数，默认值为中性值"""
 
     model_config = ConfigDict(
         strict=True,

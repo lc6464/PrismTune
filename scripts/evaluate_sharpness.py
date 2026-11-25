@@ -1,11 +1,11 @@
-"""在同一张真实照片上执行受控模糊与 Gaussian 噪声实验。"""
-# 实验验证脚本
+"""在同一张 sRGB 图片上评估受控模糊和高斯噪声对清晰度指标的影响"""
+
 from __future__ import annotations
 
 import argparse
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-import sys
 
 import numpy as np
 
@@ -14,9 +14,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from prismtune.image.algorithms import gaussian_blur
-from prismtune.image.core import validate_image
+from prismtune.image.core import validate_image, validate_rgb_array
 from prismtune.image.metrics import compute_sharpness_metrics
-
 
 BLUR_SIGMAS = (0.5, 1.0, 2.0, 3.0)
 NOISE_SIGMAS = (0.0, 0.01, 0.03, 0.05)
@@ -25,14 +24,24 @@ RANDOM_SEED = 2026
 
 @dataclass(frozen=True)
 class ExperimentRow:
+    """受控模糊或噪声变体的参数与清晰度统计"""
+
     variant: str
     sigma: float
-    mean_gradient_magnitude: float
-    laplacian_variance: float
+    """当前实验的高斯标准差：模糊以像素计，噪声以 sRGB 编码通道值计"""
+
+    luma_gradient_magnitude_mean: float
+    """sRGB 加权灰度的平均梯度幅值，Sobel X/Y 响应均除以 8"""
+
+    luma_laplacian_variance: float
+    """sRGB 加权灰度的四邻域 Laplacian 响应总体方差"""
 
 
 def load_rgb_image(path: Path) -> np.ndarray:
-    """解码图片、校正 EXIF 方向，并返回 RGB float32 [0, 1] 数组。"""
+    """读取图片并校正 EXIF 方向，返回范围 [0, 1] 的 RGB float32 数组
+
+    读入的通道值按 sRGB 编码解释，用于清晰度实验。
+    """
     try:
         from PIL import Image, ImageOps, UnidentifiedImageError
     except ImportError as error:
@@ -55,36 +64,44 @@ def add_gaussian_noise(
     sigma: float,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """向每个 RGB 通道独立添加同尺度 Gaussian 噪声并裁剪。"""
+    """向 sRGB 编码通道独立叠加高斯噪声并裁剪到 [0, 1]"""
     validate_image(image)
     noise = rng.normal(0.0, sigma, size=image.shape).astype(np.float32)
     return np.clip(image + noise, 0.0, 1.0).astype(np.float32)
 
 
 def calculate_row(image: np.ndarray, variant: str, sigma: float) -> ExperimentRow:
+    """计算实验变体的 sRGB 加权灰度清晰度指标"""
     metrics = compute_sharpness_metrics(image)
     return ExperimentRow(
         variant=variant,
         sigma=sigma,
-        mean_gradient_magnitude=metrics.mean_gradient_magnitude,
-        laplacian_variance=metrics.laplacian_variance,
+        luma_gradient_magnitude_mean=metrics.luma_gradient_magnitude_mean,
+        luma_laplacian_variance=metrics.luma_laplacian_variance,
     )
 
 
 def run_experiments(
     image: np.ndarray,
 ) -> tuple[list[ExperimentRow], list[ExperimentRow], dict[str, np.ndarray]]:
-    """运行同源模糊与噪声实验，并返回统计行及生成图片。"""
+    """运行同源模糊与噪声实验，返回清晰度统计及生成图片"""
     validate_image(image)
     generated: dict[str, np.ndarray] = {}
 
+    # 比较原图与不同模糊程度的变体
     blur_rows = [calculate_row(image, "Original", 0.0)]
     for sigma in BLUR_SIGMAS:
         blurred = gaussian_blur(image, sigma)
+        # 单算法实验在此生成最终图像：先校验有限性，再裁剪供统计和保存
+        # TODO(完整管线接入)：render_image 在所有调节后统一执行本段，包括调节全关闭时
+        # 本实验直接调用算法时保留；改为读取管线最终结果后，移除此处重复校验与裁剪
+        validate_rgb_array(blurred)
+        blurred = np.clip(blurred, 0.0, 1.0)
         key = f"blur_sigma_{str(sigma).replace('.', '_')}"
         generated[key] = blurred
         blur_rows.append(calculate_row(blurred, "Gaussian blur", sigma))
 
+    # 比较叠加不同强度噪声后的清晰度统计
     rng = np.random.default_rng(RANDOM_SEED)
     noise_rows: list[ExperimentRow] = []
     for sigma in NOISE_SIGMAS:
@@ -97,7 +114,7 @@ def run_experiments(
 
 
 def save_rgb_image(image: np.ndarray, path: Path) -> None:
-    """将实验变体保存为 8-bit PNG；统计始终基于保存前数组。"""
+    """将实验变体量化并保存为 8-bit PNG"""
     from PIL import Image
 
     validate_image(image)
@@ -107,16 +124,17 @@ def save_rgb_image(image: np.ndarray, path: Path) -> None:
 
 
 def print_table(title: str, rows: list[ExperimentRow]) -> None:
+    """输出实验参数和加权灰度清晰度指标"""
     print(title)
     print(
         f"{'Variant':<18} {'Sigma':>7} "
-        f"{'Mean Gradient Magnitude':>25} {'Variance of Laplacian':>25}"
+        f"{'Mean luma gradient':>25} {'Luma Laplacian variance':>25}"
     )
     for row in rows:
         print(
             f"{row.variant:<18} {row.sigma:7.2f} "
-            f"{row.mean_gradient_magnitude:25.10f} "
-            f"{row.laplacian_variance:25.10f}"
+            f"{row.luma_gradient_magnitude_mean:25.10f} "
+            f"{row.luma_laplacian_variance:25.10f}"
         )
 
 

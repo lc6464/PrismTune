@@ -1,8 +1,9 @@
-"""测试 Contrast Metrics 实验脚本的数据处理和命令行行为。"""
+"""测试对比度实验脚本的数据处理和命令行行为"""
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -98,7 +99,7 @@ class ImageIoTests(unittest.TestCase):
             path = Path(temporary_directory) / "damaged.png"
             path.write_bytes(b"not a valid image")
 
-            with self.assertRaisesRegex(ValueError, str(path)) as context:
+            with self.assertRaisesRegex(ValueError, re.escape(str(path))) as context:
                 load_rgb_image(path)
 
         self.assertIsNotNone(context.exception.__cause__)
@@ -116,11 +117,11 @@ class StatisticsTests(unittest.TestCase):
         )
         metrics = compute_contrast_metrics(image)
 
-        self.assertAlmostEqual(statistics.mean_luminance, 0.5, delta=1e-7)
+        self.assertAlmostEqual(statistics.mean_luma, 0.5, delta=1e-7)
         self.assertAlmostEqual(statistics.p5, 0.0, delta=1e-7)
         self.assertAlmostEqual(statistics.p95, 1.0, delta=1e-7)
-        self.assertEqual(statistics.luminance_std, metrics.luminance_std)
-        self.assertEqual(statistics.percentile_range, metrics.percentile_range)
+        self.assertEqual(statistics.luma_std, metrics.luma_std)
+        self.assertEqual(statistics.luma_percentile_span, metrics.luma_percentile_span)
 
 
 class CommandLineTests(unittest.TestCase):
@@ -135,7 +136,7 @@ class CommandLineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             missing = Path(temporary_directory) / "missing.png"
 
-            with self.assertRaisesRegex(FileNotFoundError, str(missing)):
+            with self.assertRaisesRegex(FileNotFoundError, re.escape(str(missing))):
                 main(
                     [
                         "--low",
