@@ -1,4 +1,8 @@
-"""基于 Image Core 数据约定的确定性图像指标。"""
+"""确定性图像指标计算
+
+指标函数接收形状 (H, W, 3)、范围 [0, 1] 的 float32 sRGB 编码图像，
+返回冻结的指标结果模型。
+"""
 
 from .contrast import ContrastMetrics, compute_contrast_metrics
 from .noise import NoiseMetrics, compute_noise_metrics

@@ -1,36 +1,44 @@
-"""可解释的全局亮度对比度指标。"""
-
-from dataclasses import dataclass
+"""基于 sRGB 加权灰度的全局对比度指标"""
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 
-from ..core import rgb_to_luminance
+from ..core import srgb_to_luma
 
 
-@dataclass(frozen=True)
-class ContrastMetrics:
-    """全局对比度的原始测量结果，不包含经验评分或建议。"""
+class ContrastMetrics(BaseModel):
+    """sRGB 加权灰度的两项全局对比度测量结果"""
 
-    luminance_std: float
-    percentile_range: float
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+    )
+
+    luma_std: float = Field(
+        ge=0.0,
+        description="加权灰度的总体标准差，反映全图灰度分布的离散程度",
+    )
+    luma_percentile_span: float = Field(
+        ge=0.0,
+        description="加权灰度第 95 与第 5 百分位数之差",
+    )
 
 
 def compute_contrast_metrics(image: np.ndarray) -> ContrastMetrics:
-    """计算亮度标准差以及 P95-P5 主体亮度动态范围。
+    """计算 sRGB 加权灰度的标准差和 P95-P5 跨度"""
+    # 将 sRGB 编码图像转换为加权灰度图
+    luma = srgb_to_luma(image)
 
-    ``luminance_std`` 反映整张图亮度分布的整体离散程度；
-    ``percentile_range`` 反映主体亮度动态范围，并比 max-min 更不易受
-    极少量极亮或极暗像素影响。两者保留为独立原始指标，避免在缺少实验
-    依据时合成为任意权重的单一分数。
-    """
-    luminance = rgb_to_luminance(image)
+    # 统计全图灰度的标准差及第 5、95 百分位数
+    # 使用 float64 减少统计计算的舍入误差
+    luma_for_statistics = luma.astype(np.float64, copy=False)
+    luma_std = float(np.std(luma_for_statistics))
+    p5, p95 = np.percentile(luma_for_statistics, (5, 95))
 
-    # 亮度图的公共输出为 float32；统计阶段提升精度，避免累计舍入误差。
-    luminance_for_statistics = luminance.astype(np.float64, copy=False)
-    luminance_std = float(np.std(luminance_for_statistics))
-    p5, p95 = np.percentile(luminance_for_statistics, (5, 95))
-
+    # 汇总标准差和 P95-P5 灰度跨度
     return ContrastMetrics(
-        luminance_std=luminance_std,
-        percentile_range=float(p95 - p5),
+        luma_std=luma_std,
+        luma_percentile_span=float(p95 - p5),
     )

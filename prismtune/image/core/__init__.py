@@ -1,6 +1,11 @@
-"""图像核心数据约定与校验。统一数据，便于项目的处理。 """
+"""图像处理基础工具"""
 
-from .luminance import rgb_to_luminance
-from .validation import validate_image
+from .luminance import srgb_to_luma, srgb_to_luminance
+from .validation import validate_image, validate_rgb_array
 
-__all__ = ["rgb_to_luminance", "validate_image"]
+__all__ = [
+    "srgb_to_luma",
+    "srgb_to_luminance",
+    "validate_image",
+    "validate_rgb_array",
+]
