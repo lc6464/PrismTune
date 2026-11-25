@@ -8,9 +8,12 @@
 
 from .bilateral import bilateral_filter
 from .gaussian import gaussian_blur, gaussian_kernel_1d
+from .tone import adjust_exposure, adjust_gamma
 from .unsharp import unsharp_mask
 
 __all__ = [
+    "adjust_exposure",
+    "adjust_gamma",
     "bilateral_filter",
     "gaussian_blur",
     "gaussian_kernel_1d",
