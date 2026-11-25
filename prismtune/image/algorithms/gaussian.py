@@ -36,8 +36,12 @@ def gaussian_kernel_1d(sigma: float, radius: int | None = None) -> np.ndarray:
     # 生成从 -radius 到 radius 的对称采样位置，零点对应核中心
     positions = np.arange(-radius, radius + 1, dtype=np.float64)
 
-    # 按高斯公式计算权重，再归一化；以 float64 生成，输出统一为 float32
-    weights = np.exp(-(positions * positions) / (2.0 * sigma * sigma))
+    # 计算各采样位置的高斯权重，先按 sigma 缩放以避免 sigma 平方下溢
+    # 极小尺度下，远离中心的距离可溢出为无穷，其权重按 exp(-inf)=0 处理
+    with np.errstate(over="ignore", under="ignore"):
+        weights = np.exp(-0.5 * np.square(positions / sigma))
+
+    # 归一化权重，输出统一为 float32
     weights /= weights.sum()
     return weights.astype(np.float32)
 

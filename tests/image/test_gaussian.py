@@ -73,6 +73,32 @@ class GaussianTests(unittest.TestCase):
             with self.subTest(sigma=sigma), self.assertRaisesRegex(TypeError, "sigma"):
                 gaussian_kernel_1d(sigma)  # type: ignore[arg-type]
 
+    def test_tiny_sigma_produces_identity_kernel(self) -> None:
+        for sigma in (1e-160, 1e-200, math.ulp(0.0)):
+            for radius in (None, 0, 3):
+                with self.subTest(sigma=sigma, radius=radius):
+                    with np.errstate(all="raise"):
+                        kernel = gaussian_kernel_1d(sigma, radius)
+
+                    expected = np.zeros_like(kernel)
+                    expected[len(kernel) // 2] = 1.0
+                    self.assertEqual(kernel.dtype, np.float32)
+                    np.testing.assert_array_equal(kernel, expected)
+
+    def test_tiny_sigma_preserves_image_in_independent_result(self) -> None:
+        image = np.array(
+            [[[-0.25, 0.5, 1.25], [0.1, 0.3, 0.9]]], dtype=np.float32
+        )
+        before = image.copy()
+
+        with np.errstate(all="raise"):
+            actual = gaussian_blur(image, sigma=math.ulp(0.0))
+
+        np.testing.assert_array_equal(actual, before)
+        np.testing.assert_array_equal(image, before)
+        self.assertEqual(actual.dtype, np.float32)
+        self.assertFalse(np.shares_memory(actual, image))
+
     def test_kernel_rejects_invalid_radius(self) -> None:
         with self.assertRaisesRegex(ValueError, "radius"):
             gaussian_kernel_1d(1.0, radius=-1)
