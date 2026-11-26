@@ -191,6 +191,25 @@ class GaussianTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     gaussian_blur(image, sigma=1.0)
 
+    def test_matches_scipy_mirror_reference_including_tiny_axes(self) -> None:
+        from scipy import ndimage
+
+        rng = np.random.default_rng(0)
+        for shape in ((1, 7, 3), (5, 1, 3), (2, 3, 3), (9, 11, 3)):
+            image = rng.random(shape, dtype=np.float32)
+            with self.subTest(shape=shape):
+                kernel = gaussian_kernel_1d(1.5)
+                reference = ndimage.convolve1d(image, kernel, axis=1, mode="mirror")
+                reference = ndimage.convolve1d(
+                    reference, kernel, axis=0, mode="mirror"
+                )
+                np.testing.assert_allclose(
+                    gaussian_blur(image, sigma=1.5),
+                    reference,
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
