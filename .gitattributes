@@ -1,0 +1,24 @@
+# Normalize text files and use LF across platforms.
+* text=auto eol=lf
+
+# Windows scripts.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary images.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.bmp binary
+*.ico binary
+*.tif binary
+*.tiff binary
+
+# Color profiles.
+*.icc binary
+*.icm binary
+
+# Binary documents and archives.
+*.pdf binary
+*.zip binary
