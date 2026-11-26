@@ -221,3 +221,6 @@ __marimo__/
 
 # Visual Studio Code workspace settings
 .vscode/
+
+# Claude Code local settings
+.claude/settings.local.json
