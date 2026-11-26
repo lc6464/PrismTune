@@ -20,9 +20,6 @@ def unsharp_mask(
     返回同尺寸的独立 float32 结果，保留锐化产生的负值和高光越界值。
     完整管线应在全部处理结束后校验有限性并裁剪，再计算指标和编码。
     """
-    # 校验 RGB 中间数组
-    validate_rgb_array(image)
-
     # 校验高斯平滑尺度和细节增强倍率
     if isinstance(sigma, bool) or not isinstance(sigma, (int, float)):
         raise TypeError("sigma 必须是数字")
@@ -32,6 +29,9 @@ def unsharp_mask(
         raise TypeError("amount 必须是数字")
     if not math.isfinite(amount) or amount < 0:
         raise ValueError("amount 必须大于或等于 0 且为有限值")
+
+    # 校验 RGB 中间数组，中性强度返回独立副本
+    validate_rgb_array(image)
     if amount == 0:
         return image.copy()
 

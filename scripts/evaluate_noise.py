@@ -98,11 +98,14 @@ def add_scaled_noise(
     sigma_rgb: float,
 ) -> tuple[np.ndarray, float]:
     """在 sRGB 编码通道上叠加缩放后的高斯噪声，返回图像及像素裁剪比例"""
-    validate_image(image)
+    # 校验噪声标准差
     if isinstance(sigma_rgb, bool) or not isinstance(sigma_rgb, (int, float)):
         raise TypeError("sigma_rgb 必须是有限非负数")
     if not math.isfinite(sigma_rgb) or sigma_rgb < 0.0:
         raise ValueError("sigma_rgb 必须大于或等于 0 且为有限值")
+
+    # 校验图像与噪声场的格式
+    validate_image(image)
     if base_noise.shape != image.shape or base_noise.dtype != np.float32:
         raise ValueError("base_noise 必须与 image 同 shape 且 dtype 为 float32")
     unbounded = image + np.float32(sigma_rgb) * base_noise

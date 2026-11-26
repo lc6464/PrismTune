@@ -14,4 +14,12 @@ class ImageParameters(BaseModel):
         validate_default=True,
     )
 
-    exposure: float = Field(default=0.0, ge=-3.0, le=3.0, description="曝光补偿")
+    exposure: float = Field(
+        default=0.0, ge=-3.0, le=3.0, description="曝光补偿（EV），增大时提亮"
+    )
+    gamma: float = Field(
+        default=1.0,
+        ge=0.25,
+        le=4.0,
+        description="编码域 Gamma 调节，指数为 1/gamma，增大时提亮",
+    )

@@ -4,14 +4,17 @@
 返回冻结的指标结果模型。
 """
 
+from .brightness import BrightnessMetrics, compute_brightness_metrics
 from .contrast import ContrastMetrics, compute_contrast_metrics
 from .noise import NoiseMetrics, compute_noise_metrics
 from .sharpness import SharpnessMetrics, compute_sharpness_metrics
 
 __all__ = [
+    "BrightnessMetrics",
     "ContrastMetrics",
     "NoiseMetrics",
     "SharpnessMetrics",
+    "compute_brightness_metrics",
     "compute_contrast_metrics",
     "compute_noise_metrics",
     "compute_sharpness_metrics",
