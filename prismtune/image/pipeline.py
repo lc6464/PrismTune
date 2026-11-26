@@ -5,7 +5,7 @@
 import numpy as np
 
 # 图像处理算法
-from .algorithms import bilateral_filter, unsharp_mask
+from .algorithms import adjust_exposure, adjust_gamma, bilateral_filter, unsharp_mask
 
 # 图像校验（输入和输出共用）
 from .core import validate_image, validate_rgb_array
@@ -17,7 +17,7 @@ from .render_params import RenderParams
 def render_image(source: np.ndarray, params: RenderParams) -> np.ndarray:
     """输入不可变源图和渲染参数，按固定顺序返回新的渲染结果。
 
-    执行顺序为 Bilateral 降噪，再 Unsharp Mask 锐化，参数无法改变顺序。
+    执行顺序为 Bilateral、曝光、Gamma、Unsharp Mask，参数无法改变顺序。
     每次调用都从 ``source`` 重新开始，不缓存或复用先前结果；所有阶段关闭时
     也返回独立副本。
     """
@@ -35,6 +35,12 @@ def render_image(source: np.ndarray, params: RenderParams) -> np.ndarray:
             sigma_space=params.denoise.sigma_space,
             sigma_color=params.denoise.sigma_color,
         )
+
+    if params.exposure != 0.0:
+        result = adjust_exposure(result, exposure=params.exposure)
+
+    if params.gamma != 1.0:
+        result = adjust_gamma(result, gamma=params.gamma)
 
     # 根据参数决定是否执行 Unsharp Mask 锐化
     if params.sharpen.enabled:
