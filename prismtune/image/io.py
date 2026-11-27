@@ -16,6 +16,8 @@ MAX_DECODE_PIXELS = 48_000_000
 MAX_IMAGE_DIMENSION = 16_384
 # libwebp 的单轴上限比项目上限小 1，WebP 编码需单独拒绝
 WEBP_MAX_DIMENSION = 16_383
+# WebP 编码工作量；预览缓存键引用同一常量，保证键与实际编码一致
+WEBP_METHOD = 4
 
 
 def _check_png_bit_depth(data: bytes) -> None:
@@ -266,7 +268,7 @@ def _encoding_options(
     return {
         "quality": webp_quality,
         "lossless": False if lossless is None else lossless,
-        "method": 4,
+        "method": WEBP_METHOD,
     }
 
 
