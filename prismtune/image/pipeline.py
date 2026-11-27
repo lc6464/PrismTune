@@ -13,6 +13,9 @@ from .core import validate_image, validate_rgb_array
 # 定义渲染参数
 from .render_params import RenderParams
 
+# 渲染语义版本：算法、处理顺序或裁剪规则改变输出时递增，使预览缓存键随之变化
+PIPELINE_VERSION = 1
+
 
 def render_image(source: np.ndarray, params: RenderParams) -> np.ndarray:
     """输入不可变源图和渲染参数，按固定顺序返回新的渲染结果。

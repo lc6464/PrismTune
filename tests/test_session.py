@@ -3,12 +3,15 @@
 import json
 import unittest
 
+import numpy as np
 from pydantic import ValidationError
 
+from prismtune.image.metrics import compute_image_metrics
 from prismtune.models.parameters import ImageParameters
 from prismtune.models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from prismtune.models.snapshot import ParameterSnapshot
 from prismtune.parameter_mapping import to_render_params
+from prismtune.render_service import PreviewResult, SourceImages
 from prismtune.session import ProjectSession, RevisionConflictError
 
 
@@ -191,6 +194,184 @@ class SnapshotSerializationTests(unittest.TestCase):
 
         self.assertEqual(snapshot.current_parameters, ImageParameters(exposure=0.5))
         self.assertEqual(snapshot.history.baseline.parameters, ImageParameters())
+
+
+def _source(source_hash: str = "a" * 64) -> SourceImages:
+    preview = np.full((2, 3, 3), 0.5, dtype=np.float32)
+    preview.flags.writeable = False
+    return SourceImages(
+        source_hash=source_hash,
+        preview_source=preview,
+        original_width=3,
+        original_height=2,
+        original_format="PNG",
+        original_metrics=_METRICS,
+    )
+
+
+def _result(render_key: str = "k" * 64) -> PreviewResult:
+    return PreviewResult(render_key=render_key, webp=b"webp", metrics=_METRICS)
+
+
+_METRICS = compute_image_metrics(np.full((2, 3, 3), 0.5, dtype=np.float32))
+
+
+def _with_source(session: ProjectSession) -> ParameterSnapshot:
+    return session.accept_source(session.begin_upload(), _source())
+
+
+class AcceptSourceTests(unittest.TestCase):
+    def test_begin_upload_issues_increasing_tickets_without_revision(self) -> None:
+        session = ProjectSession()
+
+        tickets = [session.begin_upload() for _ in range(3)]
+
+        self.assertEqual(tickets, [1, 2, 3])
+        self.assertEqual(session.snapshot.revision, 0)
+
+    def test_accept_increments_revision_once_and_resets_project_state(self) -> None:
+        session = ProjectSession(history_limit=7)
+        _with_source(session)
+        _commit(session, exposure=0.5, sharpening=0.3)
+        before = session.snapshot
+
+        snapshot = session.accept_source(session.begin_upload(), _source("b" * 64))
+
+        self.assertEqual(snapshot.revision, before.revision + 1)
+        self.assertEqual(snapshot.current_parameters, ImageParameters())
+        self.assertIsNone(snapshot.suggested_parameters)
+        self.assertEqual(snapshot.history.entries, ())
+        self.assertFalse(snapshot.history.can_undo)
+        self.assertEqual(snapshot.history.limit, 7)
+        self.assertIs(session.snapshot, snapshot)
+        self.assertEqual(session.source_images.source_hash, "b" * 64)
+
+    def test_undo_after_accept_cannot_return_to_previous_image_parameters(
+        self,
+    ) -> None:
+        session = ProjectSession()
+        _with_source(session)
+        _commit(session, gamma=2.0)
+        accepted = session.accept_source(session.begin_upload(), _source("b" * 64))
+
+        self.assertIs(session.undo(_revision(session)), accepted)
+        self.assertEqual(session.snapshot.current_parameters, ImageParameters())
+
+    def test_stale_reused_or_unknown_tickets_are_rejected_without_change(self) -> None:
+        session = ProjectSession()
+        stale = session.begin_upload()
+        latest = session.begin_upload()
+
+        self.assertIsNone(session.accept_source(stale, _source()))
+        self.assertIsNone(session.accept_source(latest + 1, _source()))
+        accepted = session.accept_source(latest, _source())
+        self.assertIsNone(session.accept_source(latest, _source("b" * 64)))
+
+        self.assertIs(session.snapshot, accepted)
+        self.assertEqual(session.source_images.source_hash, "a" * 64)
+
+    def test_failed_upload_keeps_accepted_image_and_state(self) -> None:
+        session = ProjectSession()
+        _with_source(session)
+        _commit(session, exposure=1.0)
+        before = (session.snapshot, session.source_images, session.preview_state)
+
+        session.begin_upload()
+
+        self.assertEqual(
+            (session.snapshot, session.source_images, session.preview_state), before
+        )
+
+    def test_rejects_invalid_ticket_and_source_types(self) -> None:
+        session = ProjectSession()
+        ticket = session.begin_upload()
+        with self.assertRaises(TypeError):
+            session.accept_source(True, _source())  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            session.accept_source(ticket, object())  # type: ignore[arg-type]
+
+
+class InstallPreviewTests(unittest.TestCase):
+    def test_valid_install_updates_state_without_revision_or_history(self) -> None:
+        session = ProjectSession()
+        snapshot = _with_source(session)
+        before = session.preview_state
+
+        self.assertTrue(session.install_preview(snapshot.revision, _result()))
+
+        state = session.preview_state
+        self.assertIsNot(state, before)
+        self.assertEqual(state.preview_version, before.preview_version + 1)
+        self.assertEqual(state.rendered_revision, snapshot.revision)
+        self.assertEqual(state.render_key, "k" * 64)
+        self.assertEqual(state.current_metrics, _METRICS)
+        self.assertEqual(state.result.webp, b"webp")
+        self.assertIs(session.snapshot, snapshot)
+
+    def test_stale_revision_is_rejected(self) -> None:
+        session = ProjectSession()
+        old = _with_source(session)
+        _commit(session, exposure=0.5)
+
+        self.assertFalse(session.install_preview(old.revision, _result()))
+        self.assertIsNone(session.preview_state.result)
+        self.assertEqual(session.preview_state.preview_version, 0)
+
+    def test_install_without_source_is_rejected(self) -> None:
+        session = ProjectSession()
+
+        self.assertFalse(session.install_preview(0, _result()))
+
+    def test_duplicate_install_does_not_bump_version(self) -> None:
+        session = ProjectSession()
+        snapshot = _with_source(session)
+        session.install_preview(snapshot.revision, _result())
+
+        self.assertFalse(session.install_preview(snapshot.revision, _result()))
+        self.assertEqual(session.preview_state.preview_version, 1)
+
+    def test_same_result_for_new_revision_installs_again(self) -> None:
+        session = ProjectSession()
+        first = _with_source(session)
+        session.install_preview(first.revision, _result())
+        second = _commit(session, exposure=0.5)
+
+        self.assertTrue(session.install_preview(second.revision, _result()))
+        self.assertEqual(session.preview_state.rendered_revision, second.revision)
+
+    def test_new_image_invalidates_preview_but_keeps_version_monotonic(self) -> None:
+        session = ProjectSession()
+        first = _with_source(session)
+        session.install_preview(first.revision, _result("x" * 64))
+        version = session.preview_state.preview_version
+
+        replaced = session.accept_source(session.begin_upload(), _source("b" * 64))
+
+        state = session.preview_state
+        self.assertIsNone(state.result)
+        self.assertIsNone(state.rendered_revision)
+        self.assertIsNone(state.current_metrics)
+        self.assertEqual(state.preview_version, version)
+        self.assertFalse(session.install_preview(first.revision, _result("x" * 64)))
+        self.assertTrue(session.install_preview(replaced.revision, _result("y" * 64)))
+        self.assertEqual(session.preview_state.preview_version, version + 1)
+
+    def test_rejects_non_preview_result(self) -> None:
+        session = ProjectSession()
+        snapshot = _with_source(session)
+        with self.assertRaises(TypeError):
+            invalid = object()
+            session.install_preview(snapshot.revision, invalid)  # type: ignore[arg-type]
+
+    def test_commits_leave_previous_preview_visible_but_stale(self) -> None:
+        session = ProjectSession()
+        snapshot = _with_source(session)
+        session.install_preview(snapshot.revision, _result())
+
+        newer = _commit(session, exposure=0.5)
+
+        self.assertEqual(session.preview_state.render_key, "k" * 64)
+        self.assertLess(session.preview_state.rendered_revision, newer.revision)
 
 
 if __name__ == "__main__":
