@@ -9,6 +9,7 @@ import hashlib
 import threading
 import unittest
 from io import BytesIO
+from types import MappingProxyType
 from unittest.mock import patch
 
 import numpy as np
@@ -161,10 +162,12 @@ class RenderKeyTests(unittest.TestCase):
         parameters = ImageParameters(exposure=0.5)
         base = _key(source, parameters)
 
-        with patch.dict(rs.PREVIEW_ENCODING, {"quality": 81}):
-            self.assertNotEqual(_key(source, parameters), base)
-        with patch.dict(rs.PREVIEW_ENCODING, {"method": 6}):
-            self.assertNotEqual(_key(source, parameters), base)
+        for change in ({"quality": 81}, {"method": 6}):
+            changed = MappingProxyType(dict(rs.PREVIEW_ENCODING) | change)
+            with self.subTest(change=change), patch.object(
+                rs, "PREVIEW_ENCODING", changed
+            ):
+                self.assertNotEqual(_key(source, parameters), base)
         with patch.object(rs, "PIPELINE_VERSION", rs.PIPELINE_VERSION + 1):
             self.assertNotEqual(_key(source, parameters), base)
         self.assertEqual(_key(source, parameters), base)
@@ -172,6 +175,11 @@ class RenderKeyTests(unittest.TestCase):
     def test_preview_encoding_uses_shared_webp_method(self) -> None:
         self.assertEqual(rs.PREVIEW_ENCODING["method"], rs.WEBP_METHOD)
         self.assertEqual(rs.PREVIEW_ENCODING["format"], "WEBP")
+
+    def test_preview_encoding_is_read_only(self) -> None:
+        with self.assertRaises(TypeError):
+            rs.PREVIEW_ENCODING["quality"] = 50  # type: ignore[index]
+        self.assertEqual(rs.PREVIEW_ENCODING["quality"], 80)
 
 
 class SyncFunctionTests(unittest.TestCase):
@@ -301,10 +309,13 @@ class CacheTests(AsyncServiceTestCase):
         self.assertEqual(len(self.render.calls), 2)
         self.assertNotEqual(reused.render_key, other.render_key)
 
-    async def test_invalid_capacity_and_source_are_rejected(self) -> None:
-        for capacity in (0, -1, True, 1.5):
-            with self.subTest(capacity=capacity), self.assertRaises(ValueError):
-                RenderService(capacity=capacity)  # type: ignore[arg-type]
+    async def test_invalid_constructor_limits_and_source_are_rejected(self) -> None:
+        for name in ("capacity", "max_width", "max_height"):
+            for value, error in ((0, ValueError), (-1, ValueError), (True, TypeError)):
+                with self.subTest(name=name, value=value), self.assertRaises(error):
+                    RenderService(**{name: value})
+            with self.subTest(name=name, value=1.5), self.assertRaises(TypeError):
+                RenderService(**{name: 1.5})  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
             self.service.submit(object(), ImageParameters())  # type: ignore[arg-type]
 
@@ -543,6 +554,41 @@ class LoadSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await asyncio.wait_for(following, TIMEOUT))
         self.assertEqual(self.loader.max_running, 1)
 
+    async def test_aclose_waits_for_running_load_and_skips_pending(self) -> None:
+        running = asyncio.ensure_future(self.service.load(b"one"))
+        await _wait_thread_event(self.loader.started)
+        pending = asyncio.ensure_future(self.service.load(b"two"))
+        await asyncio.sleep(0)
+        closing = asyncio.ensure_future(self.service.aclose())
+        await asyncio.sleep(0)
+        self.assertFalse(closing.done())
+
+        self.loader.release.set()
+        await asyncio.wait_for(closing, TIMEOUT)
+
+        # 关闭前已开始的解码正常完成并返回结果；排队中的加载不再解码
+        self.assertIsNotNone(await asyncio.wait_for(running, TIMEOUT))
+        self.assertIsNone(await asyncio.wait_for(pending, TIMEOUT))
+        self.assertEqual(self.loader.calls, [b"one"])
+
+    async def test_load_and_submit_after_close_are_rejected(self) -> None:
+        await asyncio.wait_for(self.service.aclose(), TIMEOUT)
+
+        with self.assertRaisesRegex(RuntimeError, "已关闭"):
+            await self.service.load(b"late")
+        with self.assertRaisesRegex(RuntimeError, "已关闭"):
+            self.service.submit(_fake_source(), ImageParameters())
+        self.assertEqual(self.loader.calls, [])
+
+    async def test_aclose_is_idempotent(self) -> None:
+        self.loader.release.set()
+        await asyncio.wait_for(self.service.load(b"one"), TIMEOUT)
+
+        await asyncio.wait_for(self.service.aclose(), TIMEOUT)
+        await asyncio.wait_for(self.service.aclose(), TIMEOUT)
+
+        self.assertEqual(self.service._tasks, set())
+
 
 class SessionOrchestrationTests(unittest.IsolatedAsyncioTestCase):
     """真实 RenderService + ProjectSession 的提交、渲染与安装编排"""
@@ -617,10 +663,14 @@ class SessionOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_result_for_old_image_cannot_install_after_new_upload(self) -> None:
         await self.install(*await self.upload(_png(seed=1)))
-        old_request = self.commit(gamma=1.5)
+        old_snapshot, old_future = self.commit(gamma=1.5)
         new_snapshot, new_future = await self.upload(_png(seed=2))
 
-        self.assertFalse(await self.install(*old_request))
+        # 旧请求在新图加载前已开始计算，结果真实存在，只是不能再安装
+        old_result = await asyncio.wait_for(old_future, TIMEOUT)
+        self.assertIsNotNone(old_result)
+        installed = self.session.install_preview(old_snapshot.revision, old_result)
+        self.assertFalse(installed)
         self.assertTrue(await self.install(new_snapshot, new_future))
         self.assertEqual(
             self.session.preview_state.render_key,
@@ -638,6 +688,69 @@ class SessionOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             hashlib.sha256(_png(seed=4)).hexdigest(),
         )
         self.assertTrue(await self.install(*latest))
+
+
+
+class SameImageStaleResultTests(unittest.IsolatedAsyncioTestCase):
+    """同一张图片上，正在计算的旧结果完成后必须被会话拒绝，不能覆盖新结果"""
+
+    async def asyncSetUp(self) -> None:
+        self.render = ControlledRender(blocked=True)
+        self.service = RenderService(render=self.render)
+        self.session = ProjectSession()
+        ticket = self.session.begin_upload()
+        snapshot = self.session.accept_source(ticket, _fake_source())
+        self.base_revision = snapshot.revision
+
+    async def asyncTearDown(self) -> None:
+        self.render.release.set()
+        await asyncio.wait_for(self.service.aclose(), TIMEOUT)
+
+    def commit(self, **parameters: float):
+        snapshot = self.session.commit(
+            ParameterUpdate(
+                expected_revision=self.session.snapshot.revision, parameters=parameters
+            )
+        )
+        source = self.session.source_images
+        return snapshot, self.service.submit(source, snapshot.current_parameters)
+
+    async def test_computed_old_result_is_rejected_and_newer_installs(self) -> None:
+        old_snapshot, old_future = self.commit(exposure=0.5)
+        await _wait_thread_event(self.render.started)
+        new_snapshot, new_future = self.commit(exposure=1.0)
+        self.render.release.set()
+
+        old_result = await asyncio.wait_for(old_future, TIMEOUT)
+        new_result = await asyncio.wait_for(new_future, TIMEOUT)
+
+        self.assertIsNotNone(old_result)
+        installed = self.session.install_preview(old_snapshot.revision, old_result)
+        self.assertFalse(installed)
+        self.assertIsNone(self.session.preview_state.result)
+        self.assertTrue(self.session.install_preview(new_snapshot.revision, new_result))
+        state = self.session.preview_state
+        self.assertEqual(state.rendered_revision, new_snapshot.revision)
+        self.assertEqual(
+            state.render_key, _key(_fake_source(), ImageParameters(exposure=1.0))
+        )
+        self.assertEqual(state.preview_version, 1)
+        self.assertEqual(len(self.render.calls), 2)
+
+    async def test_late_old_result_cannot_overwrite_newer_result(self) -> None:
+        old_snapshot, old_future = self.commit(exposure=0.5)
+        await _wait_thread_event(self.render.started)
+        new_snapshot, new_future = self.commit(exposure=1.0)
+        self.render.release.set()
+        new_result = await asyncio.wait_for(new_future, TIMEOUT)
+        self.assertTrue(self.session.install_preview(new_snapshot.revision, new_result))
+        current_state = self.session.preview_state
+
+        old_result = await asyncio.wait_for(old_future, TIMEOUT)
+
+        installed = self.session.install_preview(old_snapshot.revision, old_result)
+        self.assertFalse(installed)
+        self.assertIs(self.session.preview_state, current_state)
 
 
 if __name__ == "__main__":

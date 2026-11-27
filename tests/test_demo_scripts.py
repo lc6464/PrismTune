@@ -78,10 +78,31 @@ class BenchmarkScriptTests(unittest.TestCase):
             "metrics",
             "webp_encode",
             "render_preview_sync",
-            "cache_hit",
+            "service_miss",
+            "service_hit",
+            "queue_wait",
+            "queue_total",
         ):
             with self.subTest(stage=stage):
                 self.assertRegex(text, rf"\n{stage}\s+\d")
+
+    def test_noise_content_option_is_reported(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            benchmark_render_service.main(
+                [
+                    "--synthetic-size",
+                    "40x30",
+                    "--synthetic-content",
+                    "noise",
+                    "--runs",
+                    "1",
+                    "--max-size",
+                    "20",
+                ]
+            )
+
+        self.assertIn("synthetic noise 40x30", output.getvalue())
 
     def test_rejects_invalid_runs_and_missing_input(self) -> None:
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):

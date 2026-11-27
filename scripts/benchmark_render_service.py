@@ -1,7 +1,13 @@
-"""测量预览渲染各阶段耗时与 RenderService 缓存命中耗时。
+"""测量预览渲染各阶段耗时，以及 RenderService 的缓存命中、未命中与排队耗时。
 
 阶段耗时按 render_image 的固定顺序单独调用各算法得到，完整渲染耗时直接调用
 render_preview_sync；两者都从同一份只读预览源开始，不经过缓存。
+
+服务层耗时都通过 submit 到拿到结果计时，Numba 预热后测量：
+- service_miss：每次使用不同的执行参数，必然未命中缓存；
+- service_hit：重复上一组参数，命中缓存；
+- queue_wait / queue_total：一次计算正在运行时提交新参数，分别记录新请求等待
+  前一次结束的时间与自身完成的总时间，即不取消运行中计算时的最坏等待。
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ from prismtune.image.algorithms import (
 from prismtune.image.io import encode_image
 from prismtune.image.metrics import compute_image_metrics
 from prismtune.image.pipeline import render_image
+from prismtune.models.parameters import ImageParameters
 from prismtune.parameter_mapping import to_render_params
 from prismtune.render_service import (
     PREVIEW_ENCODING,
@@ -54,6 +61,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="2048x1536",
         help="Synthetic WIDTHxHEIGHT used when --input is absent",
     )
+    parser.add_argument(
+        "--synthetic-content",
+        choices=("smooth", "noise"),
+        default="smooth",
+        help="smooth: gradient/edge image; noise: uniform random worst case",
+    )
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--max-size", type=int, default=1024, help="Preview long edge")
     add_parameter_arguments(parser)
@@ -70,8 +83,13 @@ def _input_bytes(args: argparse.Namespace) -> tuple[bytes, str]:
             raise FileNotFoundError(f"输入文件不存在或不是普通文件: {args.input}")
         return args.input.read_bytes(), str(args.input)
     width, height = (int(part) for part in args.synthetic_size.lower().split("x"))
-    data = encode_image(synthetic_image(width, height), format="PNG")
-    return data, f"synthetic {width}x{height}"
+    if args.synthetic_content == "noise":
+        rng = np.random.default_rng(2026)
+        image = rng.random((height, width, 3), dtype=np.float32)
+    else:
+        image = synthetic_image(width, height)
+    data = encode_image(image, format="PNG")
+    return data, f"synthetic {args.synthetic_content} {width}x{height}"
 
 
 def _time_ms(function: Callable[[], object]) -> float:
@@ -127,15 +145,46 @@ def _stage_functions(source: SourceImages, params) -> dict[str, Callable[[], obj
     return stages
 
 
-async def _cache_hit_ms(source: SourceImages, parameters, runs: int) -> list[float]:
+def _variant(parameters: ImageParameters, index: int) -> ImageParameters:
+    """在基准参数附近生成互不相同的执行参数，保证每次都未命中缓存"""
+    step = -0.001 if parameters.exposure > 0.0 else 0.001
+    return parameters.model_copy(
+        update={"exposure": round(parameters.exposure + step * (index + 1), 6)}
+    )
+
+
+async def _service_latency(
+    source: SourceImages, parameters: ImageParameters, runs: int
+) -> dict[str, list[float]]:
     service = RenderService()
+    timings: dict[str, list[float]] = {
+        "service_miss": [],
+        "service_hit": [],
+        "queue_wait": [],
+        "queue_total": [],
+    }
     try:
         await service.submit(source, parameters)
-        timings = []
-        for _ in range(runs):
+        for index in range(runs):
+            variant = _variant(parameters, index)
             started = perf_counter()
-            await service.submit(source, parameters)
-            timings.append((perf_counter() - started) * 1000.0)
+            await service.submit(source, variant)
+            timings["service_miss"].append((perf_counter() - started) * 1000.0)
+            started = perf_counter()
+            await service.submit(source, variant)
+            timings["service_hit"].append((perf_counter() - started) * 1000.0)
+        for index in range(runs):
+            running = service.submit(source, _variant(parameters, runs + 2 * index))
+            # 让前一次请求先拿到执行槽并开始计算
+            await asyncio.sleep(0)
+            started = perf_counter()
+            queued = service.submit(source, _variant(parameters, runs + 2 * index + 1))
+            await running
+            waited = perf_counter()
+            await queued
+            finished = perf_counter()
+            timings["queue_wait"].append((waited - started) * 1000.0)
+            timings["queue_total"].append((finished - started) * 1000.0)
         return timings
     finally:
         await service.aclose()
@@ -159,7 +208,7 @@ def main(argv: list[str] | None = None) -> None:
     for _ in range(args.runs):
         for name, function in stages.items():
             timings[name].append(_time_ms(function))
-    hit = asyncio.run(_cache_hit_ms(source, parameters, args.runs))
+    timings |= asyncio.run(_service_latency(source, parameters, args.runs))
 
     print(f"Input: {label} ({source.original_width}x{source.original_height})")
     print(f"Preview: {width}x{height}  runs={args.runs}")
@@ -172,7 +221,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"load_source (once): {load_ms:.1f} ms")
     print(f"first render_preview_sync (cold, may include JIT): {cold_ms:.1f} ms")
     print(f"{'stage':<22}{'P50 ms':>10}{'P95 ms':>10}{'min':>10}{'max':>10}")
-    for name, values in [*timings.items(), ("cache_hit", hit)]:
+    for name, values in timings.items():
         p50, p95 = statistics.median(values), _percentile(values, 0.95)
         print(
             f"{name:<22}{p50:>10.2f}{p95:>10.2f}"

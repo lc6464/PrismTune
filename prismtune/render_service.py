@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Coroutine
 from dataclasses import asdict, dataclass
 from io import BytesIO
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -28,13 +29,15 @@ from .parameter_mapping import to_render_params
 PREVIEW_MAX_WIDTH = 1024
 PREVIEW_MAX_HEIGHT = 1024
 PREVIEW_CACHE_CAPACITY = 10
-# 预览编码配置的唯一来源：实际编码与缓存键都读取这里
-PREVIEW_ENCODING = {
-    "format": "WEBP",
-    "quality": 80,
-    "lossless": False,
-    "method": WEBP_METHOD,
-}
+# 预览编码配置的唯一来源：实际编码与缓存键都读取这里；只读，防止运行时被误改
+PREVIEW_ENCODING = MappingProxyType(
+    {
+        "format": "WEBP",
+        "quality": 80,
+        "lossless": False,
+        "method": WEBP_METHOD,
+    }
+)
 
 
 @dataclass(frozen=True, eq=False)
@@ -66,7 +69,7 @@ def compute_render_key(source: SourceImages, params: RenderParams) -> str:
         "preview_size": [width, height],
         "pipeline_version": PIPELINE_VERSION,
         "render_params": asdict(params),
-        "encoding": PREVIEW_ENCODING,
+        "encoding": dict(PREVIEW_ENCODING),
     }
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -158,8 +161,15 @@ class RenderService:
         ),
         load: Callable[..., SourceImages] = load_source,
     ) -> None:
-        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
-            raise ValueError("capacity 必须是正整数")
+        for name, value in (
+            ("capacity", capacity),
+            ("max_width", max_width),
+            ("max_height", max_height),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} 必须是正整数")
+            if value < 1:
+                raise ValueError(f"{name} 必须大于 0")
         self._capacity = capacity
         self._max_width = max_width
         self._max_height = max_height
