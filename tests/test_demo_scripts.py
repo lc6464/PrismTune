@@ -3,14 +3,14 @@
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, features
 
 from prismtune.image.io import decode_image, encode_image
-from scripts import demo_image_io, demo_preview
+from scripts import benchmark_render_service, demo_image_io, demo_preview
 
 WEBP_AVAILABLE = features.check("webp")
 
@@ -56,6 +56,38 @@ class DemoPreviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 demo_preview.main(["--input", str(source), "--output-dir", str(root)])
             self.assertEqual(source.read_bytes(), before)
+
+
+@unittest.skipUnless(WEBP_AVAILABLE, "Pillow build has no WebP support")
+class BenchmarkScriptTests(unittest.TestCase):
+    def test_small_benchmark_reports_every_stage(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            benchmark_render_service.main(
+                ["--synthetic-size", "64x48", "--runs", "2", "--max-size", "32"]
+            )
+
+        text = output.getvalue()
+        self.assertIn("Preview: 32x24", text)
+        for stage in (
+            "bilateral",
+            "exposure",
+            "gamma",
+            "unsharp",
+            "render_image",
+            "metrics",
+            "webp_encode",
+            "render_preview_sync",
+            "cache_hit",
+        ):
+            with self.subTest(stage=stage):
+                self.assertRegex(text, rf"\n{stage}\s+\d")
+
+    def test_rejects_invalid_runs_and_missing_input(self) -> None:
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            benchmark_render_service.parse_args(["--runs", "0"])
+        with self.assertRaises(FileNotFoundError):
+            benchmark_render_service.main(["--input", "missing-file.png"])
 
 
 class DemoImageIoTests(unittest.TestCase):
