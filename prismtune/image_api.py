@@ -4,17 +4,23 @@
 上传使用原始请求体（不使用 multipart），边读取边检查大小上限。
 """
 
+import logging
+
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from PIL import Image
+from starlette.requests import ClientDisconnect
 
 from .image import io as image_io
 from .project_runtime import (
     ProjectRuntime,
+    RuntimeClosedError,
     UploadStorageError,
     UploadSupersededError,
 )
+from .render_service import InvalidImageError
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["images"])
 
 ACCEPTED_CONTENT_TYPES = ("application/octet-stream",)
@@ -122,21 +128,40 @@ async def upload_image(request: Request) -> JSONResponse:
         data = await _read_body(request, limit)
     except _UploadTooLarge:
         return _failure(413, "UPLOAD_TOO_LARGE", f"图片不能超过 {limit} 字节")
+    except ClientDisconnect:
+        # 客户端在请求体传完前断开属于正常中断：不完整的数据不进入上传流程，
+        # 也不作为服务端异常抛给 ASGI 服务器；这份响应客户端通常已收不到
+        return _failure(400, "CLIENT_DISCONNECTED", "上传在请求体传输完成前中断")
     if not data:
         return _failure(400, "EMPTY_UPLOAD", "图片数据不能为空")
 
     runtime = _runtime(request)
     try:
-        await runtime.upload(data)
+        outcome = await runtime.upload(data)
     except UploadSupersededError as error:
         return _failure(409, "UPLOAD_SUPERSEDED", str(error))
     except UploadStorageError as error:
+        # 底层 OSError 只写入服务端日志（含异常链），客户端只收到固定提示
+        logger.exception("原图保存失败")
         return _failure(500, "STORAGE_FAILED", str(error))
-    except (TypeError, ValueError) as error:
-        return _failure(400, "INVALID_IMAGE", _invalid_image_message(error))
-    except RuntimeError:
+    except InvalidImageError as error:
+        # 缺少异常链时无法区分来源，退回固定提示，不再访问 None 的属性
+        cause = error.__cause__
+        message = (
+            _invalid_image_message(cause)
+            if isinstance(cause, Exception)
+            else UNDECODABLE_IMAGE_MESSAGE
+        )
+        return _failure(400, "INVALID_IMAGE", message)
+    except RuntimeClosedError:
         return _failure(503, "SHUTTING_DOWN", "服务正在关闭")
 
+    # 等待初始预览期间可能已有更新的上传被接受。比较与构建响应之间没有 await，
+    # 因此返回的状态一定属于本次上传，不会混入其他请求的项目数据
+    if runtime.session.project_id != outcome.project_id:
+        return _failure(
+            409, "UPLOAD_SUPERSEDED", "图片已被接受，但随后被更新的上传取代"
+        )
     return JSONResponse(
         {"success": True, "project": project_state(runtime)},
         status_code=201,

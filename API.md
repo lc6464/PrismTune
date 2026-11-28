@@ -45,18 +45,21 @@
 
 - 请求体为原始图片字节（不使用 multipart），`Content-Type` 须为 `image/*` 或 `application/octet-stream`；实际格式以解码结果为准，支持单帧 JPEG、PNG、WebP。
 - 请求体上限 50 MiB，超过时立即停止接收。
-- 成功接受后创建新的项目：参数恢复中性值、历史清空、revision 递增一次，原图保存为 `data/projects/{project_id}/source/original.{ext}`，并等待初始预览处理结束后返回 `201` 和项目状态对象。
-- 失败时返回 `{"success": false, "code": ..., "message": ...}`，之前的活动项目保持不变：
+- 成功接受后创建新的项目：参数恢复中性值、历史清空、revision 递增一次，原图保存为 `data/projects/{project_id}/source/original.{ext}`，并等待初始预览处理结束后返回 `201` 和项目状态对象。返回的状态总是属于本次上传，不会包含其他上传的项目数据。
+- 失败时返回 `{"success": false, "code": ..., "message": ...}`，除 409 的第二种情况外，之前的活动项目保持不变：
 
 | 状态 | code                    | 情况                                     |
 | ---- | ----------------------- | ---------------------------------------- |
 | 400  | `EMPTY_UPLOAD`          | 请求体为空                               |
 | 400  | `INVALID_IMAGE`         | 损坏、截断、不支持的格式或模式、尺寸超限 |
-| 409  | `UPLOAD_SUPERSEDED`     | 完成前已有更新的上传                     |
+| 400  | `CLIENT_DISCONNECTED`   | 请求体传完前客户端断开，客户端通常收不到 |
+| 409  | `UPLOAD_SUPERSEDED`     | 接受前已有更新的上传；或已被接受，但在初始预览完成前被更新的上传取代（当前项目为后者，以 `GET /api/projects/current` 为准） |
 | 413  | `UPLOAD_TOO_LARGE`      | 请求体超过 50 MiB                        |
 | 415  | `UNSUPPORTED_MEDIA_TYPE`| `Content-Type` 不是图片类型              |
 | 500  | `STORAGE_FAILED`        | 原图写入失败                             |
 | 503  | `SHUTTING_DOWN`         | 服务正在关闭                             |
+
+`INVALID_IMAGE` 的 `message` 保留项目自身的中文校验说明（格式、模式、位深、尺寸）；解码库产生的错误只返回固定提示，不含内部细节。其他意外错误返回 `500`，不包含异常内容，详细信息只写入服务端日志。
 
 ### `GET /api/projects/current/preview?v={token}`
 

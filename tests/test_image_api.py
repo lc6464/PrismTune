@@ -17,6 +17,7 @@ from unittest.mock import patch
 import httpx
 import numpy as np
 from PIL import Image, ImageCms
+from pydantic import BaseModel, Field
 
 from prismtune.app import create_app
 from prismtune.image.io import decode_image
@@ -27,7 +28,7 @@ from prismtune.image_api import (
 )
 from prismtune.models.requests import ParameterUpdate
 from prismtune.project_runtime import PREVIEW_FAILURE_MESSAGE
-from prismtune.render_service import RenderService, load_source
+from prismtune.render_service import InvalidImageError, RenderService, load_source
 from tests.image.test_io import _png_header_only
 from tests.test_render_service import TIMEOUT, ControlledRender, _wait_thread_event
 
@@ -243,12 +244,19 @@ class UploadTests(ApiTestCase):
         before = await self.current()
         dirs = self.project_dirs()
 
-        with patch("prismtune.project_runtime.os.replace", side_effect=OSError("disk")):
+        with (
+            patch("prismtune.project_runtime.os.replace", side_effect=OSError("disk")),
+            self.assertLogs("prismtune.image_api", "ERROR") as logs,
+        ):
             response = await self.upload(_encoded("PNG", seed=4))
 
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.json()["code"], "STORAGE_FAILED")
         self.assertNotIn("disk", response.text)
+        # 服务端日志保留完整异常链：UploadStorageError <- OSError("disk")
+        logged = logs.records[0].exc_info[1]
+        self.assertIsInstance(logged.__cause__, OSError)
+        self.assertEqual(str(logged.__cause__), "disk")
         self.assertEqual(await self.current(), before)
         self.assertEqual(self.project_dirs(), dirs)
 
@@ -258,6 +266,26 @@ class UploadTests(ApiTestCase):
         response = await self.upload(PNG)
 
         self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["code"], "SHUTTING_DOWN")
+
+    async def test_unexpected_errors_are_not_mapped_to_client_errors(self) -> None:
+        # 非解码阶段的程序错误应作为 500 暴露，而不是伪装成图片无效或服务关闭
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app, raise_app_exceptions=False),
+            base_url="http://test",
+        )
+        self.addAsyncCleanup(client.aclose)
+        for error in (RuntimeError("bug"), ValueError("bug"), TypeError("bug")):
+            with (
+                self.subTest(error=type(error).__name__),
+                patch.object(self.runtime.session, "accept_source", side_effect=error),
+            ):
+                response = await client.post(
+                    "/api/images", content=PNG, headers={"Content-Type": "image/png"}
+                )
+                self.assertEqual(response.status_code, 500)
+                self.assertNotIn("bug", response.text)
+        self.assertIsNone(await self.current())
 
 
 def _with_icc(profile: bytes, mode: str = "RGB") -> bytes:
@@ -350,6 +378,116 @@ class InvalidImageMessageTests(ApiTestCase):
                     raise ValueError(f"wrapped: {cause}") from cause
                 except ValueError as error:
                     self.assertEqual(_invalid_image_message(error), expected)
+
+
+
+class ClientDisconnectTests(ApiTestCase):
+    async def test_disconnect_while_reading_body_is_not_an_app_error(self) -> None:
+        messages = [
+            {"type": "http.request", "body": PNG[:32], "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+        sent: list[dict] = []
+
+        async def receive() -> dict:
+            return messages.pop(0) if messages else {"type": "http.disconnect"}
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/images",
+            "raw_path": b"/api/images",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"image/png")],
+            "client": ("127.0.0.1", 1),
+            "server": ("test", 80),
+        }
+
+        await asyncio.wait_for(self.app(scope, receive, send), TIMEOUT)
+
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        self.assertEqual(start["status"], 400)
+        self.assertIsNone(await self.current())
+        self.assertEqual(self.project_dirs(), [])
+        self.assertEqual(self.runtime.session.snapshot.revision, 0)
+
+
+
+class _BoundedMetric(BaseModel):
+    value: float = Field(le=1.0)
+
+
+def _validation_error() -> Exception:
+    try:
+        _BoundedMetric(value=2.0)
+    except ValueError as error:
+        return error
+    raise AssertionError("预期抛出 ValidationError")
+
+
+class LoadBoundaryTests(ApiTestCase):
+    """只有解码阶段的失败才是 400；预览缩放与指标计算的异常属于服务端错误"""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.raw_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app, raise_app_exceptions=False),
+            base_url="http://test",
+        )
+        self.addAsyncCleanup(self.raw_client.aclose)
+
+    async def test_preview_and_metrics_failures_are_server_errors(self) -> None:
+        await self.upload(PNG)
+        before = await self.current()
+        dirs = self.project_dirs()
+        cases = (
+            ("prepare_preview_source", ValueError("internal preview detail")),
+            ("compute_image_metrics", ValueError("internal metrics detail")),
+            ("compute_image_metrics", _validation_error()),
+        )
+        for target, error in cases:
+            with (
+                self.subTest(target=target, error=type(error).__name__),
+                patch(f"prismtune.render_service.{target}", side_effect=error),
+            ):
+                response = await self.raw_client.post(
+                    "/api/images",
+                    content=_encoded("PNG", seed=31),
+                    headers={"Content-Type": "image/png"},
+                )
+                self.assertEqual(response.status_code, 500)
+                self.assertNotIn("INVALID_IMAGE", response.text)
+                self.assertNotIn("internal", response.text)
+                self.assertNotIn("validation error", response.text)
+
+        self.assertEqual(await self.current(), before)
+        self.assertEqual(self.project_dirs(), dirs)
+
+    async def test_decode_validation_still_returns_400_with_message(self) -> None:
+        bmp = BytesIO()
+        Image.new("RGB", (4, 4)).save(bmp, format="BMP")
+
+        response = await self.upload(bmp.getvalue())
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["code"], "INVALID_IMAGE")
+        self.assertEqual(response.json()["message"], "不支持的图像格式: BMP")
+
+    async def test_invalid_image_without_cause_uses_fixed_message(self) -> None:
+        with patch.object(
+            self.runtime, "upload", side_effect=InvalidImageError("无异常链")
+        ):
+            response = await self.upload(PNG)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["message"], UNDECODABLE_IMAGE_MESSAGE)
 
 
 class UploadOrderingTests(ApiTestCase):
@@ -529,6 +667,98 @@ class PendingAndFailureTests(ControlledRenderCase):
         self.assertIsNone(state.failed_revision)
         self.assertEqual(state.rendered_revision, new.revision)
         self.assertEqual((await self.current())["preview"]["status"], "ready")
+
+
+
+class SupersededAfterAcceptTests(ControlledRenderCase):
+    async def test_upload_replaced_while_awaiting_preview_returns_409(self) -> None:
+        first, second = _encoded("PNG", seed=11), _encoded("PNG", 30, 20, seed=12)
+        session = self.runtime.session
+
+        first_request = asyncio.ensure_future(self.upload(first))
+        await _wait_thread_event(self.render.started)
+        first_project = session.project_id
+        self.assertIsNotNone(first_project)
+
+        second_request = asyncio.ensure_future(self.upload(second))
+        await self.wait_until(lambda: session.project_id != first_project)
+        second_project = session.project_id
+        self.render.release.set()
+
+        first_response, second_response = await asyncio.wait_for(
+            asyncio.gather(first_request, second_request), TIMEOUT
+        )
+
+        self.assertEqual(first_response.status_code, 409)
+        self.assertEqual(first_response.json()["code"], "UPLOAD_SUPERSEDED")
+        self.assertNotIn("project", first_response.json())
+        self.assertNotIn(second_project, first_response.text)
+
+        self.assertEqual(second_response.status_code, 201)
+        project = second_response.json()["project"]
+        self.assertEqual(project["project_id"], second_project)
+        self.assertEqual(project["image"], {"width": 30, "height": 20, "format": "PNG"})
+        self.assertEqual(project["preview"]["status"], "ready")
+        self.assertEqual(await self.current(), project)
+        self.assertEqual(
+            session.source_images.source_hash, hashlib.sha256(second).hexdigest()
+        )
+        # 被取代的项目已被接受过，其目录按现有约定保留，留给持久化阶段清理
+        expected_dirs = sorted([first_project, second_project])
+        self.assertEqual(self.project_dirs(), expected_dirs)
+
+
+
+class AcceptedUploadNotSupersededByPendingTests(ApiTestCase):
+    """新上传开始不等于新项目已被接受：响应归属按 project_id 判断，不按最新凭证"""
+
+    def make_render_service(self) -> RenderService:
+        self.render = ControlledRender(blocked=True)
+        self.loader = GatedLoad()
+        return RenderService(
+            render=self.render, load=self.loader, max_width=32, max_height=32
+        )
+
+    async def asyncTearDown(self) -> None:
+        self.render.release.set()
+        for gate in self.loader.gates.values():
+            gate.set()
+        await super().asyncTearDown()
+
+    async def test_first_upload_succeeds_while_second_is_still_decoding(self) -> None:
+        first, second = _encoded("PNG", seed=41), _encoded("PNG", 30, 20, seed=42)
+        release_second = self.loader.gate(second)
+        session = self.runtime.session
+
+        first_request = asyncio.ensure_future(self.upload(first))
+        await _wait_thread_event(self.render.started)
+        first_project = session.project_id
+        self.assertIsNotNone(first_project)
+
+        second_request = asyncio.ensure_future(self.upload(second))
+        await _wait_thread_event(self.loader.started[second])
+        # B 已领取更新的凭证并在解码，但尚未被接受
+        self.assertGreater(session._latest_upload, session._accepted_upload)
+        self.assertEqual(session.project_id, first_project)
+        self.render.release.set()
+
+        first_response = await asyncio.wait_for(first_request, TIMEOUT)
+
+        self.assertEqual(first_response.status_code, 201)
+        self.assertEqual(first_response.json()["project"]["project_id"], first_project)
+        self.assertEqual(first_response.json()["project"]["preview"]["status"], "ready")
+
+        release_second.set()
+        second_response = await asyncio.wait_for(second_request, TIMEOUT)
+
+        self.assertEqual(second_response.status_code, 201)
+        second_project = second_response.json()["project"]["project_id"]
+        self.assertNotEqual(second_project, first_project)
+        self.assertEqual(session.project_id, second_project)
+        self.assertEqual(
+            second_response.json()["project"]["image"],
+            {"width": 30, "height": 20, "format": "PNG"},
+        )
 
 
 class LifecycleTests(ControlledRenderCase):

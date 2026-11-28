@@ -100,6 +100,9 @@ class ProjectSession:
 
         接受图片是一次项目提交：参数恢复中性值，历史与建议清空，旧预览失效，
         revision 递增一次。preview_version 保持单调，避免新旧图片共用同一版本号。
+
+        project_id 与 source_path 在正式上传路径（ProjectRuntime）中总是一并提供；
+        为 None 只用于不涉及原图落盘的单元测试，表示没有对应的项目目录与原图文件。
         """
         if isinstance(ticket, bool) or not isinstance(ticket, int):
             raise TypeError("ticket 必须是整数")

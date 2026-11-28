@@ -28,7 +28,11 @@ PREVIEW_FAILURE_MESSAGE = "预览生成失败"
 
 
 class UploadSupersededError(Exception):
-    """上传在完成前被更新的上传取代，图片未被接受"""
+    """上传被更新的上传取代，本次图片最终没有成为活动项目"""
+
+
+class RuntimeClosedError(RuntimeError):
+    """运行时已关闭，不再接受新的上传"""
 
 
 class UploadStorageError(Exception):
@@ -119,11 +123,15 @@ class ProjectRuntime:
         实际处理由本对象持有的任务完成，调用方只是等待它：客户端断开不会打断写盘、
         接受或预览安装，候选目录的清理也总在写入线程结束之后执行。
 
+        返回后调用方应在下一次 await 之前比较 outcome.project_id 与当前项目：在等待
+        初始预览期间，本次上传可能已被后续上传取代。
+
         Raises:
-            RuntimeError: 运行时已关闭。
-            TypeError, ValueError: 图像数据无效（与 decode_image 相同）。
-            UploadSupersededError: 被更新的上传取代。
-            UploadStorageError: 原图写入失败。
+            RuntimeClosedError: 运行时已关闭。
+            InvalidImageError: 图像数据无效（由 load_source 在解码边界抛出），
+                __cause__ 为 decode_image 的原始错误。
+            UploadSupersededError: 接受之前已被更新的上传取代。
+            UploadStorageError: 原图写入失败，__cause__ 为底层 OSError。
         """
         self._ensure_open()
         task = self._spawn(self._process_upload(data))
@@ -205,4 +213,4 @@ class ProjectRuntime:
 
     def _ensure_open(self) -> None:
         if self._closed:
-            raise RuntimeError("服务正在关闭")
+            raise RuntimeClosedError("服务正在关闭")
