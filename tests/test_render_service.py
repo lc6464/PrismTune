@@ -24,6 +24,7 @@ from prismtune.models.requests import ParameterUpdate, RevisionRequest
 from prismtune.parameter_mapping import to_render_params
 from prismtune.render_service import (
     PREVIEW_CACHE_CAPACITY,
+    InvalidImageError,
     PreviewResult,
     RenderService,
     SourceImages,
@@ -215,6 +216,25 @@ class SyncFunctionTests(unittest.TestCase):
             load_source(b"not an image")
         with self.assertRaises(TypeError):
             load_source(bytearray(_png()))  # type: ignore[arg-type]
+
+    def test_only_decode_failures_become_invalid_image_errors(self) -> None:
+        with self.assertRaises(InvalidImageError) as decoded:
+            load_source(b"not an image")
+        self.assertIsInstance(decoded.exception.__cause__, ValueError)
+        self.assertIn("无法解码", str(decoded.exception.__cause__))
+
+        with self.assertRaises(TypeError) as wrong_type:
+            load_source(bytearray(_png()))  # type: ignore[arg-type]
+        self.assertNotIsInstance(wrong_type.exception, InvalidImageError)
+
+        for target in ("prepare_preview_source", "compute_image_metrics"):
+            with (
+                self.subTest(target=target),
+                patch.object(rs, target, side_effect=ValueError("bug")),
+                self.assertRaises(ValueError) as internal,
+            ):
+                load_source(_png())
+            self.assertNotIsInstance(internal.exception, InvalidImageError)
 
     def test_render_preview_sync_matches_pipeline_metrics_and_encoding(self) -> None:
         source = load_source(_png())

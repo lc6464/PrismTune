@@ -20,6 +20,7 @@ python -m venv .venv
 ## 测试
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[test]"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
 ```
 

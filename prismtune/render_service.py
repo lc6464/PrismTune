@@ -40,6 +40,14 @@ PREVIEW_ENCODING = MappingProxyType(
 )
 
 
+class InvalidImageError(ValueError):
+    """上传数据无法解码为受支持的图片；__cause__ 为 decode_image 抛出的原始 ValueError
+
+    只包装解码与图像校验阶段。预览缩放和指标计算中的异常不属于用户输入问题，
+    保持原样向上传播。继承 ValueError，原有按 ValueError 处理的调用方不受影响。
+    """
+
+
 @dataclass(frozen=True, eq=False)
 class SourceImages:
     """已接受图片的运行时资源；preview_source 为只读的未增强预览基础图"""
@@ -83,8 +91,16 @@ def load_source(
     max_width: int = PREVIEW_MAX_WIDTH,
     max_height: int = PREVIEW_MAX_HEIGHT,
 ) -> SourceImages:
-    """解码原图并生成只读预览基础图与原图指标，不保留全分辨率数组"""
-    original = decode_image(data)
+    """解码原图并生成只读预览基础图与原图指标，不保留全分辨率数组
+
+    Raises:
+        InvalidImageError: decode_image 拒绝了数据（损坏、格式或尺寸不受支持等）。
+        TypeError: data 不是 bytes，属于调用方的程序错误，不作为图片无效处理。
+    """
+    try:
+        original = decode_image(data)
+    except ValueError as error:
+        raise InvalidImageError("图像数据无效") from error
     original_height, original_width = original.shape[:2]
     preview_source = prepare_preview_source(
         original, max_width=max_width, max_height=max_height
