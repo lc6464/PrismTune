@@ -12,9 +12,7 @@ from prismtune.image.algorithms import (
     unsharp_mask,
 )
 from prismtune.image.pipeline import render_image
-from prismtune.image.render_params import DenoiseParams, RenderParams, SharpenParams
 from prismtune.models.parameters import ImageParameters
-from prismtune.parameter_mapping import to_render_params
 
 STAGES = ("bilateral_filter", "adjust_exposure", "adjust_gamma", "unsharp_mask")
 
@@ -46,7 +44,7 @@ class PipelineStageSelectionTests(unittest.TestCase):
         mocks = {name: p.start() for name, p in patches.items()}
         self.addCleanup(patch.stopall)
 
-        render_image(_random_image(1), RenderParams())
+        render_image(_random_image(1), ImageParameters())
 
         for name, mock in mocks.items():
             with self.subTest(stage=name):
@@ -54,10 +52,10 @@ class PipelineStageSelectionTests(unittest.TestCase):
 
     def test_each_enabled_stage_runs_alone(self) -> None:
         cases = {
-            "bilateral_filter": RenderParams(denoise=DenoiseParams(enabled=True)),
-            "adjust_exposure": RenderParams(exposure=0.5),
-            "adjust_gamma": RenderParams(gamma=1.5),
-            "unsharp_mask": RenderParams(sharpen=SharpenParams(enabled=True)),
+            "bilateral_filter": ImageParameters(denoising=0.5),
+            "adjust_exposure": ImageParameters(exposure=0.5),
+            "adjust_gamma": ImageParameters(gamma=1.5),
+            "unsharp_mask": ImageParameters(sharpening=0.25),
         }
         for expected_stage, params in cases.items():
             with self.subTest(stage=expected_stage):
@@ -87,9 +85,9 @@ class PipelineStageSelectionTests(unittest.TestCase):
 
         render_image(
             _random_image(3),
-            RenderParams(
-                denoise=DenoiseParams(enabled=True),
-                sharpen=SharpenParams(enabled=True),
+            ImageParameters(
+                denoising=0.5,
+                sharpening=0.25,
                 exposure=0.5,
                 gamma=1.5,
             ),
@@ -99,11 +97,11 @@ class PipelineStageSelectionTests(unittest.TestCase):
 
 
 class PipelineToneTests(unittest.TestCase):
-    def test_neutral_mapped_parameters_return_identical_independent_copy(self) -> None:
+    def test_neutral_parameters_return_identical_independent_copy(self) -> None:
         source = _random_image(4, 8, 9)
         before = source.copy()
 
-        rendered = render_image(source, to_render_params(ImageParameters()))
+        rendered = render_image(source, ImageParameters())
 
         np.testing.assert_array_equal(rendered, source)
         self.assertFalse(np.shares_memory(rendered, source))
@@ -112,8 +110,8 @@ class PipelineToneTests(unittest.TestCase):
     def test_exposure_direction(self) -> None:
         source = np.array([[[0.2, 0.5, 0.8]]], dtype=np.float32)
 
-        brighter = render_image(source, RenderParams(exposure=1.0))
-        darker = render_image(source, RenderParams(exposure=-1.0))
+        brighter = render_image(source, ImageParameters(exposure=1.0))
+        darker = render_image(source, ImageParameters(exposure=-1.0))
 
         np.testing.assert_allclose(
             brighter, [[[0.28538418, 0.68583614, 1.0]]], atol=1e-6
@@ -123,8 +121,8 @@ class PipelineToneTests(unittest.TestCase):
     def test_gamma_direction_above_and_below_one(self) -> None:
         source = np.array([[[0.25, 0.5, 0.81]]], dtype=np.float32)
 
-        brighter = render_image(source, RenderParams(gamma=2.0))
-        darker = render_image(source, RenderParams(gamma=0.5))
+        brighter = render_image(source, ImageParameters(gamma=2.0))
+        darker = render_image(source, ImageParameters(gamma=0.5))
 
         np.testing.assert_allclose(brighter, [[[0.5, 0.70710677, 0.9]]], atol=1e-6)
         np.testing.assert_allclose(darker, [[[0.0625, 0.25, 0.6561]]], atol=1e-6)
@@ -132,14 +130,14 @@ class PipelineToneTests(unittest.TestCase):
     def test_exposure_overshoot_is_clipped_after_later_stages(self) -> None:
         source = np.full((4, 4, 3), 0.9, dtype=np.float32)
 
-        rendered = render_image(source, RenderParams(exposure=2.0, gamma=0.5))
+        rendered = render_image(source, ImageParameters(exposure=2.0, gamma=0.5))
 
         np.testing.assert_array_equal(rendered, 1.0)
 
     def test_combined_render_matches_manual_stage_composition(self) -> None:
         source = _random_image(8)
-        params = to_render_params(
-            ImageParameters(exposure=0.25, gamma=1.5, denoising=0.5, sharpening=0.2)
+        params = ImageParameters(
+            exposure=0.25, gamma=1.5, denoising=0.5, sharpening=0.2
         )
 
         rendered = render_image(source, params)
@@ -164,17 +162,60 @@ class PipelineToneTests(unittest.TestCase):
             ("sharpening", 0.5),
         ):
             with self.subTest(name=name):
-                rendered = render_image(
-                    source, to_render_params(ImageParameters(**{name: value}))
-                )
+                rendered = render_image(source, ImageParameters(**{name: value}))
                 self.assertGreater(float(np.abs(rendered - source).max()), 1e-3)
 
+
+class PipelineStrengthTests(unittest.TestCase):
+    def test_denoising_strength_maps_to_expected_color_scale(self) -> None:
+        for strength, sigma_color in (
+            (1e-6, 0.001),
+            (0.1, 0.02),
+            (0.25, 0.05),
+            (0.5, 0.1),
+            (0.75, 0.15),
+            (1.0, 0.2),
+        ):
+            with (
+                self.subTest(strength=strength),
+                patch(
+                    "prismtune.image.pipeline.bilateral_filter",
+                    side_effect=lambda image, **_: image.copy(),
+                ) as bilateral,
+            ):
+                render_image(_random_image(10), ImageParameters(denoising=strength))
+                self.assertEqual(bilateral.call_args.kwargs["radius"], 2)
+                self.assertEqual(bilateral.call_args.kwargs["sigma_space"], 2.0)
+                self.assertAlmostEqual(
+                    bilateral.call_args.kwargs["sigma_color"], sigma_color
+                )
+
+    def test_sharpening_strength_maps_to_expected_detail_amount(self) -> None:
+        for strength, amount in ((0.25, 0.5), (0.5, 1.0), (0.75, 1.5), (1.0, 2.0)):
+            with (
+                self.subTest(strength=strength),
+                patch(
+                    "prismtune.image.pipeline.unsharp_mask",
+                    side_effect=lambda image, **_: image.copy(),
+                ) as unsharp,
+            ):
+                render_image(_random_image(11), ImageParameters(sharpening=strength))
+                self.assertEqual(unsharp.call_args.kwargs["sigma"], 1.0)
+                self.assertAlmostEqual(unsharp.call_args.kwargs["amount"], amount)
+
+    def test_parameter_type_is_checked_before_image_scan(self) -> None:
+        with (
+            patch("prismtune.image.pipeline.validate_image") as validate,
+            self.assertRaises(TypeError),
+        ):
+            render_image(_random_image(12), {"exposure": 0.5})
+        validate.assert_not_called()
 
 
 class PipelineOutputRangeTests(unittest.TestCase):
     def test_unsharp_overshoot_is_clipped_to_unit_range(self) -> None:
         source = _step_edge()
-        params = RenderParams(sharpen=SharpenParams(enabled=True, sigma=1.0, amount=3.0))
+        params = ImageParameters(sharpening=1.0)
 
         with patch(
             "prismtune.image.pipeline.unsharp_mask",
@@ -189,7 +230,7 @@ class PipelineOutputRangeTests(unittest.TestCase):
 
     def test_real_unsharp_output_stays_in_unit_range(self) -> None:
         source = _step_edge()
-        params = RenderParams(sharpen=SharpenParams(enabled=True, sigma=1.0, amount=3.0))
+        params = ImageParameters(sharpening=1.0)
 
         rendered = render_image(source, params)
 
@@ -197,7 +238,7 @@ class PipelineOutputRangeTests(unittest.TestCase):
 
     def test_nan_from_stage_is_not_masked_by_clip(self) -> None:
         source = _step_edge()
-        params = RenderParams(sharpen=SharpenParams(enabled=True, sigma=1.0, amount=3.0))
+        params = ImageParameters(sharpening=1.0)
         bad = np.full(source.shape, np.nan, dtype=np.float32)
 
         with (
@@ -209,7 +250,7 @@ class PipelineOutputRangeTests(unittest.TestCase):
     def test_source_is_not_modified_by_clipping(self) -> None:
         source = _step_edge()
         before = source.copy()
-        params = RenderParams(sharpen=SharpenParams(enabled=True, sigma=1.0, amount=3.0))
+        params = ImageParameters(sharpening=1.0)
 
         render_image(source, params)
 

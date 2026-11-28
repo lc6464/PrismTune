@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import sys
+from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -13,15 +13,19 @@ if str(PROJECT_ROOT) not in sys.path:
 from prismtune.image.io import decode_image, encode_image
 from prismtune.image.pipeline import render_image
 from prismtune.models.parameters import ImageParameters
-from prismtune.parameter_mapping import to_render_params
 
 
 def add_parameter_arguments(parser: argparse.ArgumentParser) -> None:
-    """添加四个公共参数；默认值均为中性值。"""
-    parser.add_argument("--exposure", type=float, default=0.0, help="EV, [-3, 3]")
-    parser.add_argument("--gamma", type=float, default=1.0, help="[0.25, 4]")
-    parser.add_argument("--denoising", type=float, default=0.0, help="[0, 1]")
-    parser.add_argument("--sharpening", type=float, default=0.0, help="[0, 1]")
+    """按图像参数模型的默认值和范围添加命令行参数"""
+    properties = ImageParameters.model_json_schema()["properties"]
+    for name in ("exposure", "gamma", "denoising", "sharpening"):
+        field = properties[name]
+        parser.add_argument(
+            f"--{name}",
+            type=float,
+            default=field["default"],
+            help=f"{field['description']} [{field['minimum']}, {field['maximum']}]",
+        )
 
 
 def image_parameters(args: argparse.Namespace) -> ImageParameters:
@@ -64,7 +68,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.lossless_webp and args.format != "WEBP":
         raise ValueError("--lossless-webp 只能与 --format WEBP 一起使用")
 
-    params = to_render_params(image_parameters(args))
+    params = image_parameters(args)
 
     source_bytes = args.input.read_bytes()
     source = decode_image(source_bytes)

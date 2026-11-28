@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, features
 
 from prismtune.image.io import decode_image, encode_image
-from scripts import benchmark_render_service, demo_image_io, demo_preview
+from scripts import demo_image_io, demo_preview
 
 WEBP_AVAILABLE = features.check("webp")
 
@@ -60,10 +60,16 @@ class DemoPreviewTests(unittest.TestCase):
 
 @unittest.skipUnless(WEBP_AVAILABLE, "Pillow build has no WebP support")
 class BenchmarkScriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from scripts import benchmark_render_service
+
+        cls.benchmark = benchmark_render_service
+
     def test_small_benchmark_reports_every_stage(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):
-            benchmark_render_service.main(
+            self.benchmark.main(
                 ["--synthetic-size", "64x48", "--runs", "2", "--max-size", "32"]
             )
 
@@ -89,7 +95,7 @@ class BenchmarkScriptTests(unittest.TestCase):
     def test_noise_content_option_is_reported(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):
-            benchmark_render_service.main(
+            self.benchmark.main(
                 [
                     "--synthetic-size",
                     "40x30",
@@ -106,9 +112,9 @@ class BenchmarkScriptTests(unittest.TestCase):
 
     def test_rejects_invalid_runs_and_missing_input(self) -> None:
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-            benchmark_render_service.parse_args(["--runs", "0"])
+            self.benchmark.parse_args(["--runs", "0"])
         with self.assertRaises(FileNotFoundError):
-            benchmark_render_service.main(["--input", "missing-file.png"])
+            self.benchmark.main(["--input", "missing-file.png"])
 
 
 class DemoImageIoTests(unittest.TestCase):

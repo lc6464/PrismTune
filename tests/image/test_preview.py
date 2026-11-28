@@ -1,7 +1,7 @@
 """Image Preview V1 的尺寸、数据所有权、复用和集成测试。"""
 
-from io import BytesIO
 import unittest
+from io import BytesIO
 from unittest.mock import patch
 
 import numpy as np
@@ -10,10 +10,7 @@ from PIL import Image, features
 from prismtune.image.io import decode_image, encode_image
 from prismtune.image.pipeline import render_image
 from prismtune.image.preview import _preview_size, prepare_preview_source
-from prismtune.image.render_params import DenoiseParams, RenderParams, SharpenParams
 from prismtune.models.parameters import ImageParameters
-from prismtune.parameter_mapping import to_render_params
-
 
 WEBP_AVAILABLE = features.check("webp")
 
@@ -148,8 +145,8 @@ class PreviewReuseTests(unittest.TestCase):
             max_height=10,
         )
         before = preview_source.copy()
-        params_a = RenderParams(sharpen=SharpenParams(enabled=True, amount=0.7))
-        params_b = RenderParams(denoise=DenoiseParams(enabled=True, radius=1))
+        params_a = ImageParameters(sharpening=0.35)
+        params_b = ImageParameters(denoising=0.5)
 
         result_a = render_image(preview_source, params_a)
         result_b = render_image(preview_source, params_b)
@@ -164,21 +161,14 @@ class PreviewReuseTests(unittest.TestCase):
     def test_neutral_render_stays_disabled_and_independent(self) -> None:
         preview_source = prepare_preview_source(_image(4, 5))
 
-        result = render_image(preview_source, RenderParams())
+        result = render_image(preview_source, ImageParameters())
 
         np.testing.assert_array_equal(result, preview_source)
         self.assertFalse(np.shares_memory(result, preview_source))
 
-    def test_original_render_params_reach_pipeline_unchanged(self) -> None:
+    def test_public_strength_reaches_pipeline_without_modification(self) -> None:
         preview_source = prepare_preview_source(_image(5, 6))
-        params = RenderParams(
-            denoise=DenoiseParams(
-                enabled=True,
-                radius=2,
-                sigma_space=3.0,
-                sigma_color=0.2,
-            )
-        )
+        params = ImageParameters(denoising=1.0)
 
         with patch(
             "prismtune.image.pipeline.bilateral_filter",
@@ -189,10 +179,9 @@ class PreviewReuseTests(unittest.TestCase):
         bilateral.assert_called_once()
         self.assertEqual(
             bilateral.call_args.kwargs,
-            {"radius": 2, "sigma_space": 3.0, "sigma_color": 0.2},
+            {"radius": 2, "sigma_space": 2.0, "sigma_color": 0.2},
         )
-        self.assertEqual(params.denoise.radius, 2)
-        self.assertEqual(params.denoise.sigma_space, 3.0)
+        self.assertEqual(params.denoising, 1.0)
 
 
 class PreviewIntegrationTests(unittest.TestCase):
@@ -210,7 +199,7 @@ class PreviewIntegrationTests(unittest.TestCase):
             max_width=9,
             max_height=9,
         )
-        rendered = render_image(preview_source, RenderParams())
+        rendered = render_image(preview_source, ImageParameters())
         webp = encode_image(rendered, format="WEBP", quality=80)
 
         with Image.open(BytesIO(webp)) as decoded:
@@ -248,9 +237,7 @@ class PreviewEndToEndTests(unittest.TestCase):
         self.preview_before = self.preview_source.copy()
 
     def _render(self, **parameters: float) -> np.ndarray:
-        return render_image(
-            self.preview_source, to_render_params(ImageParameters(**parameters))
-        )
+        return render_image(self.preview_source, ImageParameters(**parameters))
 
     def test_decoded_original_and_preview_follow_image_contract(self) -> None:
         cases = ((self.original, (40, 60, 3)), (self.preview_source, (20, 30, 3)))
@@ -317,7 +304,7 @@ class PreviewEndToEndTests(unittest.TestCase):
                     self.assertLess(float(error.mean()), 12.0)
 
     def test_full_resolution_and_preview_share_pipeline_semantics(self) -> None:
-        params = to_render_params(ImageParameters(exposure=0.5, gamma=1.4))
+        params = ImageParameters(exposure=0.5, gamma=1.4)
 
         full = render_image(self.original, params)
         preview = render_image(self.preview_source, params)

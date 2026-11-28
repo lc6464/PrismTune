@@ -8,9 +8,6 @@ from pydantic import ValidationError
 
 from prismtune.image.algorithms import adjust_exposure, adjust_gamma
 from prismtune.models.parameters import ImageParameters
-from prismtune.models.requests import ParameterUpdate, RevisionRequest
-from prismtune.models.snapshot import ParameterSnapshot
-from prismtune.session import ProjectSession
 
 
 class ToneTransformTests(unittest.TestCase):
@@ -69,14 +66,18 @@ class ToneTransformTests(unittest.TestCase):
 
         actual = adjust_gamma(image, 2.0)
 
-        np.testing.assert_allclose(actual, [[[-0.5, 0.5, 1.2], [0.0, 1.0, 0.25]]], atol=1e-7)
+        np.testing.assert_allclose(
+            actual, [[[-0.5, 0.5, 1.2], [0.0, 1.0, 0.25]]], atol=1e-7
+        )
         np.testing.assert_array_equal(image, before)
         self.assertEqual(actual.dtype, np.float32)
         self.assertFalse(np.shares_memory(actual, image))
         np.testing.assert_allclose(adjust_gamma(actual, 0.5), before, atol=2e-7)
 
     def test_transforms_accept_readonly_strided_input(self) -> None:
-        image = np.random.default_rng(2026).random((7, 11, 3), dtype=np.float32)[::2, ::-2]
+        image = np.random.default_rng(2026).random((7, 11, 3), dtype=np.float32)[
+            ::2, ::-2
+        ]
         before = image.copy()
         image.flags.writeable = False
 
@@ -98,7 +99,11 @@ class ToneTransformTests(unittest.TestCase):
                 for value in (math.inf, -math.inf, math.nan):
                     with self.assertRaises(ValueError):
                         function(image, value)
-                for invalid in (image.astype(np.float64), image[..., 0], image + np.inf):
+                for invalid in (
+                    image.astype(np.float64),
+                    image[..., 0],
+                    image + np.inf,
+                ):
                     with self.assertRaises(ValueError):
                         function(invalid)
         for gamma in (0.0, -1.0, math.ulp(0.0)):
@@ -112,28 +117,13 @@ class ToneParametersTests(unittest.TestCase):
         self.assertEqual((defaults.exposure, defaults.gamma), (0.0, 1.0))
         for gamma in (0.25, 4.0):
             parameters = ImageParameters(gamma=gamma)
-            self.assertEqual(ImageParameters.model_validate_json(parameters.model_dump_json()), parameters)
+            self.assertEqual(
+                ImageParameters.model_validate_json(parameters.model_dump_json()),
+                parameters,
+            )
         for gamma in (0.0, 0.24, 4.01, math.nan, math.inf, True):
             with self.subTest(gamma=gamma), self.assertRaises(ValidationError):
                 ImageParameters(gamma=gamma)
-
-    def test_gamma_patch_undo_and_snapshot_roundtrip(self) -> None:
-        session = ProjectSession()
-        snapshot = session.commit(
-            ParameterUpdate(expected_revision=0, parameters={"gamma": 2.0})
-        )
-        self.assertEqual(snapshot.current_parameters.gamma, 2.0)
-        self.assertEqual(snapshot.current_parameters.exposure, 0.0)
-        restored = ParameterSnapshot.model_validate_json(snapshot.model_dump_json())
-        self.assertEqual(restored, snapshot)
-
-        unchanged = session.snapshot
-        with self.assertRaises(ValidationError):
-            session.commit(ParameterUpdate(expected_revision=1, parameters={"gamma": 0.0}))
-        self.assertIs(session.snapshot, unchanged)
-        snapshot = session.undo(RevisionRequest(expected_revision=1))
-        self.assertEqual(snapshot.current_parameters.gamma, 1.0)
-        self.assertEqual(snapshot.revision, 2)
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ def _png(height: int = 32, width: int = 48, seed: int = 0) -> bytes:
         return buffer.getvalue()
 
 
-_PREVIEW = (_rgb8(4, 6).astype(np.float32) / np.float32(255.0))
+_PREVIEW = _rgb8(4, 6).astype(np.float32) / np.float32(255.0)
 _PREVIEW.flags.writeable = False
 _METRICS = compute_image_metrics(_PREVIEW)
 
@@ -152,25 +152,24 @@ class RenderKeyTests(unittest.TestCase):
     def test_source_identity_and_preview_size_are_part_of_key(self) -> None:
         parameters = ImageParameters(exposure=0.5)
         base = _key(_fake_source("a" * 64), parameters)
-        larger = (_rgb8(8, 12).astype(np.float32) / np.float32(255.0))
+        larger = _rgb8(8, 12).astype(np.float32) / np.float32(255.0)
 
         self.assertEqual(base, _key(_fake_source("a" * 64), parameters))
         self.assertNotEqual(base, _key(_fake_source("b" * 64), parameters))
         self.assertNotEqual(base, _key(_fake_source("a" * 64, larger), parameters))
 
-    def test_encoding_and_pipeline_version_are_part_of_key(self) -> None:
+    def test_encoding_options_are_part_of_key(self) -> None:
         source = _fake_source()
         parameters = ImageParameters(exposure=0.5)
         base = _key(source, parameters)
 
         for change in ({"quality": 81}, {"method": 6}):
             changed = MappingProxyType(dict(rs.PREVIEW_ENCODING) | change)
-            with self.subTest(change=change), patch.object(
-                rs, "PREVIEW_ENCODING", changed
+            with (
+                self.subTest(change=change),
+                patch.object(rs, "PREVIEW_ENCODING", changed),
             ):
                 self.assertNotEqual(_key(source, parameters), base)
-        with patch.object(rs, "PIPELINE_VERSION", rs.PIPELINE_VERSION + 1):
-            self.assertNotEqual(_key(source, parameters), base)
         self.assertEqual(_key(source, parameters), base)
 
     def test_preview_encoding_uses_shared_webp_method(self) -> None:
@@ -708,7 +707,6 @@ class SessionOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             hashlib.sha256(_png(seed=4)).hexdigest(),
         )
         self.assertTrue(await self.install(*latest))
-
 
 
 class SameImageStaleResultTests(unittest.IsolatedAsyncioTestCase):

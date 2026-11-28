@@ -1,26 +1,16 @@
-"""公共图像参数模型的默认值、边界、序列化和兼容性测试。"""
+"""公共图像参数模型的默认值、边界和序列化测试"""
 
 import unittest
 
 from pydantic import ValidationError
 
 from prismtune.models.parameters import ImageParameters
-from prismtune.parameter_limits import (
-    DENOISING_MAX,
-    DENOISING_MIN,
-    EXPOSURE_MAX,
-    EXPOSURE_MIN,
-    GAMMA_MAX,
-    GAMMA_MIN,
-    SHARPENING_MAX,
-    SHARPENING_MIN,
-)
 
 BOUNDS = {
-    "exposure": (EXPOSURE_MIN, EXPOSURE_MAX),
-    "gamma": (GAMMA_MIN, GAMMA_MAX),
-    "denoising": (DENOISING_MIN, DENOISING_MAX),
-    "sharpening": (SHARPENING_MIN, SHARPENING_MAX),
+    "exposure": (-3.0, 3.0),
+    "gamma": (0.25, 4.0),
+    "denoising": (0.0, 1.0),
+    "sharpening": (0.0, 1.0),
 }
 
 
@@ -33,7 +23,7 @@ class ImageParametersTests(unittest.TestCase):
             {"exposure": 0.0, "gamma": 1.0, "denoising": 0.0, "sharpening": 0.0},
         )
 
-    def test_schema_bounds_come_from_shared_limits(self) -> None:
+    def test_schema_describes_parameter_bounds(self) -> None:
         properties = ImageParameters.model_json_schema()["properties"]
 
         for name, (minimum, maximum) in BOUNDS.items():
@@ -54,8 +44,9 @@ class ImageParametersTests(unittest.TestCase):
     def test_rejects_bool_nan_inf_and_non_numeric_types(self) -> None:
         for name in BOUNDS:
             for value in (True, float("nan"), float("inf"), float("-inf"), "0.5", None):
-                with self.subTest(name=name, value=value), self.assertRaises(
-                    ValidationError
+                with (
+                    self.subTest(name=name, value=value),
+                    self.assertRaises(ValidationError),
                 ):
                     ImageParameters(**{name: value})
 
@@ -83,7 +74,7 @@ class ImageParametersTests(unittest.TestCase):
 
         self.assertEqual(restored, parameters)
 
-    def test_legacy_payloads_fill_neutral_defaults(self) -> None:
+    def test_partial_parameters_fill_neutral_defaults(self) -> None:
         exposure_only = ImageParameters.model_validate({"exposure": 0.5})
         exposure_gamma = ImageParameters.model_validate({"exposure": 0.5, "gamma": 1.2})
 

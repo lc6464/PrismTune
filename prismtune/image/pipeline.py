@@ -1,56 +1,61 @@
-"""固定顺序的 Image Render Pipeline V1。
-   管道的实现
-"""
+"""根据统一图像参数执行固定顺序的全局图像处理"""
 
 import numpy as np
 
-# 图像处理算法
+from ..models.parameters import ImageParameters
 from .algorithms import adjust_exposure, adjust_gamma, bilateral_filter, unsharp_mask
-
-# 图像校验（输入和输出共用）
 from .core import validate_image, validate_rgb_array
 
-# 定义渲染参数
-from .render_params import RenderParams
+# 降噪和锐化的初始映射，后续根据图像实验校准
+_DENOISE_RADIUS = 2
+_DENOISE_SIGMA_SPACE = 2.0
+_DENOISE_SIGMA_COLOR_SCALE = 0.2
+_DENOISE_SIGMA_COLOR_FLOOR = 0.001
+_SHARPEN_SIGMA = 1.0
+_SHARPEN_AMOUNT_SCALE = 2.0
 
-# 渲染语义版本：算法、处理顺序或裁剪规则改变输出时递增，使预览缓存键随之变化
-PIPELINE_VERSION = 1
 
+def render_image(source: np.ndarray, parameters: ImageParameters) -> np.ndarray:
+    """按统一参数依次进行降噪、曝光、Gamma 和锐化，返回标准图像
 
-def render_image(source: np.ndarray, params: RenderParams) -> np.ndarray:
-    """输入不可变源图和渲染参数，按固定顺序返回新的渲染结果。
-
-    执行顺序为 Bilateral、曝光、Gamma、Unsharp Mask，参数无法改变顺序。
-    每次调用都从 ``source`` 重新开始，不缓存或复用先前结果；所有阶段关闭时
-    也返回独立副本。
+    输入为范围 [0, 1] 的 (H, W, 3) float32 sRGB 编码图像。
+    每次从源图重新处理，返回独立数组，所有阶段关闭时返回原图副本。
+    降噪强度映射到颜色尺度，锐化强度映射到细节倍率；0 表示关闭。
+    中间越界值保留至全部调节结束，再校验有限性并统一裁剪。
     """
+    # 校验参数模型和标准源图
+    if not isinstance(parameters, ImageParameters):
+        raise TypeError("parameters 必须是 ImageParameters")
     validate_image(source)
-    if not isinstance(params, RenderParams):
-        raise TypeError("params 必须是 RenderParams")
 
     # 各阶段可能返回新数组，但这里先复制一次，保证任何情况下都不改动 source
     result = source.copy()
 
-    if params.denoise.enabled:
+    # 按用户强度映射双边滤波颜色尺度，正强度保留原有最小尺度
+    if parameters.denoising > 0.0:
         result = bilateral_filter(
             result,
-            radius=params.denoise.radius,
-            sigma_space=params.denoise.sigma_space,
-            sigma_color=params.denoise.sigma_color,
+            radius=_DENOISE_RADIUS,
+            sigma_space=_DENOISE_SIGMA_SPACE,
+            sigma_color=max(
+                _DENOISE_SIGMA_COLOR_FLOOR,
+                _DENOISE_SIGMA_COLOR_SCALE * parameters.denoising,
+            ),
         )
 
-    if params.exposure != 0.0:
-        result = adjust_exposure(result, exposure=params.exposure)
+    # 先在线性域调整曝光，再在编码域调整 Gamma
+    if parameters.exposure != 0.0:
+        result = adjust_exposure(result, exposure=parameters.exposure)
 
-    if params.gamma != 1.0:
-        result = adjust_gamma(result, gamma=params.gamma)
+    if parameters.gamma != 1.0:
+        result = adjust_gamma(result, gamma=parameters.gamma)
 
     # 根据参数决定是否执行 Unsharp Mask 锐化
-    if params.sharpen.enabled:
+    if parameters.sharpening > 0.0:
         result = unsharp_mask(
             result,
-            sigma=params.sharpen.sigma,
-            amount=params.sharpen.amount,
+            sigma=_SHARPEN_SIGMA,
+            amount=_SHARPEN_AMOUNT_SCALE * parameters.sharpening,
         )
 
     # 中间结果允许超出 [0, 1]；先检查有限性和布局，再统一裁剪

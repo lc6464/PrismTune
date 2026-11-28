@@ -20,7 +20,7 @@ from PIL import Image
 
 from .image.io import WEBP_METHOD, decode_image, encode_image
 from .image.metrics import ImageMetrics, compute_image_metrics
-from .image.pipeline import PIPELINE_VERSION, render_image
+from .image.pipeline import render_image
 from .image.preview import prepare_preview_source
 from .image.render_params import RenderParams
 from .models.parameters import ImageParameters
@@ -70,12 +70,11 @@ class PreviewResult:
 
 
 def compute_render_key(source: SourceImages, params: RenderParams) -> str:
-    """由源图内容、预览尺寸、渲染语义与编码配置计算缓存键，不含 revision"""
+    """由源图内容、预览尺寸、执行参数与编码配置计算缓存键"""
     height, width = source.preview_source.shape[:2]
     payload = {
         "source_hash": source.source_hash,
         "preview_size": [width, height],
-        "pipeline_version": PIPELINE_VERSION,
         "render_params": asdict(params),
         "encoding": dict(PREVIEW_ENCODING),
     }

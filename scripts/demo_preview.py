@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import sys
+from pathlib import Path
 from time import perf_counter
 
 import numpy as np
@@ -17,8 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from prismtune.image.io import decode_image, encode_image
 from prismtune.image.pipeline import render_image
 from prismtune.image.preview import prepare_preview_source
-from prismtune.image.render_params import DenoiseParams, RenderParams, SharpenParams
-from prismtune.parameter_mapping import to_render_params
+from prismtune.models.parameters import ImageParameters
 from scripts.demo_image_io import add_parameter_arguments, image_parameters
 
 
@@ -70,7 +69,9 @@ def _save_comparison(before: np.ndarray, after: np.ndarray, path: Path) -> None:
     header_height = 32
     with Image.fromarray(_rgb8(before)) as before_image:
         with Image.fromarray(_rgb8(after)) as after_image:
-            with Image.new("RGB", (width * 2, height + header_height), "white") as canvas:
+            with Image.new(
+                "RGB", (width * 2, height + header_height), "white"
+            ) as canvas:
                 canvas.paste(before_image, (0, header_height))
                 canvas.paste(after_image, (width, header_height))
                 draw = ImageDraw.Draw(canvas)
@@ -84,16 +85,9 @@ def _run_order_experiment(source: np.ndarray) -> None:
     target_width = max(1, sample.shape[1] // 2)
     target_height = max(1, sample.shape[0] // 2)
     cases = {
-        "bilateral": RenderParams(
-            denoise=DenoiseParams(enabled=True, radius=2),
-        ),
-        "unsharp": RenderParams(
-            sharpen=SharpenParams(enabled=True, sigma=1.0, amount=0.5),
-        ),
-        "combined": RenderParams(
-            denoise=DenoiseParams(enabled=True, radius=2),
-            sharpen=SharpenParams(enabled=True, sigma=1.0, amount=0.5),
-        ),
+        "bilateral": ImageParameters(denoising=0.5),
+        "unsharp": ImageParameters(sharpening=0.25),
+        "combined": ImageParameters(denoising=0.5, sharpening=0.25),
     }
     print(
         "Order experiment "
@@ -122,7 +116,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if args.input is not None and not args.input.is_file():
         raise FileNotFoundError(f"输入文件不存在或不是普通文件: {args.input}")
-    example_params = to_render_params(image_parameters(args))
+    example_params = image_parameters(args)
 
     output_dir = args.output_dir.resolve()
     outputs = {
@@ -146,7 +140,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     prepare_seconds = perf_counter() - started
 
-    neutral = render_image(preview_source, RenderParams())
+    neutral = render_image(preview_source, ImageParameters())
     started = perf_counter()
     enhanced = render_image(preview_source, example_params)
     first_render_seconds = perf_counter() - started

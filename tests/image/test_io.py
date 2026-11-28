@@ -1,10 +1,10 @@
 """Image I/O V1 的解码、编码、安全限制和 Pipeline 集成测试。"""
 
-from io import BytesIO
 import struct
 import unittest
-from unittest.mock import patch
 import zlib
+from io import BytesIO
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageCms, ImageFile, features
@@ -18,8 +18,7 @@ from prismtune.image.io import (
     encode_image,
 )
 from prismtune.image.pipeline import render_image
-from prismtune.image.render_params import DenoiseParams, RenderParams, SharpenParams
-
+from prismtune.models.parameters import ImageParameters
 
 WEBP_AVAILABLE = features.check("webp")
 
@@ -823,9 +822,7 @@ class DecodeColorKeyAndOrientationTests(unittest.TestCase):
 
         quantized = np.rint(decode_image(data) * np.float32(255.0)).astype(np.uint8)
 
-        np.testing.assert_array_equal(
-            quantized, [[[255, 255, 255], [128, 128, 128]]]
-        )
+        np.testing.assert_array_equal(quantized, [[[255, 255, 255], [128, 128, 128]]])
 
     def test_rgb_color_key_transparency_is_composited(self) -> None:
         pixels = np.array([[[255, 0, 0], [0, 0, 255]]], dtype=np.uint8)
@@ -935,10 +932,7 @@ class ImageIoPipelineIntegrationTests(unittest.TestCase):
         input_bytes = _image_bytes(Image.fromarray(original_rgb8), "PNG")
         source = decode_image(input_bytes)
         before = source.copy()
-        params = RenderParams(
-            denoise=DenoiseParams(enabled=True, radius=1),
-            sharpen=SharpenParams(enabled=True, sigma=1.0, amount=0.5),
-        )
+        params = ImageParameters(denoising=0.5, sharpening=0.25)
 
         rendered = render_image(source, params)
         output_bytes = encode_image(rendered, format="PNG")
