@@ -18,5 +18,9 @@ dependencies = [
     "uvicorn[standard]>=0.54,<1.0",
 ]
 
+[project.optional-dependencies]
+# 测试中的 HTTP 客户端（httpx.AsyncClient + ASGITransport）
+test = ["httpx>=0.28,<1"]
+
 [tool.setuptools.packages.find]
 include = ["prismtune*"]

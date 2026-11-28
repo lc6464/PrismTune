@@ -20,6 +20,9 @@ class PreviewState:
     preview_version: int = 0
     rendered_revision: int | None = None
     result: PreviewResult | None = None
+    # 预览失败只对记录时的 revision 有效；之后的提交即使未完成渲染，也不再报告该错误
+    failed_revision: int | None = None
+    error: str | None = None
 
     @property
     def render_key(self) -> str | None:
@@ -49,6 +52,8 @@ class ProjectSession:
             history=ParameterHistory(limit=history_limit)
         )
         self._source: SourceImages | None = None
+        self._project_id: str | None = None
+        self._source_path: str | None = None
         self._preview = PreviewState()
         self._latest_upload = 0
         self._accepted_upload = 0
@@ -64,6 +69,16 @@ class ProjectSession:
         return self._source
 
     @property
+    def project_id(self) -> str | None:
+        """当前活动项目标识；每次接受新图片生成新的项目，尚无图片时为 None"""
+        return self._project_id
+
+    @property
+    def source_path(self) -> str | None:
+        """当前原图相对于数据根目录的路径（POSIX 分隔符），不含服务器绝对路径"""
+        return self._source_path
+
+    @property
     def preview_state(self) -> PreviewState:
         """当前预览状态；rendered_revision 小于 revision 时表示预览已过期"""
         return self._preview
@@ -74,7 +89,12 @@ class ProjectSession:
         return self._latest_upload
 
     def accept_source(
-        self, ticket: int, source: SourceImages
+        self,
+        ticket: int,
+        source: SourceImages,
+        *,
+        project_id: str | None = None,
+        source_path: str | None = None,
     ) -> ParameterSnapshot | None:
         """以最新上传凭证接受新图片，凭证过期或已使用时返回 None 且不改变状态
 
@@ -91,6 +111,8 @@ class ProjectSession:
         previous = self._snapshot
         self._accepted_upload = ticket
         self._source = source
+        self._project_id = project_id
+        self._source_path = source_path
         self._preview = PreviewState(preview_version=self._preview.preview_version)
         self._snapshot = ParameterSnapshot(
             revision=previous.revision + 1,
@@ -114,6 +136,26 @@ class ProjectSession:
             preview_version=current.preview_version + 1,
             rendered_revision=expected_revision,
             result=result,
+        )
+        return True
+
+    def mark_preview_failed(self, revision: int, message: str) -> bool:
+        """记录当前 revision 的预览失败，成功返回 True；不改变 revision、历史与版本号
+
+        旧 revision 的失败已与当前参数无关，直接忽略。已显示的预览结果保留，
+        客户端按 failed_revision 判断当前请求是否失败。
+        """
+        if not isinstance(message, str) or not message:
+            raise ValueError("message 必须是非空字符串")
+        if revision != self._snapshot.revision or self._source is None:
+            return False
+        current = self._preview
+        self._preview = PreviewState(
+            preview_version=current.preview_version,
+            rendered_revision=current.rendered_revision,
+            result=current.result,
+            failed_revision=revision,
+            error=message,
         )
         return True
 

@@ -374,5 +374,86 @@ class InstallPreviewTests(unittest.TestCase):
         self.assertLess(session.preview_state.rendered_revision, newer.revision)
 
 
+
+class ProjectIdentityTests(unittest.TestCase):
+    def test_accept_records_project_id_and_relative_source_path(self) -> None:
+        session = ProjectSession()
+
+        session.accept_source(
+            session.begin_upload(),
+            _source(),
+            project_id="p1",
+            source_path="projects/p1/source/original.png",
+        )
+
+        self.assertEqual(session.project_id, "p1")
+        self.assertEqual(session.source_path, "projects/p1/source/original.png")
+
+    def test_rejected_upload_keeps_previous_project_identity(self) -> None:
+        session = ProjectSession()
+        stale = session.begin_upload()
+        latest = session.begin_upload()
+        session.accept_source(latest, _source(), project_id="new", source_path="n")
+
+        rejected = session.accept_source(
+            stale, _source("b" * 64), project_id="old", source_path="o"
+        )
+        self.assertIsNone(rejected)
+        self.assertEqual((session.project_id, session.source_path), ("new", "n"))
+
+    def test_identity_is_none_before_any_image(self) -> None:
+        session = ProjectSession()
+
+        self.assertIsNone(session.project_id)
+        self.assertIsNone(session.source_path)
+
+
+class PreviewFailureTests(unittest.TestCase):
+    def test_current_revision_failure_is_recorded_without_side_effects(self) -> None:
+        session = ProjectSession()
+        snapshot = _with_source(session)
+        session.install_preview(snapshot.revision, _result())
+        newer = _commit(session, exposure=0.5)
+        installed = session.preview_state
+
+        self.assertTrue(session.mark_preview_failed(newer.revision, "失败"))
+
+        state = session.preview_state
+        self.assertIsNot(state, installed)
+        self.assertEqual((state.failed_revision, state.error), (newer.revision, "失败"))
+        self.assertEqual(state.preview_version, installed.preview_version)
+        self.assertIs(state.result, installed.result)
+        self.assertIs(session.snapshot, newer)
+
+    def test_failure_for_old_revision_or_without_image_is_ignored(self) -> None:
+        session = ProjectSession()
+        self.assertFalse(session.mark_preview_failed(0, "失败"))
+        old = _with_source(session)
+        _commit(session, exposure=0.5)
+
+        self.assertFalse(session.mark_preview_failed(old.revision, "失败"))
+        self.assertIsNone(session.preview_state.failed_revision)
+
+    def test_successful_install_and_new_image_clear_failure(self) -> None:
+        session = ProjectSession()
+        snapshot = _with_source(session)
+        session.mark_preview_failed(snapshot.revision, "失败")
+
+        session.install_preview(snapshot.revision, _result())
+        self.assertIsNone(session.preview_state.error)
+
+        replaced = session.accept_source(session.begin_upload(), _source("b" * 64))
+        session.mark_preview_failed(replaced.revision, "失败")
+        again = session.accept_source(session.begin_upload(), _source("c" * 64))
+        self.assertIsNone(session.preview_state.failed_revision)
+        self.assertGreater(again.revision, replaced.revision)
+
+    def test_empty_message_is_rejected(self) -> None:
+        session = ProjectSession()
+        snapshot = _with_source(session)
+        with self.assertRaises(ValueError):
+            session.mark_preview_failed(snapshot.revision, "")
+
+
 if __name__ == "__main__":
     unittest.main()

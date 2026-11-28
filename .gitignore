@@ -224,3 +224,6 @@ __marimo__/
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# PrismTune 项目运行数据（上传原图、缓存与导出）
+data/
