@@ -3,7 +3,16 @@
 import numpy as np
 
 from ..models.parameters import ImageParameters
-from .algorithms import adjust_exposure, adjust_gamma, bilateral_filter, unsharp_mask
+from .algorithms import (
+    adjust_exposure,
+    adjust_gamma,
+    bilateral_filter,
+    unsharp_mask,
+    validate_bilateral_parameters,
+    validate_exposure_parameters,
+    validate_gamma_parameters,
+    validate_unsharp_parameters,
+)
 from .core import validate_image, validate_rgb_array
 
 # 降噪和锐化的初始映射，后续根据图像实验校准
@@ -23,43 +32,71 @@ def render_image(source: np.ndarray, parameters: ImageParameters) -> np.ndarray:
     降噪强度映射到颜色尺度，锐化强度映射到细节倍率；0 表示关闭。
     中间越界值保留至全部调节结束，再校验有限性并统一裁剪。
     """
-    # 校验参数模型和标准源图
+    # 校验统一参数快照，model_copy 的更新也在此处重新校验
     if not isinstance(parameters, ImageParameters):
         raise TypeError("parameters 必须是 ImageParameters")
+    parameters = ImageParameters.model_validate(parameters.model_dump())
+
+    # 在图像扫描与分配前完成强度映射及各启用阶段的参数校验
+    denoise_sigma_color = max(
+        _DENOISE_SIGMA_COLOR_FLOOR,
+        _DENOISE_SIGMA_COLOR_SCALE * parameters.denoising,
+    )
+    sharpen_amount = _SHARPEN_AMOUNT_SCALE * parameters.sharpening
+    if parameters.denoising > 0.0:
+        validate_bilateral_parameters(
+            _DENOISE_RADIUS, _DENOISE_SIGMA_SPACE, denoise_sigma_color
+        )
+    if parameters.exposure != 0.0:
+        validate_exposure_parameters(parameters.exposure)
+    if parameters.gamma != 1.0:
+        validate_gamma_parameters(parameters.gamma)
+    if parameters.sharpening > 0.0:
+        validate_unsharp_parameters(_SHARPEN_SIGMA, sharpen_amount)
     validate_image(source)
 
-    # 各阶段可能返回新数组，但这里先复制一次，保证任何情况下都不改动 source
-    result = source.copy()
+    # 原图只读，后续各阶段写回本次渲染独有的工作图
+    working_image = source.copy()
 
     # 按用户强度映射双边滤波颜色尺度，正强度保留原有最小尺度
     if parameters.denoising > 0.0:
-        result = bilateral_filter(
-            result,
+        working_image = bilateral_filter(
+            working_image,
             radius=_DENOISE_RADIUS,
             sigma_space=_DENOISE_SIGMA_SPACE,
-            sigma_color=max(
-                _DENOISE_SIGMA_COLOR_FLOOR,
-                _DENOISE_SIGMA_COLOR_SCALE * parameters.denoising,
-            ),
+            sigma_color=denoise_sigma_color,
+            output_buffer=working_image,
+            validate=False,
         )
 
     # 先在线性域调整曝光，再在编码域调整 Gamma
     if parameters.exposure != 0.0:
-        result = adjust_exposure(result, exposure=parameters.exposure)
+        working_image = adjust_exposure(
+            working_image,
+            exposure=parameters.exposure,
+            output_buffer=working_image,
+            validate=False,
+        )
 
     if parameters.gamma != 1.0:
-        result = adjust_gamma(result, gamma=parameters.gamma)
+        working_image = adjust_gamma(
+            working_image,
+            gamma=parameters.gamma,
+            output_buffer=working_image,
+            validate=False,
+        )
 
     # 根据参数决定是否执行 Unsharp Mask 锐化
     if parameters.sharpening > 0.0:
-        result = unsharp_mask(
-            result,
+        working_image = unsharp_mask(
+            working_image,
             sigma=_SHARPEN_SIGMA,
-            amount=_SHARPEN_AMOUNT_SCALE * parameters.sharpening,
+            amount=sharpen_amount,
+            output_buffer=working_image,
+            validate=False,
         )
 
     # 中间结果允许超出 [0, 1]；先检查有限性和布局，再统一裁剪
-    validate_rgb_array(result)
-    np.clip(result, 0.0, 1.0, out=result)
-    validate_image(result)
-    return result
+    validate_rgb_array(working_image)
+    np.clip(working_image, 0.0, 1.0, out=working_image)
+    return working_image

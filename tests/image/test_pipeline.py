@@ -14,7 +14,12 @@ from prismtune.image.algorithms import (
 from prismtune.image.pipeline import render_image
 from prismtune.models.parameters import ImageParameters
 
-STAGES = ("bilateral_filter", "adjust_exposure", "adjust_gamma", "unsharp_mask")
+STAGES = (
+    "bilateral_filter",
+    "adjust_exposure",
+    "adjust_gamma",
+    "unsharp_mask",
+)
 
 
 def _step_edge(height: int = 8, width: int = 8) -> np.ndarray:

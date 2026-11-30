@@ -32,3 +32,52 @@ def validate_image(image: np.ndarray) -> None:
     # 检查标准图像的数值范围
     if np.any(image < 0.0) or np.any(image > 1.0):
         raise ValueError("image 的值必须位于 [0.0, 1.0] 范围内")
+
+
+def validate_image_buffer(
+    name: str, buffer: np.ndarray, shape: tuple[int, ...]
+) -> None:
+    """校验指定形状的可写 float32 图像缓冲区"""
+    # 检查存储的类型、形状和可写性，旧像素值可由后续计算覆盖
+    if not isinstance(buffer, np.ndarray):
+        raise TypeError(f"{name} 必须是 numpy.ndarray")
+    if buffer.shape != shape:
+        raise ValueError(f"{name} 的形状必须为 {shape}")
+    if buffer.dtype != np.float32:
+        raise ValueError(f"{name} 的 dtype 必须为 numpy.float32")
+    if not buffer.flags.writeable:
+        raise ValueError(f"{name} 必须可写")
+
+
+def is_same_buffer(buffer_a: np.ndarray, buffer_b: np.ndarray) -> bool:
+    """判断两个数组是否指向布局完全相同的同一数据区域"""
+    return buffer_a is buffer_b or (
+        buffer_a.ctypes.data == buffer_b.ctypes.data
+        and buffer_a.shape == buffer_b.shape
+        and buffer_a.dtype == buffer_b.dtype
+        and buffer_a.strides == buffer_b.strides
+    )
+
+
+def validate_buffer_overlap(
+    name_a: str,
+    buffer_a: np.ndarray,
+    name_b: str,
+    buffer_b: np.ndarray,
+    allow_exact_overlap: bool = False,
+) -> None:
+    """校验两个数组的存储独立性，并按选项允许完全重合
+
+    buffer_a、buffer_b 为已确认类型的数组，name_a、name_b 用于错误信息。
+    完全重合指数据起点、形状、类型和步长相同，包括表示同一布局的不同视图。
+    """
+    # 允许完全重合时，同一对象或同布局视图直接通过
+    if allow_exact_overlap and is_same_buffer(buffer_a, buffer_b):
+        return
+
+    # 独立数组可分别读写，相交时按本次调用的原位约束判断
+    if not np.shares_memory(buffer_a, buffer_b):
+        return
+
+    requirement = "内存独立或完全重合" if allow_exact_overlap else "内存独立"
+    raise ValueError(f"{name_a} 与 {name_b} 必须{requirement}")

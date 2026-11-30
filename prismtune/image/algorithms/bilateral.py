@@ -16,24 +16,18 @@ import math
 import numpy as np
 from numba import jit, prange
 
-from ..core.validation import validate_rgb_array
+from ..core.validation import (
+    is_same_buffer,
+    validate_buffer_overlap,
+    validate_image_buffer,
+    validate_rgb_array,
+)
 
 
-def bilateral_filter(
-    image: np.ndarray,
-    radius: int = 2,
-    sigma_space: float = 2.0,
-    sigma_color: float = 0.1,
-) -> np.ndarray:
-    """对 RGB 中间数组执行双边滤波
-
-    输入为有限的 (H, W, 3) float32 数组，允许数值超出 [0, 1]。
-    radius 为像素邻域半径，sigma_space 为像素距离的标准差，
-    sigma_color 为 RGB 颜色距离的标准差。
-    邻域大小为 (2 * radius + 1) 的平方；增大 sigma_space 会扩大空间影响，
-    增大 sigma_color 会减弱颜色差异对像素混合的抑制。
-    返回同尺寸的独立 float32 加权结果，保留中间数值范围。
-    """
+def validate_bilateral_parameters(
+    radius: int, sigma_space: float, sigma_color: float
+) -> None:
+    """校验双边滤波的邻域半径与两类高斯尺度"""
     # 校验邻域半径和两类高斯尺度
     if isinstance(radius, bool) or not isinstance(radius, int):
         raise TypeError("radius 必须是非负整数")
@@ -45,14 +39,51 @@ def bilateral_filter(
         if not math.isfinite(sigma) or sigma <= 0:
             raise ValueError(f"{name} 必须大于 0 且为有限值")
 
-    # 校验 RGB 中间数组，半径为零时返回独立副本
-    validate_rgb_array(image)
+
+def bilateral_filter(
+    image: np.ndarray,
+    radius: int = 2,
+    sigma_space: float = 2.0,
+    sigma_color: float = 0.1,
+    *,
+    output_buffer: np.ndarray | None = None,
+    validate: bool = True,
+) -> np.ndarray:
+    """通过空间和颜色距离联合加权，对 RGB 中间数组执行双边滤波
+
+    image 为有限的 (H, W, 3) float32 数组，允许数值超出 [0, 1]。
+    radius 为像素邻域半径，邻域边长为 2 * radius + 1。
+    sigma_space、sigma_color 分别为空间和颜色距离的标准差；
+    增大前者扩大空间影响，增大后者减弱颜色差异对像素混合的抑制。
+    output_buffer 缺省时创建新数组，指定时须为同形状可写 float32 数组，
+    可复用 image 进行原位处理，或使用内存独立的数组；返回实际输出数组。
+    validate=True 时校验参数、图像和缓冲区；False 时由调用方保证这些前置条件。
+    """
+    # 在处理前校验参数、RGB 中间数组和调用方提供的输出存储
+    if validate:
+        validate_bilateral_parameters(radius, sigma_space, sigma_color)
+        validate_rgb_array(image)
+        if output_buffer is not None:
+            validate_image_buffer("output_buffer", output_buffer, image.shape)
+            validate_buffer_overlap(
+                "image",
+                image,
+                "output_buffer",
+                output_buffer,
+                allow_exact_overlap=True,
+            )
+
+    # 准备输出，零半径直接复制输入
+    if output_buffer is None:
+        output_buffer = np.empty_like(image)
     if radius == 0:
-        return image.copy()
+        if not is_same_buffer(output_buffer, image):
+            np.copyto(output_buffer, image)
+        return output_buffer
 
     # 预计算每个邻域偏移的空间高斯权重，供整图共用
-    size = 2 * radius + 1
-    spatial_weights = np.empty((size, size), dtype=np.float64)
+    kernel_size = 2 * radius + 1
+    spatial_weights = np.empty((kernel_size, kernel_size), dtype=np.float64)
     for row_index, dy in enumerate(range(-radius, radius + 1)):
         for column_index, dx in enumerate(range(-radius, radius + 1)):
             scaled_distance = math.hypot(dy, dx) / sigma_space
@@ -60,15 +91,17 @@ def bilateral_filter(
                 -0.5 * scaled_distance * scaled_distance
             )
 
-    # 沿空间轴镜像填充，为边界像素补齐邻域，保留 RGB 通道
-    padded = np.pad(image, ((radius, radius), (radius, radius), (0, 0)), mode="reflect")
+    # 填充结果独立保存全部读取像素，原位写入不会改变其他像素的邻域
+    padded_image = np.pad(
+        image, ((radius, radius), (radius, radius), (0, 0)), mode="reflect"
+    )
 
-    # 由并行内核计算独立的 float32 加权结果
+    # 由并行内核将 float32 加权结果写入指定缓冲区
     return _bilateral_filter_kernel(
-        image,
-        padded,
+        padded_image,
         spatial_weights,
         float(sigma_color),
+        output_buffer,
     )
 
 
@@ -78,27 +111,29 @@ def bilateral_filter(
 # 64×96 小图慢于原串行 JIT，存在并行调度开销
 @jit(nogil=True, cache=True, parallel=True)
 def _bilateral_filter_kernel(
-    image: np.ndarray,
-    padded: np.ndarray,
+    padded_image: np.ndarray,
     spatial_weights: np.ndarray,
     sigma_color: float,
+    output_buffer: np.ndarray,
 ) -> np.ndarray:
-    """逐像素计算双边加权结果，返回 float32 中间数组
+    """逐像素计算双边加权结果，写入并返回 output_buffer
 
-    接收外层已校验的图像、镜像填充结果和空间权重。
+    padded_image 为外层准备的独立镜像填充快照，spatial_weights 为奇数阶空间权重。
+    output_buffer 为原图尺寸的可写 RGB float32 数组，与 padded_image 内存独立。
     外层按行并行，每个像素独立累加其邻域的颜色与空间联合权重，
     再归一化得到三个颜色通道的输出。像素内部按固定顺序使用 float64 累计。
     """
-    height, width, _ = image.shape
-    size = spatial_weights.shape[0]
-    output = np.empty(image.shape, dtype=np.float32)
+    height, width, _ = output_buffer.shape
+    kernel_size = spatial_weights.shape[0]
+    # 奇数阶权重的中心索引也是原图像素在填充快照中的偏移
+    radius = kernel_size // 2
 
     # 并行处理各行，每个像素使用独立的累加器并写入自己的输出位置
     for y in prange(height):
         for x in range(width):
-            center_r = np.float64(image[y, x, 0])
-            center_g = np.float64(image[y, x, 1])
-            center_b = np.float64(image[y, x, 2])
+            center_r = np.float64(padded_image[y + radius, x + radius, 0])
+            center_g = np.float64(padded_image[y + radius, x + radius, 1])
+            center_b = np.float64(padded_image[y + radius, x + radius, 2])
 
             # 加权颜色及权重和以 float64 累计
             weighted_r = 0.0
@@ -107,11 +142,17 @@ def _bilateral_filter_kernel(
             weight_sum = 0.0
 
             # 遍历填充图像中对应的邻域，读取各邻居的 RGB 值
-            for row_index in range(size):
-                for column_index in range(size):
-                    neighbor_r = np.float64(padded[y + row_index, x + column_index, 0])
-                    neighbor_g = np.float64(padded[y + row_index, x + column_index, 1])
-                    neighbor_b = np.float64(padded[y + row_index, x + column_index, 2])
+            for row_index in range(kernel_size):
+                for column_index in range(kernel_size):
+                    neighbor_r = np.float64(
+                        padded_image[y + row_index, x + column_index, 0]
+                    )
+                    neighbor_g = np.float64(
+                        padded_image[y + row_index, x + column_index, 1]
+                    )
+                    neighbor_b = np.float64(
+                        padded_image[y + row_index, x + column_index, 2]
+                    )
 
                     # 计算归一化 RGB 距离，再转换为颜色高斯权重
                     scaled_r = (neighbor_r - center_r) / sigma_color
@@ -135,8 +176,8 @@ def _bilateral_filter_kernel(
             output_g = weighted_g / weight_sum
             output_b = weighted_b / weight_sum
 
-            output[y, x, 0] = output_r
-            output[y, x, 1] = output_g
-            output[y, x, 2] = output_b
+            output_buffer[y, x, 0] = output_r
+            output_buffer[y, x, 1] = output_g
+            output_buffer[y, x, 2] = output_b
 
-    return output
+    return output_buffer

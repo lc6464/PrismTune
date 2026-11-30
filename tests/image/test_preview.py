@@ -177,10 +177,9 @@ class PreviewReuseTests(unittest.TestCase):
             render_image(preview_source, params)
 
         bilateral.assert_called_once()
-        self.assertEqual(
-            bilateral.call_args.kwargs,
-            {"radius": 2, "sigma_space": 2.0, "sigma_color": 0.2},
-        )
+        self.assertEqual(bilateral.call_args.kwargs["sigma_color"], 0.2)
+        self.assertEqual(bilateral.call_args.kwargs["radius"], 2)
+        self.assertEqual(bilateral.call_args.kwargs["sigma_space"], 2.0)
         self.assertEqual(params.denoising, 1.0)
 
 
