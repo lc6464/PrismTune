@@ -14,7 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from prismtune.image.algorithms import gaussian_blur
-from prismtune.image.core import validate_image, validate_rgb_array
+from prismtune.image.core import srgb_to_luma, validate_image, validate_rgb_array
 from prismtune.image.metrics import compute_sharpness_metrics
 
 BLUR_SIGMAS = (0.5, 1.0, 2.0, 3.0)
@@ -72,7 +72,7 @@ def add_gaussian_noise(
 
 def calculate_row(image: np.ndarray, variant: str, sigma: float) -> ExperimentRow:
     """计算实验变体的 sRGB 加权灰度清晰度指标"""
-    metrics = compute_sharpness_metrics(image)
+    metrics = compute_sharpness_metrics(srgb_to_luma(image))
     return ExperimentRow(
         variant=variant,
         sigma=sigma,

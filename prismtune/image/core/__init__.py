@@ -6,6 +6,7 @@ from .validation import (
     validate_buffer_overlap,
     validate_image,
     validate_image_buffer,
+    validate_luma_image,
     validate_rgb_array,
 )
 
@@ -16,5 +17,6 @@ __all__ = [
     "validate_buffer_overlap",
     "validate_image",
     "validate_image_buffer",
+    "validate_luma_image",
     "validate_rgb_array",
 ]

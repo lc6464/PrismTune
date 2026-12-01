@@ -1,10 +1,14 @@
 """四类指标聚合模型的组成、校验与序列化测试。"""
 
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
 
 import numpy as np
 from pydantic import ValidationError
 
+from prismtune.image.core import srgb_to_luma
+from prismtune.image.metrics import aggregate
 from prismtune.image.metrics import (
     ImageMetrics,
     compute_brightness_metrics,
@@ -24,15 +28,63 @@ def _image() -> np.ndarray:
 
 
 class ImageMetricsTests(unittest.TestCase):
+    def test_aggregate_converts_once_and_skips_nested_validation(self) -> None:
+        image = _image()
+        with (
+            patch.object(aggregate, "validate_image", wraps=aggregate.validate_image) as validate,
+            patch.object(aggregate, "srgb_to_luma", wraps=srgb_to_luma) as convert,
+            ExitStack() as stack,
+        ):
+            for module in ("brightness", "contrast", "noise", "sharpness"):
+                stack.enter_context(patch(
+                    f"prismtune.image.metrics.{module}.validate_luma_image",
+                    side_effect=AssertionError,
+                ))
+            stack.enter_context(patch(
+                "prismtune.image.core.luminance.validate_image", side_effect=AssertionError
+            ))
+            compute_image_metrics(image)
+        validate.assert_called_once_with(image)
+        convert.assert_called_once_with(image, validate=False)
+
+    def test_individual_metrics_preserve_readonly_strided_luma(self) -> None:
+        luma = srgb_to_luma(_image())[::2, ::-1]
+        before = luma.copy()
+        luma.flags.writeable = False
+        for operation in (
+            compute_brightness_metrics, compute_contrast_metrics,
+            compute_noise_metrics, compute_sharpness_metrics,
+        ):
+            with self.subTest(operation=operation.__name__):
+                self.assertEqual(operation(luma), operation(before))
+                np.testing.assert_array_equal(luma, before)
+
+    def test_individual_metrics_reject_invalid_luma(self) -> None:
+        for operation in (
+            compute_brightness_metrics, compute_contrast_metrics,
+            compute_noise_metrics, compute_sharpness_metrics,
+        ):
+            for luma in (
+                [], np.zeros((2, 3, 3), dtype=np.float32),
+                np.zeros((2, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float32),
+                np.full((2, 3), np.nan, dtype=np.float32),
+                np.full((2, 3), np.inf, dtype=np.float32),
+                np.full((2, 3), -0.1, dtype=np.float32),
+                np.full((2, 3), 1.1, dtype=np.float32),
+            ):
+                with self.subTest(operation=operation.__name__, input_type=type(luma)):
+                    with self.assertRaises((TypeError, ValueError)):
+                        operation(luma)
+
     def test_aggregate_equals_individual_metric_functions(self) -> None:
         image = _image()
 
         metrics = compute_image_metrics(image)
 
-        self.assertEqual(metrics.brightness, compute_brightness_metrics(image))
-        self.assertEqual(metrics.contrast, compute_contrast_metrics(image))
-        self.assertEqual(metrics.noise, compute_noise_metrics(image))
-        self.assertEqual(metrics.sharpness, compute_sharpness_metrics(image))
+        self.assertEqual(metrics.brightness, compute_brightness_metrics(srgb_to_luma(image)))
+        self.assertEqual(metrics.contrast, compute_contrast_metrics(srgb_to_luma(image)))
+        self.assertEqual(metrics.noise, compute_noise_metrics(srgb_to_luma(image)))
+        self.assertEqual(metrics.sharpness, compute_sharpness_metrics(srgb_to_luma(image)))
 
     def test_input_is_not_modified_and_readonly_input_is_accepted(self) -> None:
         image = _image()

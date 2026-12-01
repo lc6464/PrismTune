@@ -18,7 +18,7 @@ class ContrastMetricsTests(unittest.TestCase):
     def test_constant_image_has_zero_contrast(self) -> None:
         image = np.full((20, 20, 3), 0.5, dtype=np.float32)
 
-        metrics = compute_contrast_metrics(image)
+        metrics = compute_contrast_metrics(srgb_to_luma(image))
 
         # float32 加权结果允许存在微小舍入误差，但必须数值上接近零。
         self.assertAlmostEqual(metrics.luma_std, 0.0, delta=1e-7)
@@ -30,7 +30,7 @@ class ContrastMetricsTests(unittest.TestCase):
         luma = srgb_to_luma(image).astype(np.float64)
         mean = float(np.mean(luma))
         p5, p95 = np.percentile(luma, (5, 95))
-        metrics = compute_contrast_metrics(image)
+        metrics = compute_contrast_metrics(srgb_to_luma(image))
 
         self.assertAlmostEqual(mean, 0.5, delta=1e-7)
         self.assertAlmostEqual(metrics.luma_std, 0.5, delta=1e-7)
@@ -47,9 +47,9 @@ class ContrastMetricsTests(unittest.TestCase):
         low = 0.5 + 0.5 * (original - 0.5)
         high = 0.5 + 1.5 * (original - 0.5)
 
-        low_metrics = compute_contrast_metrics(low.astype(np.float32))
-        normal_metrics = compute_contrast_metrics(original)
-        high_metrics = compute_contrast_metrics(high.astype(np.float32))
+        low_metrics = compute_contrast_metrics(srgb_to_luma(low.astype(np.float32)))
+        normal_metrics = compute_contrast_metrics(srgb_to_luma(original))
+        high_metrics = compute_contrast_metrics(srgb_to_luma(high.astype(np.float32)))
 
         self.assertLess(low_metrics.luma_std, normal_metrics.luma_std)
         self.assertLess(normal_metrics.luma_std, high_metrics.luma_std)
@@ -83,8 +83,8 @@ class ContrastMetricsTests(unittest.TestCase):
         original = np.repeat(values[..., np.newaxis], 3, axis=2)
         shifted = (original + np.float32(0.1)).astype(np.float32)
 
-        original_metrics = compute_contrast_metrics(original)
-        shifted_metrics = compute_contrast_metrics(shifted)
+        original_metrics = compute_contrast_metrics(srgb_to_luma(original))
+        shifted_metrics = compute_contrast_metrics(srgb_to_luma(shifted))
 
         self.assertAlmostEqual(
             shifted_metrics.luma_std,
@@ -98,8 +98,8 @@ class ContrastMetricsTests(unittest.TestCase):
         )
 
     def test_high_contrast_exceeds_low_contrast(self) -> None:
-        low = compute_contrast_metrics(_grayscale_split(0.45, 0.55))
-        high = compute_contrast_metrics(_grayscale_split(0.10, 0.90))
+        low = compute_contrast_metrics(srgb_to_luma(_grayscale_split(0.45, 0.55)))
+        high = compute_contrast_metrics(srgb_to_luma(_grayscale_split(0.10, 0.90)))
 
         self.assertGreater(high.luma_std, low.luma_std)
         self.assertGreater(high.luma_percentile_span, low.luma_percentile_span)
@@ -114,7 +114,7 @@ class ContrastMetricsTests(unittest.TestCase):
         image[-1, -1, :] = 1.0
 
         luma = srgb_to_luma(image)
-        metrics = compute_contrast_metrics(image)
+        metrics = compute_contrast_metrics(srgb_to_luma(image))
 
         luma_max_min = float(np.max(luma) - np.min(luma))
         self.assertAlmostEqual(luma_max_min, 1.0)
@@ -130,7 +130,7 @@ class ContrastMetricsTests(unittest.TestCase):
         image[:, :10, :] = np.array([0.0, green_value, 0.0], dtype=np.float32)
         image[:, 10:, :] = np.array([red_value, 0.0, 0.0], dtype=np.float32)
 
-        metrics = compute_contrast_metrics(image)
+        metrics = compute_contrast_metrics(srgb_to_luma(image))
         direct_rgb_std = float(np.std(image.astype(np.float64)))
 
         self.assertGreater(direct_rgb_std, 0.1)
@@ -138,7 +138,7 @@ class ContrastMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(metrics.luma_percentile_span, 0.0, delta=1e-7)
 
     def test_output_fields_are_python_floats(self) -> None:
-        metrics = compute_contrast_metrics(_grayscale_split(0.2, 0.8))
+        metrics = compute_contrast_metrics(srgb_to_luma(_grayscale_split(0.2, 0.8)))
 
         self.assertIsInstance(metrics, ContrastMetrics)
         self.assertIs(type(metrics.luma_std), float)
@@ -148,12 +148,12 @@ class ContrastMetricsTests(unittest.TestCase):
         image = np.random.default_rng(22).random((8, 9, 3), dtype=np.float32)
         before = image.copy()
 
-        compute_contrast_metrics(image)
+        compute_contrast_metrics(srgb_to_luma(image))
 
         np.testing.assert_array_equal(image, before)
 
     def test_invalid_image_uses_image_core_validation(self) -> None:
-        image = np.zeros((2, 2, 3), dtype=np.float64)
+        image = np.zeros((2, 2), dtype=np.float64)
 
         with self.assertRaisesRegex(ValueError, "dtype"):
             compute_contrast_metrics(image)

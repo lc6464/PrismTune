@@ -15,7 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from prismtune.image.algorithms import bilateral_filter
-from prismtune.image.core import validate_image, validate_rgb_array
+from prismtune.image.core import srgb_to_luma, validate_image, validate_rgb_array
 from prismtune.image.metrics import compute_noise_metrics, compute_sharpness_metrics
 
 RGB_NOISE_SIGMAS = (0.0, 0.01, 0.03, 0.05)
@@ -122,7 +122,7 @@ def _known_noise_row(
     """计算已知噪声实验的理论标准差、估计标准差及误差"""
     # 根据独立同方差模型计算理论灰度噪声，并与估计值比较
     theoretical = LUMA_NOISE_FACTOR * sigma_rgb
-    metrics = compute_noise_metrics(image)
+    metrics = compute_noise_metrics(srgb_to_luma(image))
     estimate = metrics.estimated_luma_noise_std
     absolute_error = None if estimate is None else abs(estimate - theoretical)
     relative_error = (
@@ -142,8 +142,9 @@ def _known_noise_row(
 
 def _filter_row(variant: str, image: np.ndarray) -> FilterComparisonRow:
     """汇总图像的加权灰度噪声估计及清晰度指标"""
-    noise = compute_noise_metrics(image)
-    sharpness = compute_sharpness_metrics(image)
+    luma = srgb_to_luma(image)
+    noise = compute_noise_metrics(luma, validate=False)
+    sharpness = compute_sharpness_metrics(luma, validate=False)
     return FilterComparisonRow(
         variant=variant,
         estimated_luma_noise_std=noise.estimated_luma_noise_std,
@@ -220,7 +221,7 @@ def run_experiments(
     # 在合成纹理上检查噪声估计的可用性
     texture_rows: list[TextureRow] = []
     for name, texture in create_texture_images().items():
-        metrics = compute_noise_metrics(texture)
+        metrics = compute_noise_metrics(srgb_to_luma(texture))
         texture_rows.append(
             TextureRow(
                 variant=name,

@@ -13,7 +13,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 from scipy import ndimage
 
-from ..core import srgb_to_luma
+from ..core import validate_luma_image
 
 # 平坦区筛选与估计可用性的经验阈值，灰度尺度为 [0, 1]
 FLAT_STRUCTURE_RANGE_THRESHOLD = 0.08  # 判断局部灰度变化是否足够小
@@ -118,14 +118,17 @@ def _residual_tail_ratio(samples: np.ndarray, residual_sigma: float) -> float:
     return float(np.mean(deviations > threshold))
 
 
-def compute_noise_metrics(image: np.ndarray) -> NoiseMetrics:
+def compute_noise_metrics(luma: np.ndarray, *, validate: bool = True) -> NoiseMetrics:
     """估计 sRGB 加权灰度中近似加性、独立的高斯噪声标准差
 
+    输入为形状 (H, W)、范围 [0, 1] 的 float32 sRGB 编码域加权灰度图。
     从候选平坦像素的残差估计噪声，并检查样本是否足以支撑本次估计。
     图像过小、平坦样本不足、覆盖过小或异常残差过多时，返回的 is_reliable 为 False。
+    validate 默认校验灰度图，关闭时由调用方保证输入有效。
     """
-    # 将 sRGB 编码图像转换为加权灰度图
-    luma = srgb_to_luma(image)
+    # 校验编码域加权灰度图
+    if validate:
+        validate_luma_image(luma)
     height, width = luma.shape
 
     # 检查最小尺寸

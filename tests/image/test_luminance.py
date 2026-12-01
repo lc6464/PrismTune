@@ -1,6 +1,7 @@
 """测试 sRGB 图像到加权灰度和线性相对亮度的转换及数组约定"""
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -113,6 +114,18 @@ class SrgbToLuminanceTests(unittest.TestCase):
             rtol=0.0,
             atol=1e-7,
         )
+
+
+class ConversionValidationTests(unittest.TestCase):
+    def test_prevalidated_conversion_keeps_results_and_skips_scan(self) -> None:
+        image = np.random.default_rng(1201).random((4, 7, 3), dtype=np.float32)
+        for convert in (srgb_to_luma, srgb_to_luminance):
+            expected = convert(image)
+            with (
+                self.subTest(convert=convert.__name__),
+                patch("prismtune.image.core.luminance.validate_image", side_effect=AssertionError),
+            ):
+                np.testing.assert_array_equal(convert(image, validate=False), expected)
 
 
 if __name__ == "__main__":

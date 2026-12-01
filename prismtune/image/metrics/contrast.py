@@ -3,7 +3,7 @@
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..core import srgb_to_luma
+from ..core import validate_luma_image
 
 
 class ContrastMetrics(BaseModel):
@@ -26,10 +26,17 @@ class ContrastMetrics(BaseModel):
     )
 
 
-def compute_contrast_metrics(image: np.ndarray) -> ContrastMetrics:
-    """计算 sRGB 加权灰度的标准差和 P95-P5 跨度"""
-    # 将 sRGB 编码图像转换为加权灰度图
-    luma = srgb_to_luma(image)
+def compute_contrast_metrics(
+    luma: np.ndarray, *, validate: bool = True
+) -> ContrastMetrics:
+    """计算 sRGB 加权灰度的标准差和 P95-P5 跨度
+
+    输入为形状 (H, W)、范围 [0, 1] 的 float32 编码域加权灰度图。
+    validate 默认校验灰度图，关闭时由调用方保证输入有效。
+    """
+    # 校验编码域加权灰度图
+    if validate:
+        validate_luma_image(luma)
 
     # 统计全图灰度的标准差及第 5、95 百分位数
     # 使用 float64 减少统计计算的舍入误差

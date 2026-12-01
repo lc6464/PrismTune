@@ -4,7 +4,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 from scipy import ndimage
 
-from ..core import srgb_to_luma
+from ..core import validate_luma_image
 
 
 class SharpnessMetrics(BaseModel):
@@ -38,14 +38,18 @@ def _spatial_responses(luma: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nda
     return gx, gy, laplacian
 
 
-def compute_sharpness_metrics(image: np.ndarray) -> SharpnessMetrics:
+def compute_sharpness_metrics(
+    luma: np.ndarray, *, validate: bool = True
+) -> SharpnessMetrics:
     """计算 sRGB 加权灰度的平均梯度幅值和 Laplacian 方差
 
-    输入为 sRGB 编码图像，先转换为加权灰度，再统计空间响应。
+    输入为形状 (H, W)、范围 [0, 1] 的 float32 sRGB 编码域加权灰度图。
     指标受图像尺度和噪声影响，适合比较同图、同尺寸下的处理结果。
+    validate 默认校验灰度图，关闭时由调用方保证输入有效。
     """
-    # 将 sRGB 编码图像转换为加权灰度图，并计算空间响应
-    luma = srgb_to_luma(image)
+    # 校验加权灰度图并计算空间响应
+    if validate:
+        validate_luma_image(luma)
     gx, gy, laplacian = _spatial_responses(luma)
 
     # 计算每个像素的梯度幅值

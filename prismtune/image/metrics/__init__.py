@@ -1,7 +1,7 @@
 """确定性图像指标计算
 
-指标函数接收形状 (H, W, 3)、范围 [0, 1] 的 float32 sRGB 编码图像，
-返回冻结的指标结果模型。
+聚合入口接收标准 RGB 图像，四类单项指标接收形状 (H, W)、范围 [0, 1] 的 float32 编码域加权灰度图，返回冻结的结果模型。
+单项指标默认校验输入，可信聚合路径可关闭重复校验。
 """
 
 from .aggregate import ImageMetrics, compute_image_metrics

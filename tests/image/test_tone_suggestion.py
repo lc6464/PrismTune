@@ -6,6 +6,7 @@ import numpy as np
 from pydantic import ValidationError
 
 from prismtune.image.algorithms import adjust_exposure, adjust_gamma
+from prismtune.image.core import srgb_to_luma
 from prismtune.image.metrics import compute_brightness_metrics
 from prismtune.image.suggestions import (
     ToneSuggestion,
@@ -30,14 +31,14 @@ class ToneSuggestionTests(unittest.TestCase):
     def test_controlled_exposure_errors_reduce_median_error(self) -> None:
         for exposure in (-2.0, 1.0):
             image = np.clip(adjust_exposure(self.image, exposure), 0.0, 1.0)
-            before = compute_brightness_metrics(image)
+            before = compute_brightness_metrics(srgb_to_luma(image))
 
             with self.subTest(exposure=exposure):
                 suggestion = suggest_exposure_gamma(image)
                 output = adjust_gamma(
                     adjust_exposure(image, suggestion.exposure), suggestion.gamma
                 )
-                after = compute_brightness_metrics(np.clip(output, 0.0, 1.0))
+                after = compute_brightness_metrics(srgb_to_luma(np.clip(output, 0.0, 1.0)))
                 self.assertLess(
                     abs(after.luma_median - 0.45), abs(before.luma_median - 0.45)
                 )
@@ -142,7 +143,7 @@ class ToneSuggestionTests(unittest.TestCase):
         self.assertEqual(_parameter_tick(0.29, 0.01, (0.29, 1.0)), 29)
 
     def test_candidate_score_is_independent_of_search_bounds(self) -> None:
-        metrics = compute_brightness_metrics(self.image)
+        metrics = compute_brightness_metrics(srgb_to_luma(self.image))
         span = metrics.luma_p95 - metrics.luma_p5
         candidate = adjust_gamma(adjust_exposure(self.image, 0.5), 1.5)
         scores = [

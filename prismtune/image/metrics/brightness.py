@@ -5,7 +5,7 @@ from typing import Annotated
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..core import srgb_to_luma
+from ..core import validate_luma_image
 
 
 class BrightnessMetrics(BaseModel):
@@ -35,15 +35,19 @@ class BrightnessMetrics(BaseModel):
     )
 
 
-def compute_brightness_metrics(image: np.ndarray) -> BrightnessMetrics:
+def compute_brightness_metrics(
+    luma: np.ndarray, *, validate: bool = True
+) -> BrightnessMetrics:
     """统计 sRGB 编码图像的加权灰度分布
 
-    输入为形状 (H, W, 3)、范围 [0, 1] 的 float32 sRGB 编码图像。
+    输入为形状 (H, W)、范围 [0, 1] 的 float32 sRGB 编码域加权灰度图。
     分位数采用线性插值，直方图固定为 [0, 1] 内的 256 个等宽桶。
     黑白端点占比描述当前图像中灰度等于 0 或 1 的像素比例。
+    validate 默认校验灰度图，关闭时由调用方保证输入有效。
     """
-    # 校验标准图像并计算编码域加权灰度
-    luma = srgb_to_luma(image)
+    # 校验编码域加权灰度图
+    if validate:
+        validate_luma_image(luma)
 
     # 统计灰度均值、中位数和第 5、95 百分位数
     # 均值使用 float64 累计，分位数复用 NumPy 的线性插值

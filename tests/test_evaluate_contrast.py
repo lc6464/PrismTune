@@ -9,6 +9,7 @@ import unittest
 
 import numpy as np
 
+from prismtune.image.core import srgb_to_luma
 from prismtune.image.metrics import compute_contrast_metrics
 from scripts.evaluate_contrast import (
     calculate_statistics,
@@ -115,7 +116,7 @@ class StatisticsTests(unittest.TestCase):
             label="split",
             filename="synthetic",
         )
-        metrics = compute_contrast_metrics(image)
+        metrics = compute_contrast_metrics(srgb_to_luma(image))
 
         self.assertAlmostEqual(statistics.mean_luma, 0.5, delta=1e-7)
         self.assertAlmostEqual(statistics.p5, 0.0, delta=1e-7)

@@ -80,8 +80,9 @@ def calculate_statistics(
     """汇总图片尺寸、sRGB 加权灰度分布和全局对比度指标"""
     # 计算 sRGB 加权灰度分布和全局对比度指标
     # 灰度统计使用 float64，对比度指标复用正式计算入口
-    luma = srgb_to_luma(image).astype(np.float64, copy=False)
-    metrics = compute_contrast_metrics(image)
+    luma = srgb_to_luma(image)
+    metrics = compute_contrast_metrics(luma, validate=False)
+    luma = luma.astype(np.float64, copy=False)
     p5, p95 = np.percentile(luma, (5, 95))
     height, width, _ = image.shape
     return ImageStatistics(
