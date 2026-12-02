@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from .connection import ClientConnection
 from .models.socket import SocketRequest
-from .project_runtime import ProjectRuntime
+from .session import ProjectSession
 
 type SocketHandler = Callable[[ClientConnection, SocketRequest], Awaitable[None]]
 
@@ -19,10 +19,9 @@ class SocketServer:
     连接建立时发送当前项目快照，随后按请求标识返回读取结果或错误。
     """
 
-    def __init__(self, runtime: ProjectRuntime) -> None:
+    def __init__(self) -> None:
         self.connections: set[ClientConnection] = set()
-        # 与 HTTP 共用的运行时；会话始终存在，接受图片之前对外仍视为无活动项目
-        self.runtime = runtime
+        self.project: ProjectSession | None = None
         self.handlers: dict[str, SocketHandler] = {
             "project.get_state": self.handle_project_get_state,
         }
@@ -32,8 +31,8 @@ class SocketServer:
         # JSON 模式将历史中的 UUID 等类型转换为可直接发送的值
         return {
             "project": (
-                self.runtime.session.snapshot.model_dump(mode="json")
-                if self.runtime.has_image
+                self.project.snapshot.model_dump(mode="json")
+                if self.project is not None
                 else None
             )
         }
