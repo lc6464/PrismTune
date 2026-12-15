@@ -1,0 +1,43 @@
+"""活动项目的图像信息与状态快照"""
+
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..image.metrics import ImageMetrics
+from .snapshot import ParameterSnapshot
+
+
+class SourceImageInfo(BaseModel):
+    """原始文件的摘要和方向校正后的图像尺寸"""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    # 文件摘要包含元数据，修改 EXIF 也会改变摘要
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+
+
+class PreviewSnapshot(BaseModel):
+    """预览资源标识和 WebP 编码前统计的图像指标"""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    # 调节参数的 SHA-256 摘要，与 project_id 共同定位预览资源
+    preview_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    metrics: ImageMetrics
+
+
+class ProjectSnapshot(BaseModel):
+    """活动项目的只读状态快照"""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    project_id: UUID
+    source_image: SourceImageInfo
+    # 原图与调节后的图像使用相同的预览分辨率计算指标
+    original_metrics: ImageMetrics
+    parameters: ParameterSnapshot
+    # 当前参数对应的预览尚未就绪时为 None
+    preview: PreviewSnapshot | None
