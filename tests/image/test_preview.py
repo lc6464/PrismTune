@@ -1,4 +1,4 @@
-"""Image Preview V1 的尺寸、数据所有权、复用和集成测试。"""
+"""预览源图的尺寸缩放、数据独立性与渲染复用测试"""
 
 import unittest
 from io import BytesIO
@@ -7,6 +7,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image, features
 
+from prismtune.image.core import validate_image
 from prismtune.image.io import decode_image, encode_image
 from prismtune.image.pipeline import render_image
 from prismtune.image.preview import _preview_size, prepare_preview_source
@@ -72,6 +73,15 @@ class PreviewSizeTests(unittest.TestCase):
                 with self.assertRaises(error):
                     prepare_preview_source(source, **options)
 
+    def test_invalid_limit_is_rejected_before_image_validation(self) -> None:
+        source = _image(2, 2)
+        with patch("prismtune.image.preview.validate_image") as validate:
+            for options in ({"max_width": 0}, {"max_height": True}):
+                with self.subTest(options=options):
+                    with self.assertRaises((TypeError, ValueError)):
+                        prepare_preview_source(source, **options)
+        validate.assert_not_called()
+
 
 class PreviewDataContractTests(unittest.TestCase):
     def test_small_image_is_copied_exactly_without_quantization(self) -> None:
@@ -91,7 +101,12 @@ class PreviewDataContractTests(unittest.TestCase):
         source = _image(19, 31)
         before = source.copy()
 
-        result = prepare_preview_source(source, max_width=11, max_height=7)
+        with patch(
+            "prismtune.image.preview.validate_image", wraps=validate_image
+        ) as validate:
+            result = prepare_preview_source(source, max_width=11, max_height=7)
+
+        validate.assert_called_once_with(source)
 
         self.assertEqual(result.shape, (7, 11, 3))
         self.assertEqual(result.dtype, np.float32)
@@ -210,7 +225,7 @@ class PreviewIntegrationTests(unittest.TestCase):
 
 
 def _textured_rgb8(height: int = 40, width: int = 60) -> np.ndarray:
-    """带梯度、阶跃边缘和噪声的确定性图像，使四个参数都会产生可观测变化。"""
+    """构造带梯度、阶跃边缘和噪声的确定性测试图像"""
     y, x = np.mgrid[0:height, 0:width].astype(np.float32)
     image = np.stack(
         [x / (width - 1), y / (height - 1), np.full_like(x, 0.35)], axis=-1
@@ -222,7 +237,7 @@ def _textured_rgb8(height: int = 40, width: int = 60) -> np.ndarray:
 
 
 class PreviewEndToEndTests(unittest.TestCase):
-    """编码输入到编码预览的完整链路，全部使用真实算法与真实编解码。"""
+    """从原始图像字节到 WebP 预览的端到端集成测试"""
 
     def setUp(self) -> None:
         with BytesIO() as buffer:
