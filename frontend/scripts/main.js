@@ -1,3 +1,4 @@
+import { showAnalysis } from "./analysis.js";
 import { importImage, previewUrl } from "./images.js";
 import { initializePanels } from "./panels.js";
 import { SocketConnection } from "./socket.js";
@@ -53,12 +54,15 @@ fileInput.addEventListener("change", async () => {
 
 /**
  * 根据项目快照更新原图信息和预览
- * @param {{project_id: string, source_image: {width: number, height: number}, preview: {preview_key: string} | null} | null} project - 当前项目
+ * @param {{project_id: string, source_image: {width: number, height: number}, preview: {preview_key: string, metrics: import("./analysis.js").ImageMetrics} | null} | null} project - 当前项目
  */
 async function showProject(project) {
 	projectStatus.textContent = project ? "已打开项目" : "未打开项目";
-	if (!project) {
+	if (!project?.preview) {
 		currentImage = null;
+		showAnalysis(null);
+	}
+	if (!project) {
 		sourceSize.textContent = "未载入图片";
 		previewStage.textContent = "未载入图片";
 		previewFooter.textContent = "从工程面板导入 JPEG、PNG 或 WebP 图片";
@@ -70,7 +74,6 @@ async function showProject(project) {
 	sourceSize.textContent = `${width} × ${height} px`;
 	previewFooter.textContent = `原图 ${width} × ${height} px`;
 	if (!project.preview) {
-		currentImage = null;
 		previewStage.textContent = "正在生成预览";
 		previewSize.textContent = "等待预览";
 		return;
@@ -83,6 +86,7 @@ async function showProject(project) {
 	}
 
 	const image = new Image();
+	showAnalysis(null);
 	currentImage = image;
 	image.alt = "当前项目预览";
 	image.src = url;
@@ -102,6 +106,7 @@ async function showProject(project) {
 	// 解码期间可能已切换项目或参数，仅显示最新快照对应的图像
 	if (currentImage === image) {
 		previewStage.replaceChildren(image);
+		showAnalysis(project.preview.metrics);
 		previewSize.textContent = `预览 ${image.naturalWidth} × ${image.naturalHeight} px`;
 	}
 }

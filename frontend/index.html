@@ -9,6 +9,7 @@
 	<title>PrismTune</title>
 	<link rel="stylesheet" href="styles/main.css" />
 	<link rel="modulepreload" href="scripts/main.js" />
+	<link rel="modulepreload" href="scripts/analysis.js" />
 	<link rel="modulepreload" href="scripts/images.js" />
 	<link rel="modulepreload" href="scripts/panels.js" />
 	<link rel="modulepreload" href="scripts/socket.js" />
@@ -78,47 +79,16 @@
 			<section class="analysis" aria-label="确定性图像分析">
 				<header>
 					<h2>确定性图像分析</h2>
-					<span>尚未接入</span>
+					<span>当前预览 · sRGB 加权灰度</span>
 				</header>
-				<div class="analysis-content">
+				<p>暂无分析结果</p>
+				<div class="analysis-content" hidden>
 					<figure>
-						<figcaption>亮度直方图</figcaption>
-						<p>暂无分析结果</p>
+						<figcaption>灰度直方图</figcaption>
+						<canvas role="img" aria-label="灰度从 0 到 1 的像素分布，共 256 个区间"></canvas>
+						<div aria-hidden="true"><span>0</span><span>0.5</span><span>1</span></div>
 					</figure>
-					<dl>
-						<div>
-							<dt>平均亮度</dt>
-							<dd>—</dd>
-						</div>
-						<div>
-							<dt>亮度中位数</dt>
-							<dd>—</dd>
-						</div>
-						<div>
-							<dt>亮度动态范围 P5–P95</dt>
-							<dd>—</dd>
-						</div>
-						<div>
-							<dt>RMS 对比度</dt>
-							<dd>—</dd>
-						</div>
-						<div>
-							<dt>暗部裁剪</dt>
-							<dd>—</dd>
-						</div>
-						<div>
-							<dt>高光裁剪</dt>
-							<dd>—</dd>
-						</div>
-						<div>
-							<dt>RGB 通道均值</dt>
-							<dd>—</dd>
-						</div>
-						<div>
-							<dt>颜色饱和度均值</dt>
-							<dd>—</dd>
-						</div>
-					</dl>
+					<dl></dl>
 				</div>
 			</section>
 		</main>
