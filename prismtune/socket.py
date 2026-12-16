@@ -1,27 +1,32 @@
-"""WebSocket 连接与项目快照读取"""
+"""WebSocket 连接与项目快照同步"""
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from .connection import ClientConnection
-from .models.socket import SocketRequest
-from .session import ProjectSession
+from .models.socket import SocketEvent, SocketRequest
+from .project import ActiveProject
 
 type SocketHandler = Callable[[ClientConnection, SocketRequest], Awaitable[None]]
+
+# 单个客户端发送项目快照的最长等待时间，单位为秒
+_BROADCAST_TIMEOUT = 5
 
 
 class SocketServer:
     """应用内的 WebSocket 连接集合与单一活动项目入口
 
-    连接建立时发送当前项目快照，随后按请求标识返回读取结果或错误。
+    连接建立和项目切换时主动发送完整快照，客户端也可按需读取当前状态。
     """
 
     def __init__(self) -> None:
         self.connections: set[ClientConnection] = set()
-        self.project: ProjectSession | None = None
+        self.project: ActiveProject | None = None
         self.handlers: dict[str, SocketHandler] = {
             "project.get_state": self.handle_project_get_state,
         }
@@ -36,6 +41,25 @@ class SocketServer:
                 else None
             )
         }
+
+    async def broadcast_project_state(self) -> None:
+        """向当前已连接的客户端并发推送同一份项目快照"""
+        event = SocketEvent(event="project.state", payload=self.snapshot())
+
+        # 各连接独立发送，单个客户端断开或超时不影响其他客户端接收新项目
+        async def notify(connection: ClientConnection) -> None:
+            try:
+                async with asyncio.timeout(_BROADCAST_TIMEOUT):
+                    await connection.send(event)
+            except TimeoutError:
+                # 通知客户端重新连接并获取最新快照，避免连接仍在线却漏掉后续更新
+                self.connections.discard(connection)
+                with suppress(WebSocketDisconnect, OSError, RuntimeError):
+                    await connection.websocket.close(code=1013)
+            except (WebSocketDisconnect, OSError, RuntimeError):
+                self.connections.discard(connection)
+
+        await asyncio.gather(*(notify(connection) for connection in self.connections))
 
     async def handle_project_get_state(
         self, connection: ClientConnection, request: SocketRequest
