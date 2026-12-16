@@ -103,7 +103,7 @@ Agent 可以读取当前图像、确定性指标、当前参数、建议参数�
 
 Agent 不负责实现图像处理算法。它是建立在确定性图像处理能力之上的个性化决策与交互层。
 
-### 5.4 项目会话与协作层
+### 5.4 图像项目与协作层
 
 负责：
 
@@ -194,7 +194,7 @@ maximumValue     最大允许值
 后端是项目状态和持久化的唯一权威来源。浏览器只保存状态镜像和少量客户端身份信息。
 
 ```text
-ProjectState
+项目状态（概念结构）
 ├─ projectId
 ├─ sourceImage
 ├─ originalMetrics
@@ -206,7 +206,7 @@ ProjectState
 ├─ suggestionMetadata
 ├─ history
 ├─ revision
-├─ previewVersion
+├─ previewKey
 └─ dirty
 ```
 
@@ -222,10 +222,12 @@ ProjectState
 - `suggestionMetadata`：建议值所依据的原图哈希、算法版本和生成时间；
 - `history`：有限操作历史与当前位置；
 - `revision`：持久状态版本，只增不减；撤销和重做也会形成新的状态提交并递增 revision；
-- `previewVersion`：当前预览资源版本，用于浏览器缓存失效；
+- `previewKey`：由当前参数生成的预览标识，与项目标识共同定位预览资源；
 - `dirty`：是否存在尚未写入磁盘的持久修改。
 
-`revision` 只表示项目状态提交的先后顺序，不承担历史游标含义。历史可以回到旧参数快照，但 revision 不回退；这样旧 WebSocket 请求、旧 Agent 工具调用和后台渲染结果仍可通过版本号可靠判定是否过期。图像渲染缓存属于进程内临时优化，不作为 `ProjectState` 的持久权威状态。
+同一项目内，`revision` 记录参数状态的提交顺序。撤销和重做可以恢复旧参数并复用对应预览，版本号仍继续递增。切换项目后还须核对项目身份。预览缓存仅在进程内保留。
+
+上图列出项目需要管理的信息。对外快照由 `ProjectSnapshot` 表示，参数和历史归入 `ParameterSnapshot`，当前预览标识及指标归入 `PreviewSnapshot`。实际接口字段见 [API.md](API.md)。
 
 浏览器的 `localStorage` 不保存项目权威状态。它只可以保存主题、最近服务器地址等 UI 偏好。用于断线恢复的客户端实例标识和恢复凭证优先保存在 `sessionStorage`，避免同源的其他标签页自动继承控制权。
 
@@ -581,7 +583,7 @@ HTTP 负责：
 
 ```text
 POST /api/images
-GET  /api/projects/current/preview?v={previewVersion}
+GET  /api/projects/{project_id}/preview/{preview_key}
 GET  /api/projects/current/original
 GET  /api/projects/current/export
 POST /api/projects/import
@@ -589,7 +591,7 @@ GET  /api/projects/export
 GET  /api/health
 ```
 
-图片内容不随普通状态事件通过 WebSocket 传输。预览完成后，WS 只广播新的 `previewVersion` 和 URL，浏览器再使用 HTTP 获取图片。
+预览就绪后，服务端通过 WebSocket 广播项目快照。浏览器使用快照中的 `project_id` 和 `preview.preview_key` 构造相对 URL，通过 HTTP 获取图片。
 
 ### 15.2 WebSocket 控制面
 
@@ -769,7 +771,7 @@ DISCONNECTED
 
 ### 19.3 控制权与申请字段
 
-不引入通用 FSM 框架，只在 `ProjectSession` 中维护少量状态和截止时间：
+控制权状态机在应用层维护以下状态和截止时间，独立于单张图像的参数编辑与历史：
 
 ```text
 owner                    当前控制权归属的 clientInstanceId 或空
@@ -821,50 +823,42 @@ GLOBAL_COOLDOWN
 
 当前控制端不能向自己申请控制权；只读观察端不能发送项目修改命令。
 
-## 20. 项目会话对象与轻量状态控制
+## 20. 图像项目、参数编辑与状态提交
 
 ```text
 Application
-└─ ProjectSession
-   ├─ state
-   ├─ revision
-   ├─ history
-   ├─ renderCache
-   ├─ connections
-   ├─ controlState
-   └─ agentTask
+└─ SocketServer
+   ├─ connections: set[ClientConnection]
+   └─ active_project: ImageProject | None
+      ├─ editor: ParameterEditor
+      │  └─ snapshot: ParameterSnapshot
+      ├─ 原始文件与只读预览源图
+      └─ 项目内预览缓存
 ```
 
-第一版只允许一个活动项目。使用一个普通的 `ProjectSession` 对象集中保存状态，不建立通用会话框架、Actor 框架或多实例管理器。`renderCache` 是进程内的短期渲染缓存，不写入项目 JSON，也不改变后端权威状态模型。
+第一版同一时刻最多有一个活动项目。导入时先在工作线程中创建 `ImageProject` 并生成首帧，成功后再替换 `SocketServer.active_project`。导入失败时保留原项目和已有连接。
 
-所有需要改变项目的操作都调用 `ProjectSession` 的统一方法：
+- `SocketServer` 管理客户端连接、请求分派和项目快照广播。控制权事件按第 19 节的规则通过专用 FIFO 队列串行处理。
+- `ImageProject` 管理单张图像的原始文件、预览资源和参数编辑器，通过 `snapshot` 提供只读项目快照。
+- `ParameterEditor` 统一提交当前参数、历史与版本。手动调节、应用建议、重置和 Agent 写入共用 `project.editor.commit()`，撤销、重做和历史跳转分别使用 `undo()`、`redo()` 和 `restore()`。
 
-- 用户参数修改；
-- 建议值应用；
-- 重置；
-- 撤销重做；
-- Agent 工具调用；
-- 重算建议；
-- 控制权变化；
-- 项目保存。
-
-第一版不实现通用命令队列、Actor 系统、消息中间件或通用并发抽象。控制权 FSM 只例外使用一个本地 `asyncio.Queue` 和一个处理协程，用于串行化连接、申请和截止事件；参数、历史和项目状态提交仍在 asyncio 事件循环中同步完成，不在修改内存状态的中间 `await`。
+参数操作在事件循环中同步提交。建议重算、Agent 请求、渲染和项目保存由调用方在提交过程之外安排。
 
 ```text
-进入状态提交方法
+调用方核对活动项目和写入权限
   ↓
-验证控制权和参数
+参数编辑器校验预期版本与操作参数
   ↓
 提交当前参数与相应历史变化
   ↓
-递增 revision
+状态发生变化时递增 revision
   ↓
 返回提交结果
   ↓
 调用现成异步/线程工具完成渲染和保存
 ```
 
-图像渲染、模型请求和文件编码不得在状态提交方法中执行。后台结果回到事件循环后只检查一次版本号，过期结果丢弃。若未来必须从线程回写状态，使用事件循环提供的线程安全调度方法，不直接跨线程修改项目对象。
+后台任务使用提交时的快照。结果回到事件循环后，调用方核对活动项目和提交版本，再发布仍然有效的结果。工作线程只负责计算，项目状态由事件循环更新。
 
 ## 21. 滑块编辑
 
@@ -917,8 +911,8 @@ sourcePreview / originalImage
 - 每次提交携带提交时的 `revision`；
 - 无论结果来自新渲染还是 LRU 缓存，返回后都必须检查提交时的 revision 是否仍为当前有效 revision；
 - 若 revision 已变化，则该结果不得安装为当前预览，但已经计算出的结果可以保留在 LRU 中供未来复用；
-- 成功安装当前结果后更新 `previewVersion`，并通过 WebSocket 广播新的预览 URL；
-- 浏览器通过 HTTP 按 `previewVersion` 获取当前 WebP 预览。
+- 发布结果前确认发起渲染的项目仍是活动项目，通过 WebSocket 广播更新后的项目快照；
+- 浏览器通过 HTTP 按项目标识和预览标识获取当前 WebP 预览。
 
 不自行实现线程池、任务取消器或复杂渲染调度器；不要求强制终止已经开始的 OpenCV、NumPy 或 Numba 任务。
 
@@ -1085,7 +1079,7 @@ updatedAt
 - 当前预览作为实时图像展示、当前指标计算和 Agent 视觉输入；
 - 当前与近期历史预览统一编码为 WebP；
 - 进程内最多缓存 10 个近期 `renderKey -> WebP + metrics` 结果；
-- 使用 `previewVersion` 版本化 URL 避免浏览器缓存错误，前端不使用 revision 直接定位图片资源。
+- 使用 `project_id` 和 `preview_key` 定位图片资源，前端在显示前核对二者是否仍与当前快照一致。
 
 ### 28.2 最终导出
 
@@ -1223,7 +1217,7 @@ updatedAt
 
 - Agent 工具接口；
 - 模型接入与 Agent 调用流程；
-- `ProjectState`、revision、项目命令和统一状态提交相关服务；
+- `ImageProject`、`ParameterEditor`、项目快照与版本管理；
 - WebSocket 协议设计与控制面实现；
 - 控制权 FSM、单一 FIFO 事件队列和控制权交接逻辑；
 - 前端状态模型以及 WebSocket / Agent 交互架构的规划；
@@ -1417,7 +1411,7 @@ FSM 测试使用可注入的单调时钟或虚拟时钟，避免测试真实等�
 - 电脑布局；
 - 上传；
 - 滑块事务；
-- Preview 的 `previewVersion` 缓存失效；
+- 项目切换、参数变化和撤销时的预览标识与缓存复用；
 - Undo / Redo / 直接跳转的缓存命中与未命中目标重渲染；
 - 历史面板交互及观察端权限；
 - 双标签页同步；

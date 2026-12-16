@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from .connection import ClientConnection
 from .models.socket import SocketEvent, SocketRequest
-from .project import ActiveProject
+from .project import ImageProject
 
 type SocketHandler = Callable[[ClientConnection, SocketRequest], Awaitable[None]]
 
@@ -26,25 +26,27 @@ class SocketServer:
 
     def __init__(self) -> None:
         self.connections: set[ClientConnection] = set()
-        self.project: ActiveProject | None = None
+        self.active_project: ImageProject | None = None
         self.handlers: dict[str, SocketHandler] = {
             "project.get_state": self.handle_project_get_state,
         }
 
-    def snapshot(self) -> dict:
-        """适合 JSON 传输的项目状态，project 为空表示尚无活动项目"""
+    def _build_project_state_payload(self) -> dict:
+        """构造项目状态响应与事件共用的 JSON 载荷"""
         # JSON 模式将历史中的 UUID 等类型转换为可直接发送的值
         return {
             "project": (
-                self.project.snapshot.model_dump(mode="json")
-                if self.project is not None
+                self.active_project.snapshot.model_dump(mode="json")
+                if self.active_project is not None
                 else None
             )
         }
 
     async def broadcast_project_state(self) -> None:
         """向当前已连接的客户端并发推送同一份项目快照"""
-        event = SocketEvent(event="project.state", payload=self.snapshot())
+        event = SocketEvent(
+            event="project.state", payload=self._build_project_state_payload()
+        )
 
         # 各连接独立发送，单个客户端断开或超时不影响其他客户端接收新项目
         async def notify(connection: ClientConnection) -> None:
@@ -65,9 +67,9 @@ class SocketServer:
         self, connection: ClientConnection, request: SocketRequest
     ) -> None:
         """处理项目状态读取请求并发送完整快照响应"""
-        await connection.send_response(request.id, self.snapshot())
+        await connection.send_response(request.id, self._build_project_state_payload())
 
-    async def handle(self, websocket: WebSocket) -> None:
+    async def handle_connection(self, websocket: WebSocket) -> None:
         """单条物理连接的请求处理入口
 
         接受连接并登记后发送完整快照，逐条校验和响应请求，结束时解除连接引用。
@@ -80,7 +82,9 @@ class SocketServer:
 
         try:
             # 首次连接与重连均以完整快照初始化客户端状态
-            await connection.send_event("project.state", self.snapshot())
+            await connection.send_event(
+                "project.state", self._build_project_state_payload()
+            )
 
             while True:
                 # 保留 ASGI 消息类型，便于分别处理断开、文本请求和二进制帧

@@ -1,4 +1,4 @@
-"""活动项目的源图、预览资源与参数版本测试"""
+"""图像项目的源图、预览资源与参数版本测试"""
 
 import asyncio
 import unittest
@@ -9,10 +9,10 @@ from PIL import Image
 
 from prismtune.models.project import ProjectSnapshot
 from prismtune.models.requests import ParameterUpdate, RevisionRequest
-from prismtune.project import ActiveProject
+from prismtune.project import ImageProject
 
 
-class ActiveProjectTests(unittest.IsolatedAsyncioTestCase):
+class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         # 使用宽度超过预览上限的纯白图，通过直方图计数核对指标的计算分辨率
@@ -21,7 +21,7 @@ class ActiveProjectTests(unittest.IsolatedAsyncioTestCase):
             cls.data = buffer.getvalue()
 
     def test_source_and_preview_have_distinct_resolutions(self) -> None:
-        project = ActiveProject(self.data)
+        project = ImageProject(self.data)
         state = project.snapshot
         self.assertEqual(project.source_bytes, self.data)
         self.assertEqual(
@@ -34,7 +34,7 @@ class ActiveProjectTests(unittest.IsolatedAsyncioTestCase):
         assert state.preview is not None
         self.assertEqual(state.preview.metrics, state.original_metrics)
 
-        data = project.get_preview(state.project_id, state.preview.preview_key)
+        data = project.get_preview_bytes(state.project_id, state.preview.preview_key)
         assert data is not None
         with Image.open(BytesIO(data)) as image:
             self.assertEqual(image.format, "WEBP")
@@ -43,19 +43,19 @@ class ActiveProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored, state)
 
     def test_reopening_same_file_isolates_projects_and_previews(self) -> None:
-        first = ActiveProject(self.data).snapshot
-        reopened = ActiveProject(self.data)
+        first = ImageProject(self.data).snapshot
+        reopened = ImageProject(self.data)
         self.assertEqual(first.source_image, reopened.snapshot.source_image)
         self.assertNotEqual(first.project_id, reopened.snapshot.project_id)
         assert first.preview is not None
         assert reopened.snapshot.preview is not None
         self.assertEqual(first.preview.preview_key, reopened.snapshot.preview.preview_key)
-        self.assertIsNone(reopened.get_preview(first.project_id, first.preview.preview_key))
+        self.assertIsNone(reopened.get_preview_bytes(first.project_id, first.preview.preview_key))
 
     def test_parameter_change_invalidates_preview_and_preserves_source(self) -> None:
-        project = ActiveProject(self.data)
+        project = ImageProject(self.data)
         initial = project.snapshot
-        project.session.commit(
+        project.editor.commit(
             ParameterUpdate(expected_revision=0, parameters={"exposure": -1.0})
         )
         current = project.snapshot
@@ -63,34 +63,34 @@ class ActiveProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current.original_metrics, initial.original_metrics)
         self.assertIsNone(current.preview)
         assert initial.preview is not None
-        self.assertIsNone(project.get_preview(initial.project_id, initial.preview.preview_key))
+        self.assertIsNone(project.get_preview_bytes(initial.project_id, initial.preview.preview_key))
 
     async def test_undo_and_redo_reuse_preview_and_metrics(self) -> None:
-        project = ActiveProject(self.data)
+        project = ImageProject(self.data)
         initial = project.snapshot
         assert initial.preview is not None
-        project.session.commit(
+        project.editor.commit(
             ParameterUpdate(expected_revision=0, parameters={"exposure": -1.0})
         )
         adjusted = await project.ensure_preview()
         assert adjusted is not None
         self.assertNotEqual(adjusted.preview_key, initial.preview.preview_key)
         self.assertNotEqual(adjusted.metrics, initial.original_metrics)
-        self.assertIsNone(project.get_preview(initial.project_id, initial.preview.preview_key))
+        self.assertIsNone(project.get_preview_bytes(initial.project_id, initial.preview.preview_key))
 
         # 两组参数均已缓存，历史操作触发重新渲染时直接判定测试失败
         with patch("prismtune.project.render_image", side_effect=AssertionError):
-            project.session.undo(RevisionRequest(expected_revision=1))
+            project.editor.undo(RevisionRequest(expected_revision=1))
             self.assertEqual(await project.ensure_preview(), initial.preview)
-            project.session.redo(RevisionRequest(expected_revision=2))
+            project.editor.redo(RevisionRequest(expected_revision=2))
             self.assertEqual(await project.ensure_preview(), adjusted)
 
     async def test_eviction_preserves_recently_reused_preview(self) -> None:
-        project = ActiveProject(self.data)
+        project = ImageProject(self.data)
         initial = project.snapshot.preview
         # 初始预览与九组 Gamma 调整结果恰好填满缓存
         for revision in range(9):
-            project.session.commit(
+            project.editor.commit(
                 ParameterUpdate(
                     expected_revision=revision, parameters={"gamma": 1.1 + revision / 10}
                 )
@@ -98,26 +98,26 @@ class ActiveProjectTests(unittest.IsolatedAsyncioTestCase):
             await project.ensure_preview()
 
         # 再次使用中性参数，使第一个 Gamma 调整成为最久未使用项
-        project.session.commit(ParameterUpdate(expected_revision=9, parameters={"gamma": 1.0}))
+        project.editor.commit(ParameterUpdate(expected_revision=9, parameters={"gamma": 1.0}))
         self.assertEqual(await project.ensure_preview(), initial)
 
         # 新增一组参数后，中性预览应仍可复用，首次调整的预览应已淘汰
-        project.session.commit(ParameterUpdate(expected_revision=10, parameters={"gamma": 2.0}))
+        project.editor.commit(ParameterUpdate(expected_revision=10, parameters={"gamma": 2.0}))
         await project.ensure_preview()
-        project.session.undo(RevisionRequest(expected_revision=11))
+        project.editor.undo(RevisionRequest(expected_revision=11))
         self.assertEqual(project.snapshot.preview, initial)
-        project.session.commit(ParameterUpdate(expected_revision=12, parameters={"gamma": 1.1}))
+        project.editor.commit(ParameterUpdate(expected_revision=12, parameters={"gamma": 1.1}))
         self.assertIsNone(project.snapshot.preview)
 
     async def test_late_render_cannot_replace_restored_preview(self) -> None:
-        project = ActiveProject(self.data)
+        project = ImageProject(self.data)
         initial = project.snapshot.preview
-        project.session.commit(
+        project.editor.commit(
             ParameterUpdate(expected_revision=0, parameters={"gamma": 2.0})
         )
         pending = asyncio.create_task(project.ensure_preview())
         # 让渲染任务提交到线程池，在事件循环接收计算结果前撤销
         await asyncio.sleep(0)
-        project.session.undo(RevisionRequest(expected_revision=1))
+        project.editor.undo(RevisionRequest(expected_revision=1))
         self.assertIsNone(await pending)
         self.assertEqual(project.snapshot.preview, initial)

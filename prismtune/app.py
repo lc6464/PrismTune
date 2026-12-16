@@ -8,7 +8,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .image.io import MAX_INPUT_BYTES, ImageDecodeError
-from .project import ActiveProject
+from .project import ImageProject
 from .socket import SocketServer
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -24,7 +24,7 @@ def create_app() -> FastAPI:
     import_lock = asyncio.Lock()
 
     # 路由按 ASGI 协议类型匹配，根 WebSocket 与 HTTP 首页共用路径
-    app.add_api_websocket_route("/", socket_server.handle)
+    app.add_api_websocket_route("/", socket_server.handle_connection)
 
     @app.get("/index.html", include_in_schema=False)
     async def redirect_index() -> RedirectResponse:
@@ -59,19 +59,19 @@ def create_app() -> FastAPI:
 
             # 在工作线程中完成解码和首帧渲染，成功后才在事件循环中替换当前项目
             try:
-                project = await asyncio.to_thread(ActiveProject, data)
+                project = await asyncio.to_thread(ImageProject, data)
             except ImageDecodeError as error:
                 raise HTTPException(422, str(error)) from error
 
-            socket_server.project = project
+            socket_server.active_project = project
             await socket_server.broadcast_project_state()
             return Response(status_code=204)
 
     @app.get("/api/projects/{project_id}/preview/{preview_key}", tags=["project"])
     async def get_preview(project_id: UUID, preview_key: str) -> Response:
         """按项目标识和参数摘要读取当前 WebP 预览"""
-        project = socket_server.project
-        data = project.get_preview(project_id, preview_key) if project else None
+        project = socket_server.active_project
+        data = project.get_preview_bytes(project_id, preview_key) if project else None
         if data is None:
             raise HTTPException(404, "当前预览不存在")
         return Response(

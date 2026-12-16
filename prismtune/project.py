@@ -1,4 +1,4 @@
-"""单图项目的参数会话、原始文件与预览资源"""
+"""单图项目的参数编辑、原始文件与预览资源"""
 
 import asyncio
 import json
@@ -9,13 +9,13 @@ from uuid import UUID, uuid4
 
 import numpy as np
 
+from .editor import ParameterEditor
 from .image.io import decode_image, encode_image
 from .image.metrics import compute_image_metrics
 from .image.pipeline import render_image
 from .image.preview import prepare_preview_source
 from .models.parameters import ImageParameters
 from .models.project import PreviewSnapshot, ProjectSnapshot, SourceImageInfo
-from .session import ProjectSession
 
 # 单个项目的预览缓存容量，包含当前预览
 _PREVIEW_CACHE_LIMIT = 10
@@ -28,8 +28,8 @@ class _PreviewResult(NamedTuple):
     data: bytes
 
 
-class ActiveProject:
-    """单图项目，管理原始文件、参数会话与预览缓存"""
+class ImageProject:
+    """单图项目，管理原始文件、参数编辑与预览缓存"""
 
     def __init__(self, data: bytes) -> None:
         """从图像文件的完整字节数据创建项目
@@ -53,11 +53,11 @@ class ActiveProject:
 
         # 每次打开文件都分配新的项目标识，独立记录本次编辑历史
         self._project_id = uuid4()
-        self.session = ProjectSession()
+        self.editor = ParameterEditor()
 
         # 中性参数下的预览指标可直接用作原图指标
         # 单独保留原图指标，便于初始预览被淘汰后继续比较调节效果
-        parameters = self.session.snapshot.current_parameters
+        parameters = self.editor.snapshot.current_parameters
         initial = self._render_preview(parameters)
         self._original_metrics = initial.snapshot.metrics
 
@@ -100,9 +100,9 @@ class ActiveProject:
             encode_image(rendered, "WEBP", validate_input=False),
         )
 
-    def _current_preview(self) -> _PreviewResult | None:
+    def _get_cached_preview(self) -> _PreviewResult | None:
         """查找当前参数对应的预览，命中时将其移至缓存末尾"""
-        parameters = self.session.snapshot.current_parameters
+        parameters = self.editor.snapshot.current_parameters
         result = self._preview_cache.get(parameters)
         if result is not None:
             self._preview_cache.move_to_end(parameters)
@@ -112,20 +112,20 @@ class ActiveProject:
         """获取当前参数对应的预览快照
 
         缓存命中时直接返回预览快照，未命中时在线程池中渲染。
-        渲染完成后若会话版本仍然一致，则缓存结果并返回快照，否则丢弃结果并返回 None。
+        渲染完成后若参数版本仍然一致，则缓存结果并返回快照，否则丢弃结果并返回 None。
         """
         # 撤销、重做和历史跳转都可以直接复用目标参数对应的预览
-        cached = self._current_preview()
+        cached = self._get_cached_preview()
         if cached is not None:
             return cached.snapshot
 
         # 从同一份快照取得渲染参数和用于核对结果的版本号
-        state = self.session.snapshot
+        state = self.editor.snapshot
         parameters = state.current_parameters
         result = await asyncio.to_thread(self._render_preview, parameters)
 
         # 回到事件循环后核对版本，避免过期任务挤出当前预览
-        if self.session.snapshot.revision != state.revision:
+        if self.editor.snapshot.revision != state.revision:
             return None
 
         # 将最新使用的预览移至末尾，超出容量时淘汰首项
@@ -138,16 +138,16 @@ class ActiveProject:
     @property
     def snapshot(self) -> ProjectSnapshot:
         """当前项目的只读快照，读取时将命中的预览标记为最近使用"""
-        preview = self._current_preview()
+        preview = self._get_cached_preview()
         return ProjectSnapshot(
             project_id=self._project_id,
             source_image=self._source_image,
             original_metrics=self._original_metrics,
-            parameters=self.session.snapshot,
+            parameters=self.editor.snapshot,
             preview=preview.snapshot if preview is not None else None,
         )
 
-    def get_preview(self, project_id: UUID, preview_key: str) -> bytes | None:
+    def get_preview_bytes(self, project_id: UUID, preview_key: str) -> bytes | None:
         """按项目标识和参数摘要读取当前 WebP 预览
 
         若项目标识或参数摘要不匹配，或当前预览尚未就绪，则返回 None。
@@ -157,7 +157,7 @@ class ActiveProject:
             return None
 
         # 参数修改后，浏览器仍可能请求上一次状态快照中的预览地址
-        preview = self._current_preview()
+        preview = self._get_cached_preview()
         if preview is None or preview.snapshot.preview_key != preview_key:
             return None
         return preview.data

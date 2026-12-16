@@ -1,34 +1,34 @@
-"""项目会话的参数提交、历史、版本与快照兼容测试。"""
+"""参数编辑器的提交、历史、版本与快照兼容测试"""
 
 import json
 import unittest
 
 from pydantic import ValidationError
 
+from prismtune.editor import ParameterEditor, RevisionConflictError
 from prismtune.models.parameters import ImageParameters
 from prismtune.models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from prismtune.models.snapshot import ParameterSnapshot
-from prismtune.session import ProjectSession, RevisionConflictError
 
 
-def _commit(session: ProjectSession, **parameters: float) -> ParameterSnapshot:
-    return session.commit(
+def _commit(editor: ParameterEditor, **parameters: float) -> ParameterSnapshot:
+    return editor.commit(
         ParameterUpdate(
-            expected_revision=session.snapshot.revision, parameters=parameters
+            expected_revision=editor.snapshot.revision, parameters=parameters
         )
     )
 
 
-def _revision(session: ProjectSession) -> RevisionRequest:
-    return RevisionRequest(expected_revision=session.snapshot.revision)
+def _revision(editor: ParameterEditor) -> RevisionRequest:
+    return RevisionRequest(expected_revision=editor.snapshot.revision)
 
 
 class ParameterCommitTests(unittest.TestCase):
     def test_single_field_update_preserves_other_parameters(self) -> None:
-        session = ProjectSession()
-        _commit(session, exposure=0.5, gamma=1.5, denoising=0.3)
+        editor = ParameterEditor()
+        _commit(editor, exposure=0.5, gamma=1.5, denoising=0.3)
 
-        snapshot = _commit(session, sharpening=0.4)
+        snapshot = _commit(editor, sharpening=0.4)
 
         self.assertEqual(
             snapshot.current_parameters,
@@ -36,46 +36,46 @@ class ParameterCommitTests(unittest.TestCase):
         )
 
     def test_integer_patch_values_are_accepted(self) -> None:
-        session = ProjectSession()
+        editor = ParameterEditor()
         update = ParameterUpdate.model_validate_json(
             '{"expected_revision": 0, "parameters": {"gamma": 2, "denoising": 1}}'
         )
 
-        snapshot = session.commit(update)
+        snapshot = editor.commit(update)
 
         self.assertEqual(snapshot.current_parameters.gamma, 2.0)
         self.assertEqual(snapshot.current_parameters.denoising, 1.0)
 
     def test_invalid_patch_is_rejected_without_state_change(self) -> None:
-        session = ProjectSession()
-        before = session.snapshot
+        editor = ParameterEditor()
+        before = editor.snapshot
         for parameters in ({"sharpening": 1.5}, {"unknown": 1.0}):
             with self.subTest(parameters=parameters), self.assertRaises(
                 ValidationError
             ):
-                session.commit(
+                editor.commit(
                     ParameterUpdate(expected_revision=0, parameters=parameters)
                 )
         with self.assertRaises(ValidationError):
             ParameterUpdate(expected_revision=0, parameters={"denoising": True})
 
-        self.assertIs(session.snapshot, before)
+        self.assertIs(editor.snapshot, before)
 
     def test_unchanged_parameters_do_not_create_revision(self) -> None:
-        session = ProjectSession()
-        first = _commit(session, exposure=0.5)
+        editor = ParameterEditor()
+        first = _commit(editor, exposure=0.5)
 
-        second = _commit(session, exposure=0.5)
+        second = _commit(editor, exposure=0.5)
 
         self.assertIs(second, first)
         self.assertEqual(second.revision, 1)
 
     def test_stale_revision_is_rejected_without_state_change(self) -> None:
-        session = ProjectSession()
-        current = _commit(session, gamma=1.5)
+        editor = ParameterEditor()
+        current = _commit(editor, gamma=1.5)
 
         with self.assertRaises(RevisionConflictError) as context:
-            session.commit(
+            editor.commit(
                 ParameterUpdate(expected_revision=0, parameters={"gamma": 2.0})
             )
 
@@ -83,40 +83,40 @@ class ParameterCommitTests(unittest.TestCase):
             (context.exception.expected_revision, context.exception.current_revision),
             (0, 1),
         )
-        self.assertIs(session.snapshot, current)
+        self.assertIs(editor.snapshot, current)
 
 
 class HistoryTests(unittest.TestCase):
     def test_undo_redo_restore_and_monotonic_revision(self) -> None:
-        session = ProjectSession()
-        first = _commit(session, exposure=0.5)
-        _commit(session, denoising=0.5)
-        revisions = [session.snapshot.revision]
+        editor = ParameterEditor()
+        first = _commit(editor, exposure=0.5)
+        _commit(editor, denoising=0.5)
+        revisions = [editor.snapshot.revision]
 
-        undone = session.undo(_revision(session))
+        undone = editor.undo(_revision(editor))
         revisions.append(undone.revision)
         self.assertEqual(
             undone.current_parameters, ImageParameters(exposure=0.5)
         )
 
-        redone = session.redo(_revision(session))
+        redone = editor.redo(_revision(editor))
         revisions.append(redone.revision)
         self.assertEqual(
             redone.current_parameters, ImageParameters(exposure=0.5, denoising=0.5)
         )
 
-        restored = session.restore(
+        restored = editor.restore(
             HistoryRestore(
-                expected_revision=session.snapshot.revision,
+                expected_revision=editor.snapshot.revision,
                 target_id=first.history.entries[0].id,
             )
         )
         revisions.append(restored.revision)
         self.assertEqual(restored.current_parameters, first.current_parameters)
 
-        baseline = session.restore(
+        baseline = editor.restore(
             HistoryRestore(
-                expected_revision=session.snapshot.revision,
+                expected_revision=editor.snapshot.revision,
                 target_id=restored.history.baseline.id,
             )
         )
@@ -126,21 +126,21 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(revisions, [2, 3, 4, 5, 6])
 
     def test_undo_and_redo_at_history_ends_keep_revision(self) -> None:
-        session = ProjectSession()
-        start = session.snapshot
+        editor = ParameterEditor()
+        start = editor.snapshot
 
-        self.assertIs(session.undo(_revision(session)), start)
-        _commit(session, sharpening=0.2)
-        current = session.snapshot
-        self.assertIs(session.redo(_revision(session)), current)
+        self.assertIs(editor.undo(_revision(editor)), start)
+        _commit(editor, sharpening=0.2)
+        current = editor.snapshot
+        self.assertIs(editor.redo(_revision(editor)), current)
 
     def test_new_commit_after_undo_discards_redo_branch(self) -> None:
-        session = ProjectSession()
-        _commit(session, exposure=0.5)
-        _commit(session, exposure=1.0)
-        session.undo(_revision(session))
+        editor = ParameterEditor()
+        _commit(editor, exposure=0.5)
+        _commit(editor, exposure=1.0)
+        editor.undo(_revision(editor))
 
-        snapshot = _commit(session, gamma=2.0)
+        snapshot = _commit(editor, gamma=2.0)
 
         self.assertFalse(snapshot.history.can_redo)
         self.assertEqual(
@@ -149,16 +149,16 @@ class HistoryTests(unittest.TestCase):
 
 class SnapshotSerializationTests(unittest.TestCase):
     def test_snapshot_json_roundtrip(self) -> None:
-        session = ProjectSession()
-        _commit(session, exposure=0.5, sharpening=0.3)
-        _commit(session, gamma=1.5)
-        session.undo(_revision(session))
+        editor = ParameterEditor()
+        _commit(editor, exposure=0.5, sharpening=0.3)
+        _commit(editor, gamma=1.5)
+        editor.undo(_revision(editor))
 
         restored = ParameterSnapshot.model_validate_json(
-            session.snapshot.model_dump_json()
+            editor.snapshot.model_dump_json()
         )
 
-        self.assertEqual(restored, session.snapshot)
+        self.assertEqual(restored, editor.snapshot)
 
     def test_legacy_exposure_only_history_loads_with_neutral_defaults(self) -> None:
         legacy = ParameterSnapshot(
