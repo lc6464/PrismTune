@@ -40,7 +40,8 @@ class ActiveProject:
         # 生成只读预览源图后即可释放全分辨率数组
         source = decode_image(data)
         height, width = source.shape[:2]
-        self._source_preview = prepare_preview_source(source)
+        # 解码结果已是标准图像，缩放前可省去一次全分辨率扫描
+        self._source_preview = prepare_preview_source(source, validate_input=False)
         self._source_preview.flags.writeable = False
         del source
 
@@ -78,10 +79,12 @@ class ActiveProject:
 
     def _render_preview(self, parameters: ImageParameters) -> _PreviewResult:
         """按指定参数渲染预览，返回图像指标、预览标识和 WebP 数据"""
-        # 每次从预览源图重新渲染，避免多次调节的效果累积
+        # 每次从生成后保持只读的标准预览源图重新渲染
+        rendered = render_image(self.source_preview, parameters, validate_input=False)
+
+        # 渲染出口已检查有限性并裁剪，指标计算和编码共用该结果
         # 在量化和有损编码前统计指标，排除编码误差对分析结果的影响
-        rendered = render_image(self.source_preview, parameters)
-        metrics = compute_image_metrics(rendered)
+        metrics = compute_image_metrics(rendered, validate_input=False)
 
         # 按固定字段顺序生成参数摘要，使相同参数对应同一预览地址
         # 正负零在参数比较时相等，序列化前统一为正零
@@ -94,7 +97,7 @@ class ActiveProject:
         # 缓存 WebP 和对应指标，减少多份浮点图像的内存占用
         return _PreviewResult(
             PreviewSnapshot(preview_key=key, metrics=metrics),
-            encode_image(rendered, "WEBP"),
+            encode_image(rendered, "WEBP", validate_input=False),
         )
 
     def _current_preview(self) -> _PreviewResult | None:

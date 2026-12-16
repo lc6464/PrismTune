@@ -44,15 +44,15 @@ def adjust_exposure(
     output_buffer: np.ndarray | None = None,
     validate: bool = True,
 ) -> np.ndarray:
-    """在线性 sRGB 域按 2^exposure 进行曝光补偿
+    """对 sRGB 编码图像进行曝光补偿
 
     image 为有限的 (H, W, 3) float32 sRGB 编码数组，允许包含越界中间值。
     exposure 以 EV 为单位，正值提亮，负值压暗，0 为中性值。
-    使用 Colour 解码、线性缩放和重新编码，负值沿用其 sRGB 传递函数扩展。
-    output_buffer 缺省时创建新数组，指定时须为同形状可写 float32 数组，
-    可与 image 完全重合进行原位处理，或使用内存独立的数组；返回实际输出数组。
-    validate=True 时校验参数、图像和缓冲区；False 时由调用方保证这些前置条件。
-    高光越界值保留至管线最终裁剪。
+    使用 Colour 将图像解码到线性 sRGB 域，乘以 2^exposure 后重新编码。
+    负值沿用 Colour 的 sRGB 传递函数扩展，输出保留高光越界值。
+    output_buffer 缺省时创建新数组，指定时须为同形状的可写 float32 数组。
+    输出缓冲区可与 image 完全重合或相互独立，函数返回实际写入的数组。
+    validate 默认校验参数、图像和缓冲区，关闭时由调用方保证这些输入有效。
     """
     # 校验曝光参数、RGB 中间数组和输出存储
     if validate:
@@ -97,14 +97,14 @@ def adjust_gamma(
     output_buffer: np.ndarray | None = None,
     validate: bool = True,
 ) -> np.ndarray:
-    """在 sRGB 编码域应用指数为 1/gamma 的 Gamma 色调调节
+    """对 sRGB 编码图像进行 Gamma 色调调节
 
     image 为有限的 (H, W, 3) float32 sRGB 编码数组，允许包含越界中间值。
-    gamma 为有限正数，中性值为 1；在 (0, 1) 内，增大 gamma 提亮，减小 gamma 压暗。
-    通过 Colour 计算 sign(x) * abs(x)^(1/gamma)，保留负值和高光越界值。
-    output_buffer 缺省时创建新数组，指定时须为同形状可写 float32 数组，
-    可与 image 完全重合进行原位处理，或使用内存独立的数组；返回实际输出数组。
-    validate=True 时校验参数、图像和缓冲区；False 时由调用方保证这些前置条件。
+    gamma 为有限正数，中性值为 1。对 (0, 1) 内的通道值，增大 gamma 提亮，减小 gamma 压暗。
+    在 sRGB 编码域通过 Colour 计算 sign(x) * abs(x)^(1/gamma)，保留负值和高光越界值。
+    output_buffer 缺省时创建新数组，指定时须为同形状的可写 float32 数组。
+    输出缓冲区可与 image 完全重合或相互独立，函数返回实际写入的数组。
+    validate 默认校验参数、图像和缓冲区，关闭时由调用方保证这些输入有效。
     """
     # 校验 Gamma 及其倒数、RGB 中间数组和输出存储
     if validate:

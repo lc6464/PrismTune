@@ -107,7 +107,7 @@ def _score_candidate(
 
     # 评价副本统一裁剪，再计算成片的灰度分布
     # 此处裁剪仅用于候选评分，正式渲染仍由完整管线收尾
-    luma = srgb_to_luma(np.clip(candidate, 0.0, 1.0))
+    luma = srgb_to_luma(np.clip(candidate, 0.0, 1.0), validate=False)
     p5, median, p95 = np.percentile(luma, (5, 50, 95), method="linear")
     brightness_error = (float(median) - config.target_luma_median) ** 2
     candidate_span = float(p95) - float(p5)
@@ -144,18 +144,22 @@ def suggest_exposure_gamma(
     """通过统计初值和局部搜索生成量化的曝光与 Gamma 建议
 
     输入为有限的 (H, W, 3) float32 sRGB 编码分析数组，允许上游处理产生的越界值。
-    调用方从不可变原图准备固定尺寸分析副本，建议最长边为 512 像素；
+    调用方从不可变原图准备固定尺寸分析副本，建议最长边为 512 像素。
     集成建议管线时，传入白平衡与降噪阶段完成后的分析结果。
     从线性亮度中位数和高光分位数推导曝光初值，再按曝光后的灰度中位数估计 Gamma。
     候选在实际评价前量化为 0.05 EV 和 0.01 Gamma，以整数档位去重。
     搜索保留中性候选，复用正式变换，返回本阶段的两个参数和评价代价。
     """
-    config = ToneSuggestionConfig() if config is None else config
+    # 搜索前统一校验配置，覆盖通过 model_copy 更新的参数范围
+    if config is None:
+        config = ToneSuggestionConfig()
+    else:
+        config = ToneSuggestionConfig.model_validate(config.model_dump())
     validate_rgb_array(image)
 
     # 以裁剪后的输入建立评分基准，缺少明暗跨度时保留中性参数
     source = np.clip(image, 0.0, 1.0)
-    source_luma = srgb_to_luma(source)
+    source_luma = srgb_to_luma(source, validate=False)
     p5, median, p95 = np.percentile(source_luma, (5, 50, 95), method="linear")
     neutral_score = (float(median) - config.target_luma_median) ** 2
     best = ToneSuggestion(
@@ -166,7 +170,7 @@ def suggest_exposure_gamma(
         return best
 
     # 在线性亮度域估计曝光，同时以 RGB 最大通道的 P99 估计高光余量
-    median_luminance = float(np.median(srgb_to_luminance(source)))
+    median_luminance = float(np.median(srgb_to_luminance(source, validate=False)))
     target_luminance = float(eotf_sRGB(config.target_luma_median))
     exposure_initial = (
         math.log2(target_luminance / median_luminance)
@@ -194,12 +198,14 @@ def suggest_exposure_gamma(
     ) -> None:
         """复用曝光结果，评价量化的 Gamma 候选并保留更优组合"""
         nonlocal best
+        # 曝光和 Gamma 档位均已限制在配置范围内，变换各自分配输出数组
+        # 曝光变换遇到浮点溢出会直接抛出异常，灰度统计和 Gamma 候选可复用其结果
         exposure = round(exposure_tick * _EXPOSURE_STEP, 2)
-        exposed = adjust_exposure(image, exposure)
+        exposed = adjust_exposure(image, exposure, validate=False)
 
         # 按曝光后的中位数补充 Gamma 初值和相邻候选，中性 Gamma 始终参与初搜
         if gamma_ticks is None:
-            luma = srgb_to_luma(np.clip(exposed, 0.0, 1.0))
+            luma = srgb_to_luma(np.clip(exposed, 0.0, 1.0), validate=False)
             median = float(np.percentile(luma, 50, method="linear"))
             initial_gamma = (
                 math.log(median) / math.log(config.target_luma_median)
@@ -222,7 +228,7 @@ def suggest_exposure_gamma(
                 continue
             evaluated.add(key)
             gamma = round(gamma_tick * _GAMMA_STEP, 2)
-            candidate = adjust_gamma(exposed, gamma)
+            candidate = adjust_gamma(exposed, gamma, validate=False)
             score = _score_candidate(
                 image, candidate, exposure, gamma, source_span, config
             )

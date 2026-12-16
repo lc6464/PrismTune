@@ -24,10 +24,13 @@ _SHARPEN_SIGMA = 1.0
 _SHARPEN_AMOUNT_SCALE = 2.0
 
 
-def render_image(source: np.ndarray, parameters: ImageParameters) -> np.ndarray:
+def render_image(
+    source: np.ndarray, parameters: ImageParameters, *, validate_input: bool = True
+) -> np.ndarray:
     """按统一参数依次进行降噪、曝光、Gamma 和锐化，返回标准图像
 
     输入为范围 [0, 1] 的 (H, W, 3) float32 sRGB 编码图像。
+    validate_input 默认校验源图，关闭时由调用方保证源图符合上述约定。
     每次从源图重新处理，返回独立数组，所有阶段关闭时返回原图副本。
     降噪强度映射到颜色尺度，锐化强度映射到细节倍率；0 表示关闭。
     中间越界值保留至全部调节结束，再校验有限性并统一裁剪。
@@ -53,7 +56,8 @@ def render_image(source: np.ndarray, parameters: ImageParameters) -> np.ndarray:
         validate_gamma_parameters(parameters.gamma)
     if parameters.sharpening > 0.0:
         validate_unsharp_parameters(_SHARPEN_SIGMA, sharpen_amount)
-    validate_image(source)
+    if validate_input:
+        validate_image(source)
 
     # 原图只读，后续各阶段写回本次渲染独有的工作图
     working_image = source.copy()

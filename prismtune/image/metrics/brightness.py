@@ -38,7 +38,7 @@ class BrightnessMetrics(BaseModel):
 def compute_brightness_metrics(
     luma: np.ndarray, *, validate: bool = True
 ) -> BrightnessMetrics:
-    """统计 sRGB 编码图像的加权灰度分布
+    """统计加权灰度图的均值、分位数、直方图与黑白端点占比
 
     输入为形状 (H, W)、范围 [0, 1] 的 float32 sRGB 编码域加权灰度图。
     分位数采用线性插值，直方图固定为 [0, 1] 内的 256 个等宽桶。
@@ -59,7 +59,6 @@ def compute_brightness_metrics(
     histogram = tuple(counts.tolist())
 
     # 统计黑白端点像素，分母为全图像素数
-    # 端点占比描述输入分布，变换产生的越界比例由管线在裁剪前另算
     black_pixel_ratio = float(np.count_nonzero(luma == 0.0) / luma.size)
     white_pixel_ratio = float(np.count_nonzero(luma == 1.0) / luma.size)
 
