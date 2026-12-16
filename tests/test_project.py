@@ -2,11 +2,13 @@
 
 import asyncio
 import unittest
+from contextlib import ExitStack
 from io import BytesIO
 from unittest.mock import patch
 
 from PIL import Image
 
+import prismtune.project as project_module
 from prismtune.models.project import ProjectSnapshot
 from prismtune.models.requests import ParameterUpdate, RevisionRequest
 from prismtune.project import ImageProject
@@ -121,3 +123,53 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         project.editor.undo(RevisionRequest(expected_revision=1))
         self.assertIsNone(await pending)
         self.assertEqual(project.snapshot.preview, initial)
+
+    async def test_internal_preview_chain_skips_redundant_input_validation(
+        self,
+    ) -> None:
+        with (
+            patch.object(
+                project_module,
+                "prepare_preview_source",
+                wraps=project_module.prepare_preview_source,
+            ) as prepare_preview,
+            patch.object(
+                project_module,
+                "render_image",
+                wraps=project_module.render_image,
+            ) as render,
+            patch.object(
+                project_module,
+                "compute_image_metrics",
+                wraps=project_module.compute_image_metrics,
+            ) as compute_metrics,
+            patch.object(
+                project_module,
+                "encode_image",
+                wraps=project_module.encode_image,
+            ) as encode,
+            ExitStack() as stack,
+        ):
+            for target in (
+                "prismtune.image.io.validate_image",
+                "prismtune.image.preview.validate_image",
+                "prismtune.image.pipeline.validate_image",
+                "prismtune.image.metrics.aggregate.validate_image",
+            ):
+                stack.enter_context(patch(target, side_effect=AssertionError))
+
+            project = ImageProject(self.data)
+            project.editor.commit(
+                ParameterUpdate(expected_revision=0, parameters={"exposure": 0.5})
+            )
+            snapshot = await project.ensure_preview()
+
+        self.assertIsNotNone(snapshot)
+        prepare_preview.assert_called_once()
+        self.assertEqual(prepare_preview.call_args.kwargs, {"validate_input": False})
+        self.assertEqual(render.call_count, 2)
+        self.assertEqual(compute_metrics.call_count, 2)
+        self.assertEqual(encode.call_count, 2)
+        for mocked in (render, compute_metrics, encode):
+            for call in mocked.call_args_list:
+                self.assertIs(call.kwargs.get("validate_input"), False)

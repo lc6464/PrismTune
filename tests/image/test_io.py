@@ -1,4 +1,4 @@
-"""Image I/O V1 的解码、编码、安全限制和 Pipeline 集成测试。"""
+"""图像解码、色彩转换、编码与尺寸限制测试"""
 
 import struct
 import unittest
@@ -12,6 +12,7 @@ from PIL import Image, ImageCms, ImageFile, features
 from prismtune.image.io import (
     MAX_IMAGE_DIMENSION,
     MAX_IMAGE_PIXELS,
+    ImageDecodeError,
     _check_image_dimensions,
     decode_image,
     encode_image,
@@ -27,7 +28,7 @@ def _s15fixed16(value: float) -> bytes:
 
 
 def _gray_profile_bytes(gamma: float = 2.2) -> bytes:
-    """按 ICC v2 规范在测试内生成单色 Profile，避免依赖系统或第三方文件。
+    """按 ICC v2 规范生成测试用单色 Profile，避免依赖外部文件
 
     只包含单色输入 Profile 的必需标签：desc、wtpt、kTRC、cprt；
     D50 白点与 gamma 曲线使 LittleCMS 的转换结果可确定复现。
@@ -67,7 +68,7 @@ def _gray_profile_bytes(gamma: float = 2.2) -> bytes:
 
 
 def _png_header_only(width: int, height: int, color_type: int = 0) -> bytes:
-    """只含 IHDR 与空 IDAT 的 PNG，可在不分配像素缓冲的情况下读取尺寸。"""
+    """构造只含 IHDR 与空 IDAT 的 PNG，用于无像素缓冲的尺寸边界测试"""
 
     def chunk(kind: bytes, payload: bytes) -> bytes:
         crc = zlib.crc32(kind + payload)
@@ -149,6 +150,18 @@ class DecodeImageTests(unittest.TestCase):
         self.assertTrue(np.isfinite(decoded).all())
         self.assertTrue(np.all((decoded >= 0.0) & (decoded <= 1.0)))
         self.assertTrue(decoded.flags.owndata)
+
+    def test_decode_does_not_rescan_pixels_with_image_validation(self) -> None:
+        pixels = _rgb8_pattern(8, 9)
+        data = _image_bytes(Image.fromarray(pixels), "PNG")
+
+        with patch("prismtune.image.io.validate_image") as validate:
+            decoded = decode_image(data)
+
+        validate.assert_not_called()
+        np.testing.assert_array_equal(
+            decoded, pixels.astype(np.float32) / np.float32(255.0)
+        )
 
     def test_decodes_png_exactly(self) -> None:
         pixels = _rgb8_pattern()
@@ -263,23 +276,23 @@ class DecodeImageTests(unittest.TestCase):
             with self.subTest(value=type(value).__name__):
                 with self.assertRaisesRegex(TypeError, "bytes"):
                     decode_image(value)
-        with self.assertRaisesRegex(ValueError, "不能为空"):
+        with self.assertRaisesRegex(ImageDecodeError, "不能为空"):
             decode_image(b"")
 
     def test_rejects_corrupt_data(self) -> None:
-        with self.assertRaisesRegex(ValueError, "无法解码"):
+        with self.assertRaisesRegex(ImageDecodeError, "无法解码"):
             decode_image(b"this is not an image")
 
     def test_rejects_unsupported_static_format(self) -> None:
         data = _image_bytes(Image.new("RGB", (2, 2)), "BMP")
 
-        with self.assertRaisesRegex(ValueError, "不支持的图像格式: BMP"):
+        with self.assertRaisesRegex(ImageDecodeError, "不支持的图像格式: BMP"):
             decode_image(data)
 
     def test_rejects_unsupported_color_mode(self) -> None:
         data = _image_bytes(Image.new("CMYK", (2, 2)), "JPEG")
 
-        with self.assertRaisesRegex(ValueError, "颜色模式 CMYK"):
+        with self.assertRaisesRegex(ImageDecodeError, "颜色模式 CMYK"):
             decode_image(data)
 
     def test_rejects_multiframe_input_explicitly(self) -> None:
@@ -293,33 +306,33 @@ class DecodeImageTests(unittest.TestCase):
             loop=0,
         )
 
-        with self.assertRaisesRegex(ValueError, "不支持多帧图像"):
+        with self.assertRaisesRegex(ImageDecodeError, "不支持多帧图像"):
             decode_image(data)
 
     def test_rejects_input_byte_limit(self) -> None:
         with patch("prismtune.image.io.MAX_INPUT_BYTES", 3):
-            with self.assertRaisesRegex(ValueError, "数据大小"):
+            with self.assertRaisesRegex(ImageDecodeError, "数据大小"):
                 decode_image(b"1234")
 
     def test_rejects_pixel_limit_without_large_allocation(self) -> None:
         data = _image_bytes(Image.new("RGB", (2, 2)), "PNG")
 
         with patch("prismtune.image.io.MAX_IMAGE_PIXELS", 3):
-            with self.assertRaisesRegex(ValueError, "像素数"):
+            with self.assertRaisesRegex(ImageDecodeError, "像素数"):
                 decode_image(data)
 
     def test_rejects_dimension_limit_without_large_allocation(self) -> None:
         data = _image_bytes(Image.new("RGB", (3, 1)), "PNG")
 
         with patch("prismtune.image.io.MAX_IMAGE_DIMENSION", 2):
-            with self.assertRaisesRegex(ValueError, "单边限制"):
+            with self.assertRaisesRegex(ImageDecodeError, "单边限制"):
                 decode_image(data)
 
     def test_rejects_16bit_png(self) -> None:
         pixels = np.array([[0, 32768, 65535]], dtype=np.uint16)
         data = _image_bytes(Image.fromarray(pixels), "PNG")
 
-        with self.assertRaisesRegex(ValueError, "只支持 8-bit PNG"):
+        with self.assertRaisesRegex(ImageDecodeError, "只支持 8-bit PNG"):
             decode_image(data)
 
     def test_rejects_invalid_embedded_icc_profile(self) -> None:
@@ -329,7 +342,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=b"not-an-icc-profile",
         )
 
-        with self.assertRaisesRegex(ValueError, "ICC Profile"):
+        with self.assertRaisesRegex(ImageDecodeError, "ICC Profile"):
             decode_image(data)
 
     def test_valid_embedded_icc_profile_is_converted_to_working_srgb(self) -> None:
@@ -417,7 +430,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=_gray_profile_bytes(),
         )
 
-        with self.assertRaisesRegex(ValueError, "颜色空间 GRAY.*不匹配"):
+        with self.assertRaisesRegex(ImageDecodeError, "颜色空间 GRAY.*不匹配"):
             decode_image(data)
 
     def test_gray_pixels_with_rgb_profile_are_rejected_as_mismatch(self) -> None:
@@ -427,7 +440,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=_srgb_profile_bytes(),
         )
 
-        with self.assertRaisesRegex(ValueError, "颜色空间.*不匹配"):
+        with self.assertRaisesRegex(ImageDecodeError, "颜色空间.*不匹配"):
             decode_image(data)
 
     def test_unsupported_lab_profile_is_rejected_explicitly(self) -> None:
@@ -438,7 +451,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=profile,
         )
 
-        with self.assertRaisesRegex(ValueError, "不支持的 ICC 源颜色空间"):
+        with self.assertRaisesRegex(ImageDecodeError, "不支持的 ICC 源颜色空间"):
             decode_image(data)
 
     def test_palette_image_with_rgb_profile_uses_palette_rgb_values(self) -> None:
@@ -498,7 +511,7 @@ class DecodeImageTests(unittest.TestCase):
     def test_truncated_png_is_rejected(self) -> None:
         data = _image_bytes(Image.new("RGB", (2, 2), "red"), "PNG")
 
-        with self.assertRaisesRegex(ValueError, "无法解码"):
+        with self.assertRaisesRegex(ImageDecodeError, "无法解码"):
             decode_image(data[:25])
 
 
@@ -579,8 +592,9 @@ class EncodeImageTests(unittest.TestCase):
             (101, ValueError),
         ):
             with self.subTest(quality=quality):
-                with self.assertRaises(error):
+                with self.assertRaises(error) as caught:
                     encode_image(image, format="JPEG", quality=quality)
+                self.assertIs(type(caught.exception), error)
 
     def test_rejects_format_specific_option_mismatches(self) -> None:
         image = _float_image()
@@ -592,15 +606,17 @@ class EncodeImageTests(unittest.TestCase):
 
         for format, options in cases:
             with self.subTest(format=format, options=options):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as caught:
                     encode_image(image, format=format, **options)
+                self.assertIs(type(caught.exception), ValueError)
 
     def test_rejects_invalid_format_and_lossless_type(self) -> None:
         image = _float_image()
         with self.assertRaises(TypeError):
             encode_image(image, format=None)
-        with self.assertRaisesRegex(ValueError, "不支持的输出格式"):
+        with self.assertRaisesRegex(ValueError, "不支持的输出格式") as caught:
             encode_image(image, format="GIF")
+        self.assertIs(type(caught.exception), ValueError)
         with self.assertRaises(TypeError):
             encode_image(image, format="WEBP", lossless=1)
 
@@ -617,8 +633,9 @@ class EncodeImageTests(unittest.TestCase):
 
         for image in invalid:
             with self.subTest(shape=image.shape, dtype=image.dtype):
-                with self.assertRaises((TypeError, ValueError)):
+                with self.assertRaises(ValueError) as caught:
                     encode_image(image)
+                self.assertIs(type(caught.exception), ValueError)
 
     def test_encoding_does_not_modify_input(self) -> None:
         image = _float_image()
@@ -659,8 +676,9 @@ class EncodeImageTests(unittest.TestCase):
         with patch("prismtune.image.io.MAX_IMAGE_DIMENSION", 2):
             with patch("prismtune.image.io.validate_image") as validate:
                 with patch("prismtune.image.io.np.rint") as rint:
-                    with self.assertRaisesRegex(ValueError, "单边限制"):
+                    with self.assertRaisesRegex(ValueError, "单边限制") as caught:
                         encode_image(image)
+        self.assertIs(type(caught.exception), ValueError)
         validate.assert_not_called()
         rint.assert_not_called()
 
@@ -675,8 +693,9 @@ class EncodeImageTests(unittest.TestCase):
         with patch("prismtune.image.io.MAX_IMAGE_PIXELS", 3):
             with patch("prismtune.image.io.validate_image") as validate:
                 with patch("prismtune.image.io.np.rint") as rint:
-                    with self.assertRaisesRegex(ValueError, "像素数"):
+                    with self.assertRaisesRegex(ValueError, "像素数") as caught:
                         encode_image(image)
+        self.assertIs(type(caught.exception), ValueError)
         validate.assert_not_called()
         rint.assert_not_called()
 
@@ -748,9 +767,10 @@ class ImageSizeLimitTests(unittest.TestCase):
         for width, height, message in rejected:
             with (
                 self.subTest(width=width, height=height),
-                self.assertRaisesRegex(ValueError, message),
+                self.assertRaisesRegex(ValueError, message) as caught,
             ):
                 _check_image_dimensions(width, height)
+            self.assertIs(type(caught.exception), ValueError)
 
     def test_decoder_rejects_oversized_headers_before_pixel_decoding(self) -> None:
         cases = (
@@ -763,7 +783,7 @@ class ImageSizeLimitTests(unittest.TestCase):
             with self.subTest(width=width, height=height):
                 with (
                     patch.object(ImageFile.ImageFile, "load") as load,
-                    self.assertRaisesRegex(ValueError, message),
+                    self.assertRaisesRegex(ImageDecodeError, message),
                 ):
                     decode_image(_png_header_only(width, height))
                 load.assert_not_called()
@@ -779,14 +799,14 @@ class ImageSizeLimitTests(unittest.TestCase):
             with self.subTest(width=width, height=height):
                 with (
                     load_patch as load,
-                    self.assertRaisesRegex(ValueError, "无法解码"),
+                    self.assertRaisesRegex(ImageDecodeError, "无法解码"),
                 ):
                     decode_image(_png_header_only(width, height))
                 load.assert_called_once()
 
     def test_pillow_decompression_bomb_guard_still_rejects_huge_headers(self) -> None:
-        # Pillow 在 Image.open 阶段先于本模块检查超大像素数；两层都以 ValueError 拒绝
-        with self.assertRaisesRegex(ValueError, "像素数|解压缩炸弹"):
+        # Pillow 在 Image.open 阶段先于本模块检查超大像素数；两层都以 ImageDecodeError 拒绝
+        with self.assertRaisesRegex(ImageDecodeError, "像素数|解压缩炸弹"):
             decode_image(_png_header_only(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION))
 
     def test_encoder_accepts_single_axis_limit_for_png_and_jpeg(self) -> None:
@@ -808,9 +828,10 @@ class ImageSizeLimitTests(unittest.TestCase):
             self.assertEqual(out.size, (MAX_IMAGE_DIMENSION, 1))
         with (
             patch("prismtune.image.io.np.rint") as rint,
-            self.assertRaisesRegex(ValueError, "单边限制"),
+            self.assertRaisesRegex(ValueError, "单边限制") as caught,
         ):
             encode_image(rejected, format="WEBP", lossless=True)
+        self.assertIs(type(caught.exception), ValueError)
         rint.assert_not_called()
 
 
