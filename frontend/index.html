@@ -9,6 +9,7 @@
 	<title>PrismTune</title>
 	<link rel="stylesheet" href="styles/main.css" />
 	<link rel="modulepreload" href="scripts/main.js" />
+	<link rel="modulepreload" href="scripts/images.js" />
 	<link rel="modulepreload" href="scripts/panels.js" />
 	<link rel="modulepreload" href="scripts/socket.js" />
 	<script type="module" src="scripts/main.js"></script>
@@ -17,7 +18,7 @@
 <body>
 	<header>
 		<a href="./">PrismTune</a>
-		<p>未打开项目</p>
+		<p id="project-status">未打开项目</p>
 		<p id="service-status" role="status" aria-live="polite" data-state="pending">正在连接服务</p>
 		<button type="button" disabled title="项目保存尚未接入">保存项目</button>
 	</header>
@@ -38,13 +39,15 @@
 					<div class="file-actions">
 						<button type="button" disabled title="项目创建尚未接入">新建项目</button>
 						<button type="button" disabled title="项目读取尚未接入">打开项目</button>
-						<button type="button" disabled title="图像导入尚未接入">导入图片</button>
+						<input type="file" accept="image/jpeg,image/png,image/webp" hidden />
+						<button type="button" id="import-image" disabled>导入图片</button>
 						<button type="button" disabled title="图像导出尚未接入">导出图像</button>
 					</div>
+					<p id="import-status" role="status"></p>
 				</section>
 				<section aria-label="当前图片">
 					<h3>当前图片</h3>
-					<p>未载入图片</p>
+					<p id="source-size">未载入图片</p>
 				</section>
 				<section aria-label="操作历史">
 					<h3>操作历史</h3>
@@ -67,10 +70,10 @@
 						<button type="button" disabled>适应窗口</button>
 					</div>
 				</header>
-				<div class="preview-stage">
+				<div class="preview-stage" role="status">
 					<p>未载入图片</p>
 				</div>
-				<footer>图像导入与预览尚未接入</footer>
+				<footer>从工程面板导入 JPEG、PNG 或 WebP 图片</footer>
 			</section>
 			<section class="analysis" aria-label="确定性图像分析">
 				<header>
@@ -165,7 +168,7 @@
 		</aside>
 	</div>
 	<footer>
-		<span>未打开项目</span>
+		<span id="preview-size">未载入预览</span>
 		<span>PrismTune</span>
 	</footer>
 </body>
