@@ -10,9 +10,8 @@ import numpy as np
 from PIL import Image, ImageCms, ImageFile, features
 
 from prismtune.image.io import (
-    MAX_DECODE_PIXELS,
     MAX_IMAGE_DIMENSION,
-    WEBP_MAX_DIMENSION,
+    MAX_IMAGE_PIXELS,
     _check_image_dimensions,
     decode_image,
     encode_image,
@@ -305,7 +304,7 @@ class DecodeImageTests(unittest.TestCase):
     def test_rejects_pixel_limit_without_large_allocation(self) -> None:
         data = _image_bytes(Image.new("RGB", (2, 2)), "PNG")
 
-        with patch("prismtune.image.io.MAX_DECODE_PIXELS", 3):
+        with patch("prismtune.image.io.MAX_IMAGE_PIXELS", 3):
             with self.assertRaisesRegex(ValueError, "像素数"):
                 decode_image(data)
 
@@ -673,7 +672,7 @@ class EncodeImageTests(unittest.TestCase):
             (2, 2, 3),
         )
 
-        with patch("prismtune.image.io.MAX_DECODE_PIXELS", 3):
+        with patch("prismtune.image.io.MAX_IMAGE_PIXELS", 3):
             with patch("prismtune.image.io.validate_image") as validate:
                 with patch("prismtune.image.io.np.rint") as rint:
                     with self.assertRaisesRegex(ValueError, "像素数"):
@@ -685,7 +684,7 @@ class EncodeImageTests(unittest.TestCase):
         image = _float_image(2, 2)
 
         with patch("prismtune.image.io.MAX_IMAGE_DIMENSION", 2):
-            with patch("prismtune.image.io.MAX_DECODE_PIXELS", 4):
+            with patch("prismtune.image.io.MAX_IMAGE_PIXELS", 4):
                 encoded = encode_image(image, format="PNG")
 
         with Image.open(BytesIO(encoded)) as decoded:
@@ -717,11 +716,11 @@ class EncodeImageTests(unittest.TestCase):
 
 
 class ImageSizeLimitTests(unittest.TestCase):
-    """使用真实常量验证 48 MP 与单轴 16,384 像素边界，不分配整图缓冲。"""
+    """验证 48 MP 与单轴 16,383 像素的尺寸边界"""
 
     def test_limits_match_project_plan(self) -> None:
-        self.assertEqual(MAX_DECODE_PIXELS, 48_000_000)
-        self.assertEqual(MAX_IMAGE_DIMENSION, 16_384)
+        self.assertEqual(MAX_IMAGE_PIXELS, 48_000_000)
+        self.assertEqual(MAX_IMAGE_DIMENSION, 16_383)
 
     def test_dimension_check_boundaries(self) -> None:
         accepted = (
@@ -802,14 +801,14 @@ class ImageSizeLimitTests(unittest.TestCase):
 
     @unittest.skipUnless(WEBP_AVAILABLE, "Pillow build has no WebP support")
     def test_webp_axis_limit_is_rejected_before_quantization(self) -> None:
-        accepted = np.zeros((1, WEBP_MAX_DIMENSION, 3), dtype=np.float32)
-        rejected = np.zeros((MAX_IMAGE_DIMENSION, 1, 3), dtype=np.float32)
+        accepted = np.zeros((1, MAX_IMAGE_DIMENSION, 3), dtype=np.float32)
+        rejected = np.zeros((MAX_IMAGE_DIMENSION + 1, 1, 3), dtype=np.float32)
 
         with Image.open(BytesIO(encode_image(accepted, format="WEBP"))) as out:
-            self.assertEqual(out.size, (WEBP_MAX_DIMENSION, 1))
+            self.assertEqual(out.size, (MAX_IMAGE_DIMENSION, 1))
         with (
             patch("prismtune.image.io.np.rint") as rint,
-            self.assertRaisesRegex(ValueError, "WebP 单边最多"),
+            self.assertRaisesRegex(ValueError, "单边限制"),
         ):
             encode_image(rejected, format="WEBP", lossless=True)
         rint.assert_not_called()

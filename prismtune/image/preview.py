@@ -1,29 +1,28 @@
-"""可复用的未增强预览基础图生成。"""
+"""从原图生成供交互渲染复用的预览源图"""
+
+from contextlib import closing
 
 import numpy as np
 from PIL import Image
 
-from .core import validate_image
+from .core import validate_image, validate_rgb_array
 
 
-def _validate_limit(name: str, value: object) -> int:
+def _validate_limit(name: str, value: int) -> None:
+    """校验预览宽度或高度上限"""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} 必须是正整数")
     if value <= 0:
         raise ValueError(f"{name} 必须大于 0")
-    return value
 
 
 def _preview_size(
-    width: int,
-    height: int,
-    max_width: int,
-    max_height: int,
+    width: int, height: int, max_width: int, max_height: int
 ) -> tuple[int, int]:
+    """按原图宽高比计算限制范围内的预览尺寸"""
+    # 小图保持原尺寸，极窄图像的短边至少保留一个像素
     scale = min(max_width / width, max_height / height, 1.0)
-    target_width = max(1, min(max_width, int(round(width * scale))))
-    target_height = max(1, min(max_height, int(round(height * scale))))
-    return target_width, target_height
+    return max(1, round(width * scale)), max(1, round(height * scale))
 
 
 def prepare_preview_source(
@@ -31,41 +30,37 @@ def prepare_preview_source(
     *,
     max_width: int = 1280,
     max_height: int = 1280,
+    validate_input: bool = True,
 ) -> np.ndarray:
-    """返回可复用、未增强且不超过目标尺寸的 RGB float32 预览源。
+    """按指定尺寸限制生成独立的预览源图
 
-    缩小时对三个 float32 颜色通道分别使用 Pillow LANCZOS 重采样，避免
-    RGB8 中间量化。已满足限制的输入直接复制，返回值始终独立于输入。
+    输入和输出均为范围 [0, 1] 的 float32 sRGB 图像。
+    原图超过任一尺寸上限时按比例缩小，否则直接返回原图副本。
+    validate_input 默认校验输入图像，关闭时由调用方保证源图符合上述约定。
     """
-    validate_image(source)
-    width_limit = _validate_limit("max_width", max_width)
-    height_limit = _validate_limit("max_height", max_height)
+    # 先检查尺寸上限，再遍历原图校验像素值
+    _validate_limit("max_width", max_width)
+    _validate_limit("max_height", max_height)
+    if validate_input:
+        validate_image(source)
 
     height, width, _ = source.shape
-    target_width, target_height = _preview_size(
-        width,
-        height,
-        width_limit,
-        height_limit,
-    )
+    target_width, target_height = _preview_size(width, height, max_width, max_height)
     if (target_width, target_height) == (width, height):
         return source.copy()
 
+    # 逐通道以 float32 重采样，避免缩放前量化到 8 位
     resized = np.empty((target_height, target_width, 3), dtype=np.float32)
-    # 每个通道用 F（32 位浮点）模式单独重采样，既保留精度，也不会经过 RGB8 量化
     for channel_index in range(3):
-        channel_pixels = source[..., channel_index]
-        with Image.fromarray(channel_pixels, mode="F") as channel:
-            with channel.resize(
-                (target_width, target_height),
-                resample=Image.Resampling.LANCZOS,
-            ) as scaled:
-                resized[..., channel_index] = np.asarray(
-                    scaled,
-                    dtype=np.float32,
-                )
+        with closing(Image.fromarray(source[..., channel_index])) as channel:
+            scaled = channel.resize(
+                (target_width, target_height), Image.Resampling.LANCZOS
+            )
+            with closing(scaled):
+                resized[..., channel_index] = np.asarray(scaled)
 
-    # LANCZOS 的负波瓣可能在强边缘附近产生轻微过冲；仅在最终输出裁剪一次。
-    np.clip(resized, np.float32(0.0), np.float32(1.0), out=resized)
-    validate_image(resized)
+    # 先检查重采样结果的有限性，避免裁剪掩盖无穷值
+    # 将 LANCZOS 在高对比度边缘产生的过冲裁剪到标准范围
+    validate_rgb_array(resized)
+    np.clip(resized, 0.0, 1.0, out=resized)
     return resized
