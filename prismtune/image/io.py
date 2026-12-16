@@ -30,13 +30,15 @@ def _check_png_bit_depth(data: bytes) -> None:
         or int.from_bytes(data[8:12], "big") != 13
         or data[12:16] != b"IHDR"
     ):
-        raise ValueError("PNG 缺少完整有效的 IHDR 数据块")
+        raise ImageDecodeError("PNG 缺少完整有效的 IHDR 数据块")
 
     # Pillow 可能将 16 位彩色 PNG 映射到 RGB 或 RGBA 模式
     # IHDR 的宽高字段各占 4 字节，紧随其后的是原始位深
     bit_depth = data[24]
     if bit_depth not in {1, 2, 4, 8}:
-        raise ValueError(f"只支持 8-bit PNG 及 1、2、4 位 PNG，当前位深为 {bit_depth}")
+        raise ImageDecodeError(
+            f"只支持 8-bit PNG 及 1、2、4 位 PNG，当前位深为 {bit_depth}"
+        )
 
 
 def _check_image_dimensions(width: int, height: int) -> None:
@@ -56,19 +58,23 @@ def _check_decode_metadata(image: Image.Image, data: bytes) -> None:
     """在加载像素前校验图像格式、尺寸与颜色模式"""
     frame_count = getattr(image, "n_frames", 1)
     if frame_count != 1:
-        raise ValueError(f"不支持多帧图像，当前图像包含 {frame_count} 帧")
+        raise ImageDecodeError(f"不支持多帧图像，当前图像包含 {frame_count} 帧")
 
     actual_format = (image.format or "").upper()
     if actual_format not in SUPPORTED_FORMATS:
         display_format = actual_format or "未知"
-        raise ValueError(f"不支持的图像格式: {display_format}")
+        raise ImageDecodeError(f"不支持的图像格式: {display_format}")
 
-    _check_image_dimensions(*image.size)
+    # 尺寸检查与编码路径共用，解码失败时统一转换为解码异常
+    try:
+        _check_image_dimensions(*image.size)
+    except ValueError as error:
+        raise ImageDecodeError(str(error)) from error
 
     if actual_format == "PNG":
         _check_png_bit_depth(data)
     if image.mode not in {"1", "RGB", "L", "RGBA", "LA", "P"}:
-        raise ValueError(f"不支持颜色模式 {image.mode}")
+        raise ImageDecodeError(f"不支持颜色模式 {image.mode}")
 
 
 def _convert_to_working_srgb(
@@ -79,19 +85,19 @@ def _convert_to_working_srgb(
     try:
         source_profile = ImageCms.ImageCmsProfile(BytesIO(icc_profile))
     except (ImageCms.PyCMSError, OSError, ValueError) as error:
-        raise ValueError(f"无效的 ICC Profile: {error}") from error
+        raise ImageDecodeError("无效的 ICC Profile") from error
 
     source_space = source_profile.profile.xcolor_space
     if isinstance(source_space, bytes):
         source_space = source_space.decode("ascii", errors="replace")
     source_space = source_space.strip().upper()
     if source_space not in {"RGB", "GRAY"}:
-        raise ValueError(f"不支持的 ICC 源颜色空间: {source_space or '未知'}")
+        raise ImageDecodeError(f"不支持的 ICC 源颜色空间: {source_space or '未知'}")
 
     # 灰度配置文件需要原始灰度值，调色板图像则先展开为 RGB
     grayscale = image.mode in {"1", "L", "LA"}
     if grayscale != (source_space == "GRAY"):
-        raise ValueError(
+        raise ImageDecodeError(
             f"ICC Profile 颜色空间 {source_space} 与图像模式 {image.mode} 不匹配"
         )
 
@@ -117,9 +123,7 @@ def _convert_to_working_srgb(
                 outputMode="RGB",
             )
         except ImageCms.PyCMSError as error:
-            raise ValueError(
-                f"无法将嵌入的 ICC Profile 转换为 sRGB: {error}"
-            ) from error
+            raise ImageDecodeError("无法将嵌入的 ICC Profile 转换为 sRGB") from error
 
         if has_alpha:
             with closing(normalized.getchannel("A")) as alpha:
@@ -138,7 +142,7 @@ def _decode_pixels(image: Image.Image) -> np.ndarray:
         normalized = image
         if icc_profile is not None:
             if not isinstance(icc_profile, bytes):
-                raise ValueError("图像 ICC Profile 数据类型无效")
+                raise ImageDecodeError("图像 ICC Profile 数据类型无效")
             normalized = _convert_to_working_srgb(image, icc_profile)
             stack.callback(normalized.close)
         else:
@@ -181,10 +185,12 @@ def decode_image(data: bytes) -> np.ndarray:
                 # 原地校正 EXIF 方向，免去方向正常时的整图复制
                 ImageOps.exif_transpose(encoded, in_place=True)
                 rgb8 = _decode_pixels(encoded)
+    except ImageDecodeError:
+        raise
     except (Image.DecompressionBombWarning, Image.DecompressionBombError) as error:
-        raise ImageDecodeError(f"图像触发 Pillow 解压缩炸弹限制: {error}") from error
+        raise ImageDecodeError("图像触发解压缩炸弹限制") from error
     except (OSError, SyntaxError, ValueError) as error:
-        raise ImageDecodeError(f"无法解码图像数据: {error}") from error
+        raise ImageDecodeError("无法解码图像数据") from error
 
     # 释放解码和颜色转换的临时图像后再分配浮点数组
     # RGB8 通道值均在 [0, 255] 内，归一化后即可得到标准范围的有限值
