@@ -36,9 +36,7 @@ def _check_png_bit_depth(data: bytes) -> None:
     # IHDR 的宽高字段各占 4 字节，紧随其后的是原始位深
     bit_depth = data[24]
     if bit_depth not in {1, 2, 4, 8}:
-        raise ImageDecodeError(
-            f"只支持 8-bit PNG 及 1、2、4 位 PNG，当前位深为 {bit_depth}"
-        )
+        raise ImageDecodeError(f"PNG 位深为 {bit_depth} 位，仅支持 1、2、4 或 8 位")
 
 
 def _check_image_dimensions(width: int, height: int) -> None:
@@ -47,7 +45,7 @@ def _check_image_dimensions(width: int, height: int) -> None:
         raise ValueError("图像宽度和高度必须大于 0")
     if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
         raise ValueError(
-            f"图像尺寸 {width}x{height} 超过单边限制 {MAX_IMAGE_DIMENSION}"
+            f"图像尺寸为 {width}x{height}，超过单边限制 {MAX_IMAGE_DIMENSION} 像素"
         )
     pixel_count = width * height
     if pixel_count > MAX_IMAGE_PIXELS:
@@ -58,12 +56,12 @@ def _check_decode_metadata(image: Image.Image, data: bytes) -> None:
     """在加载像素前校验图像格式、尺寸与颜色模式"""
     frame_count = getattr(image, "n_frames", 1)
     if frame_count != 1:
-        raise ImageDecodeError(f"不支持多帧图像，当前图像包含 {frame_count} 帧")
+        raise ImageDecodeError(f"图像包含 {frame_count} 帧，仅支持单帧图像")
 
     actual_format = (image.format or "").upper()
     if actual_format not in SUPPORTED_FORMATS:
         display_format = actual_format or "未知"
-        raise ImageDecodeError(f"不支持的图像格式: {display_format}")
+        raise ImageDecodeError(f"不支持的图像格式：{display_format}")
 
     # 尺寸检查与编码路径共用，解码失败时统一转换为解码异常
     try:
@@ -74,7 +72,7 @@ def _check_decode_metadata(image: Image.Image, data: bytes) -> None:
     if actual_format == "PNG":
         _check_png_bit_depth(data)
     if image.mode not in {"1", "RGB", "L", "RGBA", "LA", "P"}:
-        raise ImageDecodeError(f"不支持颜色模式 {image.mode}")
+        raise ImageDecodeError(f"不支持的颜色模式：{image.mode}")
 
 
 def _convert_to_working_srgb(
@@ -92,7 +90,7 @@ def _convert_to_working_srgb(
         source_space = source_space.decode("ascii", errors="replace")
     source_space = source_space.strip().upper()
     if source_space not in {"RGB", "GRAY"}:
-        raise ImageDecodeError(f"不支持的 ICC 源颜色空间: {source_space or '未知'}")
+        raise ImageDecodeError(f"不支持的 ICC 源颜色空间：{source_space or '未知'}")
 
     # 灰度配置文件需要原始灰度值，调色板图像则先展开为 RGB
     grayscale = image.mode in {"1", "L", "LA"}
@@ -123,7 +121,9 @@ def _convert_to_working_srgb(
                 outputMode="RGB",
             )
         except ImageCms.PyCMSError as error:
-            raise ImageDecodeError("无法将嵌入的 ICC Profile 转换为 sRGB") from error
+            raise ImageDecodeError(
+                "无法按嵌入的 ICC Profile 将图像转换为 sRGB"
+            ) from error
 
         if has_alpha:
             with closing(normalized.getchannel("A")) as alpha:
@@ -188,7 +188,7 @@ def decode_image(data: bytes) -> np.ndarray:
     except ImageDecodeError:
         raise
     except (Image.DecompressionBombWarning, Image.DecompressionBombError) as error:
-        raise ImageDecodeError("图像触发解压缩炸弹限制") from error
+        raise ImageDecodeError("图像像素数超过解码安全上限") from error
     except (OSError, SyntaxError, ValueError) as error:
         raise ImageDecodeError("无法解码图像数据") from error
 
@@ -218,7 +218,7 @@ def _encoding_options(
     if output_format == "JPG":
         output_format = "JPEG"
     if output_format not in SUPPORTED_FORMATS:
-        raise ValueError(f"不支持的输出格式: {format}")
+        raise ValueError(f"不支持的输出格式：{format}")
 
     if lossless is not None and not isinstance(lossless, bool):
         raise TypeError("lossless 必须是 bool 或 None")

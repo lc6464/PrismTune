@@ -166,10 +166,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(snapshot)
         prepare_preview.assert_called_once()
-        self.assertEqual(prepare_preview.call_args.kwargs, {"validate_input": False})
         self.assertEqual(render.call_count, 2)
         self.assertEqual(compute_metrics.call_count, 2)
         self.assertEqual(encode.call_count, 2)
-        for mocked in (render, compute_metrics, encode):
+        for mocked in (prepare_preview, render, compute_metrics, encode):
             for call in mocked.call_args_list:
                 self.assertIs(call.kwargs.get("validate_input"), False)

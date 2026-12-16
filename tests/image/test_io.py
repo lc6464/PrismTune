@@ -30,8 +30,8 @@ def _s15fixed16(value: float) -> bytes:
 def _gray_profile_bytes(gamma: float = 2.2) -> bytes:
     """按 ICC v2 规范生成测试用单色 Profile，避免依赖外部文件
 
-    只包含单色输入 Profile 的必需标签：desc、wtpt、kTRC、cprt；
-    D50 白点与 gamma 曲线使 LittleCMS 的转换结果可确定复现。
+    单色输入 Profile 包含 desc、wtpt、kTRC 和 cprt 标签。
+    固定 D50 白点与 gamma 曲线，便于复现 LittleCMS 的转换结果。
     """
     d50 = _s15fixed16(0.9642) + _s15fixed16(1.0) + _s15fixed16(0.8249)
     description = b"PrismTune generated test Gray\x00"
@@ -276,7 +276,7 @@ class DecodeImageTests(unittest.TestCase):
             with self.subTest(value=type(value).__name__):
                 with self.assertRaisesRegex(TypeError, "bytes"):
                     decode_image(value)
-        with self.assertRaisesRegex(ImageDecodeError, "^图像数据不能为空$"):
+        with self.assertRaisesRegex(ImageDecodeError, "^图像数据不能为空"):
             decode_image(b"")
 
     def test_rejects_corrupt_data(self) -> None:
@@ -288,13 +288,13 @@ class DecodeImageTests(unittest.TestCase):
     def test_rejects_unsupported_static_format(self) -> None:
         data = _image_bytes(Image.new("RGB", (2, 2)), "BMP")
 
-        with self.assertRaisesRegex(ImageDecodeError, "^不支持的图像格式: BMP$"):
+        with self.assertRaisesRegex(ImageDecodeError, "^不支持的图像格式.*BMP"):
             decode_image(data)
 
     def test_rejects_unsupported_color_mode(self) -> None:
         data = _image_bytes(Image.new("CMYK", (2, 2)), "JPEG")
 
-        with self.assertRaisesRegex(ImageDecodeError, "^不支持颜色模式 CMYK$"):
+        with self.assertRaisesRegex(ImageDecodeError, "^不支持的颜色模式.*CMYK"):
             decode_image(data)
 
     def test_rejects_multiframe_input_explicitly(self) -> None:
@@ -308,9 +308,7 @@ class DecodeImageTests(unittest.TestCase):
             loop=0,
         )
 
-        with self.assertRaisesRegex(
-            ImageDecodeError, "^不支持多帧图像，当前图像包含 2 帧$"
-        ):
+        with self.assertRaisesRegex(ImageDecodeError, "^图像.*2 帧.*单帧"):
             decode_image(data)
 
     def test_rejects_input_byte_limit(self) -> None:
@@ -330,7 +328,7 @@ class DecodeImageTests(unittest.TestCase):
         data = _image_bytes(Image.new("RGB", (3, 1)), "PNG")
 
         with patch("prismtune.image.io.MAX_IMAGE_DIMENSION", 2):
-            with self.assertRaisesRegex(ImageDecodeError, "^图像尺寸 ") as caught:
+            with self.assertRaisesRegex(ImageDecodeError, "^图像尺寸.*单边限制") as caught:
                 decode_image(data)
         self.assertIs(type(caught.exception.__cause__), ValueError)
 
@@ -338,7 +336,7 @@ class DecodeImageTests(unittest.TestCase):
         pixels = np.array([[0, 32768, 65535]], dtype=np.uint16)
         data = _image_bytes(Image.fromarray(pixels), "PNG")
 
-        with self.assertRaisesRegex(ImageDecodeError, "^只支持 8-bit PNG"):
+        with self.assertRaisesRegex(ImageDecodeError, "^PNG 位深.*16 位"):
             decode_image(data)
 
     def test_rejects_invalid_embedded_icc_profile(self) -> None:
@@ -438,7 +436,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=_gray_profile_bytes(),
         )
 
-        with self.assertRaisesRegex(ImageDecodeError, "^ICC Profile 颜色空间 GRAY.*不匹配$"):
+        with self.assertRaisesRegex(ImageDecodeError, "^ICC Profile.*GRAY.*不匹配"):
             decode_image(data)
 
     def test_gray_pixels_with_rgb_profile_are_rejected_as_mismatch(self) -> None:
@@ -448,7 +446,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=_srgb_profile_bytes(),
         )
 
-        with self.assertRaisesRegex(ImageDecodeError, "^ICC Profile 颜色空间 RGB.*不匹配$"):
+        with self.assertRaisesRegex(ImageDecodeError, "^ICC Profile.*RGB.*不匹配"):
             decode_image(data)
 
     def test_unsupported_lab_profile_is_rejected_explicitly(self) -> None:
@@ -459,7 +457,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=profile,
         )
 
-        with self.assertRaisesRegex(ImageDecodeError, "^不支持的 ICC 源颜色空间: LAB$"):
+        with self.assertRaisesRegex(ImageDecodeError, "^不支持的 ICC 源颜色空间.*LAB"):
             decode_image(data)
 
     def test_palette_image_with_rgb_profile_uses_palette_rgb_values(self) -> None:
@@ -775,12 +773,10 @@ class ImageSizeLimitTests(unittest.TestCase):
             (-1, 10, "大于 0"),
         )
         for width, height, message in rejected:
-            with (
-                self.subTest(width=width, height=height),
-                self.assertRaisesRegex(ValueError, message) as caught,
-            ):
-                _check_image_dimensions(width, height)
-            self.assertIs(type(caught.exception), ValueError)
+            with self.subTest(width=width, height=height):
+                with self.assertRaisesRegex(ValueError, message) as caught:
+                    _check_image_dimensions(width, height)
+                self.assertIs(type(caught.exception), ValueError)
 
     def test_decoder_rejects_oversized_headers_before_pixel_decoding(self) -> None:
         cases = (
@@ -801,8 +797,8 @@ class ImageSizeLimitTests(unittest.TestCase):
     def test_boundary_headers_pass_limits_and_fail_only_on_missing_pixels(
         self,
     ) -> None:
-        # 只含头信息的 PNG 通过尺寸检查后，必须在像素读取阶段失败；这里替换
-        # load 以避免 48 MP 灰度缓冲分配，并确认没有被尺寸检查提前拒绝
+        # 确认边界尺寸的 PNG 通过尺寸检查并进入像素读取阶段
+        # 模拟像素缺失，避免为 48 MP 图像分配灰度缓冲区
         for width, height in ((16_000, 3_000), (MAX_IMAGE_DIMENSION, 1)):
             missing = OSError("missing pixels")
             load_patch = patch.object(ImageFile.ImageFile, "load", side_effect=missing)
@@ -817,9 +813,16 @@ class ImageSizeLimitTests(unittest.TestCase):
                 load.assert_called_once()
 
     def test_pillow_decompression_bomb_guard_still_rejects_huge_headers(self) -> None:
-        # Pillow 在 Image.open 阶段先于本模块检查超大像素数；两层都以 ImageDecodeError 拒绝
-        with self.assertRaisesRegex(ImageDecodeError, "^图像(像素数|触发解压缩炸弹限制)"):
-            decode_image(_png_header_only(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION))
+        # Pillow 在 Image.open 阶段先于项目尺寸检查拦截超大图像
+        with patch.object(Image, "MAX_IMAGE_PIXELS", 100):
+            for width, cause in (
+                (11, Image.DecompressionBombWarning),
+                (21, Image.DecompressionBombError),
+            ):
+                with self.subTest(width=width):
+                    with self.assertRaisesRegex(ImageDecodeError, "^图像像素数.*上限") as caught:
+                        decode_image(_png_header_only(width, 10))
+                    self.assertIsInstance(caught.exception.__cause__, cause)
 
     def test_encoder_accepts_single_axis_limit_for_png_and_jpeg(self) -> None:
         image = np.zeros((1, MAX_IMAGE_DIMENSION, 3), dtype=np.float32)
