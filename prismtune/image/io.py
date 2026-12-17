@@ -200,43 +200,10 @@ def _convert_to_working_srgb(
         raise ImageDecodeError("无法按嵌入的 ICC Profile 将图像转换为 sRGB") from error
 
 
-def _normalize_pixels(
-    pixels: np.ndarray, bit_depth: int, profile: bytes | None
-) -> np.ndarray:
-    """将整数像素归一化为 float32 sRGB，并将透明区域合成到白底"""
-    # 低位深 PNG 和调色板由解码器展开到 8 位，HEIF 的有效位数可能小于 16
-    maximum = 255 if pixels.dtype == np.uint8 else (1 << bit_depth) - 1
-    alpha = None
-    if pixels.ndim == 3 and pixels.shape[2] in (2, 4):
-        alpha = pixels[..., -1]
-        pixels = pixels[..., :-1]
-    if pixels.ndim == 3 and pixels.shape[2] == 1:
-        pixels = pixels[..., 0]
-
-    color_max = maximum
-    if profile is not None:
-        pixels = _convert_to_working_srgb(pixels, profile, maximum)
-        color_max = np.iinfo(pixels.dtype).max
-    if pixels.ndim == 2:
-        pixels = np.broadcast_to(pixels[..., None], (*pixels.shape, 3))
-
-    rgb = np.divide(pixels, np.float32(color_max), dtype=np.float32, order="C")
-    if alpha is not None:
-        # 复用透明度缓冲区计算白底贡献，完全不透明的像素保留原值
-        opacity = np.divide(alpha, np.float32(maximum), dtype=np.float32)
-        rgb *= opacity[..., None]
-        np.subtract(1, opacity, out=opacity)
-        rgb += opacity[..., None]
-    return rgb
-
-
-def decode_image(data: bytes) -> tuple[np.ndarray, int]:
-    """解码静态图像，返回 sRGB 像素数组和原始位深
-
-    支持 JPEG、PNG、WebP 和 HEIC/HEIF，多图 HEIF 文件只读取主图。
-    方向校正后的像素按有效位深归一化为范围 [0, 1] 的 (H, W, 3) float32 数组。
-    文件损坏或不符合导入要求时抛出 ImageDecodeError。
-    """
+def _prepare_srgb_integer_pixels(
+    data: bytes,
+) -> tuple[np.ndarray, np.ndarray | None, int, int, int]:
+    """校验并解码静态图像为 sRGB 整数像素、可选透明通道、有效上限与原始位深"""
     if not isinstance(data, bytes):
         raise TypeError("data 必须是 bytes")
     if not data:
@@ -251,13 +218,57 @@ def decode_image(data: bytes) -> tuple[np.ndarray, int]:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             pixels, bit_depth, profile = _decode_pixels(data)
-            return _normalize_pixels(pixels, bit_depth, profile), bit_depth
+            # 低位深 PNG 和调色板由解码器展开到 8 位，HEIF 的有效位数可能小于 16
+            maximum = 255 if pixels.dtype == np.uint8 else (1 << bit_depth) - 1
+            alpha = None
+            if pixels.ndim == 3 and pixels.shape[2] in (2, 4):
+                alpha = pixels[..., -1]
+                pixels = pixels[..., :-1]
+            if pixels.ndim == 3 and pixels.shape[2] == 1:
+                pixels = pixels[..., 0]
+
+            color_max = maximum
+            if profile is not None:
+                pixels = _convert_to_working_srgb(pixels, profile, maximum)
+                color_max = np.iinfo(pixels.dtype).max
+            return pixels, alpha, color_max, maximum, bit_depth
     except ImageDecodeError:
         raise
     except (Image.DecompressionBombWarning, Image.DecompressionBombError) as error:
         raise ImageDecodeError("图像像素数超过解码安全上限") from error
     except (OSError, SyntaxError, ValueError, EOFError, RuntimeError) as error:
         raise ImageDecodeError("无法解码图像数据") from error
+
+
+def _integer_to_float32_rgb(
+    pixels: np.ndarray,
+    alpha: np.ndarray | None,
+    color_max: int,
+    alpha_max: int,
+) -> np.ndarray:
+    """将 sRGB 整数像素与可选透明通道归一化为 float32 RGB 数组"""
+    if pixels.ndim == 2:
+        pixels = np.broadcast_to(pixels[..., None], (*pixels.shape, 3))
+
+    rgb = np.divide(pixels, np.float32(color_max), dtype=np.float32, order="C")
+    if alpha is not None:
+        # 复用透明度缓冲区计算白底贡献，完全不透明的像素保留原值
+        opacity = np.divide(alpha, np.float32(alpha_max), dtype=np.float32)
+        rgb *= opacity[..., None]
+        np.subtract(1, opacity, out=opacity)
+        rgb += opacity[..., None]
+    return rgb
+
+
+def decode_image(data: bytes) -> tuple[np.ndarray, int]:
+    """解码静态图像，返回 sRGB 像素数组和原始位深
+
+    支持 JPEG、PNG、WebP 和 HEIC/HEIF，多图 HEIF 文件只读取主图。
+    方向校正后的像素按有效位深归一化为范围 [0, 1] 的 (H, W, 3) float32 数组。
+    文件损坏或不符合导入要求时抛出 ImageDecodeError。
+    """
+    pixels, alpha, color_max, alpha_max, bit_depth = _prepare_srgb_integer_pixels(data)
+    return _integer_to_float32_rgb(pixels, alpha, color_max, alpha_max), bit_depth
 
 
 def _validate_quality(quality: object) -> int:

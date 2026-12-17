@@ -10,10 +10,10 @@ from uuid import UUID, uuid4
 import numpy as np
 
 from .editor import ParameterEditor
-from .image.io import decode_image, encode_image
+from .image.io import encode_image
 from .image.metrics import compute_image_metrics
 from .image.pipeline import render_image
-from .image.preview import prepare_preview_source
+from .image.preview import prepare_preview_from_bytes
 from .models.parameters import ImageParameters
 from .models.project import PreviewSnapshot, ProjectSnapshot, SourceImageInfo
 
@@ -36,14 +36,10 @@ class ImageProject:
 
         初始化时同步解码原图、生成只读预览源图，并按中性参数渲染初始预览。
         """
-        # 记录方向校正后的原图尺寸
-        # 生成只读预览源图后即可释放全分辨率数组
-        source, bit_depth = decode_image(data)
-        height, width = source.shape[:2]
-        # 解码结果已是标准图像，缩放前可省去一次全分辨率扫描
-        self._source_preview = prepare_preview_source(source, validate_input=False)
-        self._source_preview.flags.writeable = False
-        del source
+        # 直接从字节流逐通道生成只读预览源图，避免导入阶段分配全分辨率 float32 数组
+        preview, (width, height), bit_depth = prepare_preview_from_bytes(data)
+        preview.flags.writeable = False
+        self._source_preview = preview
 
         # 保留原始文件供导出时重新解码，使用文件摘要核对原图身份
         self._source_bytes = data

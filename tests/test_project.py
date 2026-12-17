@@ -130,8 +130,8 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(
                 project_module,
-                "prepare_preview_source",
-                wraps=project_module.prepare_preview_source,
+                "prepare_preview_from_bytes",
+                wraps=project_module.prepare_preview_from_bytes,
             ) as prepare_preview,
             patch.object(
                 project_module,
@@ -165,10 +165,10 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             snapshot = await project.ensure_preview()
 
         self.assertIsNotNone(snapshot)
-        prepare_preview.assert_called_once()
+        prepare_preview.assert_called_once_with(self.data)
         self.assertEqual(render.call_count, 2)
         self.assertEqual(compute_metrics.call_count, 2)
         self.assertEqual(encode.call_count, 2)
-        for mocked in (prepare_preview, render, compute_metrics, encode):
+        for mocked in (render, compute_metrics, encode):
             for call in mocked.call_args_list:
                 self.assertIs(call.kwargs.get("validate_input"), False)

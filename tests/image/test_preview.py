@@ -4,13 +4,18 @@ import unittest
 from io import BytesIO
 from unittest.mock import patch
 
+import imagecodecs
 import numpy as np
 from PIL import Image, features
 
 from prismtune.image.core import validate_image
 from prismtune.image.io import decode_image, encode_image
 from prismtune.image.pipeline import render_image
-from prismtune.image.preview import _preview_size, prepare_preview_source
+from prismtune.image.preview import (
+    _preview_size,
+    prepare_preview_from_bytes,
+    prepare_preview_source,
+)
 from prismtune.models.parameters import ImageParameters
 
 WEBP_AVAILABLE = features.check("webp")
@@ -327,6 +332,73 @@ class PreviewEndToEndTests(unittest.TestCase):
         # 逐像素色调变换与缩放近似可交换，但缩放和裁剪不严格可交换，只比较统计量
         self.assertEqual(preview.shape, full_downsampled.shape)
         self.assertLess(float(np.abs(preview - full_downsampled).mean()), 0.01)
+
+    def test_prepare_preview_from_bytes_matches_decode_then_prepare_exactly(
+        self,
+    ) -> None:
+        # 校验 8 位查表路径、免缩放路径、灰度、RGBA、EXIF 旋转与 16 位高位深均与旧路径逐位一致
+        rgba = np.zeros((32, 48, 4), dtype=np.uint8)
+        rgba[..., :3] = _textured_rgb8(32, 48)
+        rgba[:, :24, 3] = 128
+        rgba[:, 24:, 3] = 255
+        with BytesIO() as rgba_buf:
+            Image.fromarray(rgba, mode="RGBA").save(rgba_buf, format="PNG")
+            rgba_bytes = rgba_buf.getvalue()
+
+        with BytesIO() as gray_buf:
+            Image.fromarray(_textured_rgb8(32, 48)[..., 0], mode="L").save(
+                gray_buf, format="PNG"
+            )
+            gray_bytes = gray_buf.getvalue()
+
+        exif = Image.Exif()
+        exif[274] = 6  # 顺时针旋转 90 度
+        with BytesIO() as rot_buf:
+            Image.fromarray(_textured_rgb8(30, 50)).save(
+                rot_buf, format="JPEG", quality=95, exif=exif
+            )
+            rot_bytes = rot_buf.getvalue()
+
+        rgb16 = (
+            np.linspace(0, 65535, 32 * 48 * 3, dtype=np.float64)
+            .round()
+            .astype(np.uint16)
+            .reshape(32, 48, 3)
+        )
+        png16_bytes = imagecodecs.png_encode(rgb16)
+
+        cases = (
+            ("png8_resize", self.encoded_input, 30, 30, (60, 40), 8),
+            ("png8_no_resize", self.encoded_input, 1280, 1280, (60, 40), 8),
+            ("gray8_resize", gray_bytes, 24, 24, (48, 32), 8),
+            ("rgba8_resize", rgba_bytes, 24, 24, (48, 32), 8),
+            ("exif_rotated_jpeg", rot_bytes, 20, 20, (30, 50), 8),
+            ("png16_resize", png16_bytes, 24, 24, (48, 32), 16),
+        )
+        for label, raw, max_w, max_h, expected_size, expected_depth in cases:
+            with self.subTest(case=label):
+                decoded, depth = decode_image(raw)
+                expected = prepare_preview_source(
+                    decoded,
+                    max_width=max_w,
+                    max_height=max_h,
+                    validate_input=False,
+                )
+                actual, orig_size, actual_depth = prepare_preview_from_bytes(
+                    raw, max_width=max_w, max_height=max_h
+                )
+                self.assertEqual(orig_size, expected_size)
+                self.assertEqual(actual_depth, depth)
+                self.assertEqual(actual_depth, expected_depth)
+                np.testing.assert_array_equal(actual, expected)
+
+    def test_prepare_preview_from_bytes_validates_limits_before_decoding(self) -> None:
+        with patch("prismtune.image.preview._prepare_srgb_integer_pixels") as decode_int:
+            for options in ({"max_width": 0}, {"max_height": True}):
+                with self.subTest(options=options):
+                    with self.assertRaises((TypeError, ValueError)):
+                        prepare_preview_from_bytes(b"not-a-valid-image", **options)
+        decode_int.assert_not_called()
 
 
 if __name__ == "__main__":
