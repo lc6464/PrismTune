@@ -7,6 +7,7 @@
 """
 
 from .bilateral import bilateral_filter, validate_bilateral_parameters
+from .contrast import adjust_contrast, validate_contrast_parameters
 from .gaussian import gaussian_blur, gaussian_kernel_1d, validate_gaussian_parameters
 from .tone import (
     adjust_exposure,
@@ -17,6 +18,7 @@ from .tone import (
 from .unsharp import unsharp_mask, validate_unsharp_parameters
 
 __all__ = [
+    "adjust_contrast",
     "adjust_exposure",
     "adjust_gamma",
     "bilateral_filter",
@@ -24,6 +26,7 @@ __all__ = [
     "gaussian_kernel_1d",
     "unsharp_mask",
     "validate_bilateral_parameters",
+    "validate_contrast_parameters",
     "validate_exposure_parameters",
     "validate_gamma_parameters",
     "validate_gaussian_parameters",

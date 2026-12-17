@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 from prismtune.image.algorithms import (
+    adjust_contrast,
     adjust_exposure,
     adjust_gamma,
     bilateral_filter,
@@ -18,6 +19,7 @@ STAGES = (
     "bilateral_filter",
     "adjust_exposure",
     "adjust_gamma",
+    "adjust_contrast",
     "unsharp_mask",
 )
 
@@ -60,6 +62,7 @@ class PipelineStageSelectionTests(unittest.TestCase):
             "bilateral_filter": ImageParameters(denoising=0.5),
             "adjust_exposure": ImageParameters(exposure=0.5),
             "adjust_gamma": ImageParameters(gamma=1.5),
+            "adjust_contrast": ImageParameters(contrast=0.5),
             "unsharp_mask": ImageParameters(sharpening=0.25),
         }
         for expected_stage, params in cases.items():
@@ -95,6 +98,7 @@ class PipelineStageSelectionTests(unittest.TestCase):
                 sharpening=0.25,
                 exposure=0.5,
                 gamma=1.5,
+                contrast=0.4,
             ),
         )
 
@@ -142,7 +146,7 @@ class PipelineToneTests(unittest.TestCase):
     def test_combined_render_matches_manual_stage_composition(self) -> None:
         source = _random_image(8)
         params = ImageParameters(
-            exposure=0.25, gamma=1.5, denoising=0.5, sharpening=0.2
+            exposure=0.25, gamma=1.5, contrast=0.3, denoising=0.5, sharpening=0.2
         )
 
         rendered = render_image(source, params)
@@ -150,6 +154,7 @@ class PipelineToneTests(unittest.TestCase):
         expected = bilateral_filter(source, radius=2, sigma_space=2.0, sigma_color=0.1)
         expected = adjust_exposure(expected, exposure=0.25)
         expected = adjust_gamma(expected, gamma=1.5)
+        expected = adjust_contrast(expected, contrast=0.3)
         expected = unsharp_mask(expected, sigma=1.0, amount=0.4)
         np.clip(expected, 0.0, 1.0, out=expected)
         self.assertEqual(rendered.dtype, np.float32)
@@ -163,6 +168,7 @@ class PipelineToneTests(unittest.TestCase):
         for name, value in (
             ("exposure", 0.5),
             ("gamma", 1.5),
+            ("contrast", 0.5),
             ("denoising", 0.5),
             ("sharpening", 0.5),
         ):

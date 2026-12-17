@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from prismtune.image import pipeline
 from prismtune.image.algorithms import (
+    adjust_contrast,
     adjust_exposure,
     adjust_gamma,
     bilateral_filter,
@@ -35,13 +36,20 @@ class PipelineBufferTests(unittest.TestCase):
             patch.object(pipeline, "bilateral_filter", side_effect=stage),
             patch.object(pipeline, "adjust_exposure", side_effect=stage),
             patch.object(pipeline, "adjust_gamma", side_effect=stage),
+            patch.object(pipeline, "adjust_contrast", side_effect=stage),
             patch.object(pipeline, "unsharp_mask", side_effect=stage),
         ):
             output = pipeline.render_image(
                 source,
-                ImageParameters(denoising=0.5, exposure=0.5, gamma=1.5, sharpening=0.5),
+                ImageParameters(
+                    denoising=0.5,
+                    exposure=0.5,
+                    gamma=1.5,
+                    contrast=0.4,
+                    sharpening=0.5,
+                ),
             )
-        self.assertEqual(len(buffer_pairs), 4)
+        self.assertEqual(len(buffer_pairs), 5)
         self.assertTrue(
             all(
                 image is output and output_buffer is output
@@ -85,10 +93,20 @@ class PipelineBufferTests(unittest.TestCase):
                 "prismtune.image.algorithms.gaussian.validate_rgb_array",
                 side_effect=AssertionError,
             ),
+            patch(
+                "prismtune.image.algorithms.contrast.validate_rgb_array",
+                side_effect=AssertionError,
+            ),
         ):
             pipeline.render_image(
                 source,
-                ImageParameters(denoising=0.5, exposure=0.5, gamma=1.5, sharpening=0.5),
+                ImageParameters(
+                    denoising=0.5,
+                    exposure=0.5,
+                    gamma=1.5,
+                    contrast=0.4,
+                    sharpening=0.5,
+                ),
             )
         self.assertEqual(entry.call_count, 1)
         self.assertEqual(final.call_count, 1)
@@ -138,6 +156,7 @@ OPERATIONS = (
     (unsharp_mask, {"amount": 0.5}, "unsharp", "validate_unsharp_parameters"),
     (adjust_exposure, {"exposure": 0.5}, "tone", "validate_exposure_parameters"),
     (adjust_gamma, {"gamma": 1.2}, "tone", "validate_gamma_parameters"),
+    (adjust_contrast, {"contrast": 0.4}, "contrast", "validate_contrast_parameters"),
 )
 
 
@@ -177,6 +196,7 @@ class AlgorithmBufferTests(unittest.TestCase):
             (unsharp_mask, {"amount": 0}),
             (adjust_exposure, {"exposure": 0}),
             (adjust_gamma, {"gamma": 1}),
+            (adjust_contrast, {"contrast": 0}),
         ):
             with self.subTest(operation=operation.__name__):
                 result = operation(image, **parameters)

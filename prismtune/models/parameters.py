@@ -23,6 +23,9 @@ class ImageParameters(BaseModel):
         le=4.0,
         description="编码域 Gamma 调节，指数为 1/gamma，增大时提亮",
     )
+    contrast: float = Field(
+        default=0.0, ge=-1.0, le=1.0, description="对比度调节，0 为中性，正值增强对比度"
+    )
     denoising: float = Field(
         default=0.0, ge=0.0, le=1.0, description="降噪强度，0 为关闭"
     )

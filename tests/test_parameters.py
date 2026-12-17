@@ -9,6 +9,7 @@ from prismtune.models.parameters import ImageParameters
 BOUNDS = {
     "exposure": (-3.0, 3.0),
     "gamma": (0.25, 4.0),
+    "contrast": (-1.0, 1.0),
     "denoising": (0.0, 1.0),
     "sharpening": (0.0, 1.0),
 }
@@ -20,7 +21,13 @@ class ImageParametersTests(unittest.TestCase):
 
         self.assertEqual(
             parameters.model_dump(),
-            {"exposure": 0.0, "gamma": 1.0, "denoising": 0.0, "sharpening": 0.0},
+            {
+                "exposure": 0.0,
+                "gamma": 1.0,
+                "contrast": 0.0,
+                "denoising": 0.0,
+                "sharpening": 0.0,
+            },
         )
 
     def test_schema_describes_parameter_bounds(self) -> None:
