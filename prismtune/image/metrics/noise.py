@@ -67,15 +67,15 @@ def _flat_mask(luma: np.ndarray) -> np.ndarray:
     # 十字中值预滤波，降低随机噪声对结构判定的影响
     prefiltered = ndimage.median_filter(luma, footprint=footprint, mode="mirror")
 
-    # 计算预滤波图像的局部灰度跨度
+    # 计算预滤波图像的局部灰度跨度，复用极值缓冲原地相减以减少临时分配
     local_max = ndimage.maximum_filter(prefiltered, footprint=footprint, mode="mirror")
     local_min = ndimage.minimum_filter(prefiltered, footprint=footprint, mode="mirror")
-    local_structure_range = local_max - local_min
+    del prefiltered
+    np.subtract(local_max, local_min, out=local_max)
+    del local_min
 
     # 按跨度阈值筛选平坦像素，排除一像素边界
-    return local_structure_range[1:-1, 1:-1] <= np.float32(
-        FLAT_STRUCTURE_RANGE_THRESHOLD
-    )
+    return local_max[1:-1, 1:-1] <= np.float32(FLAT_STRUCTURE_RANGE_THRESHOLD)
 
 
 def _laplacian_interior(luma: np.ndarray) -> np.ndarray:
@@ -89,33 +89,27 @@ def _laplacian_interior(luma: np.ndarray) -> np.ndarray:
     )
 
 
-def _noise_sigma_from_samples(samples: np.ndarray) -> tuple[float, float]:
-    """从残差 MAD 估计灰度噪声及其 Laplacian 残差的标准差"""
-    # 计算残差样本的中位数绝对偏差（MAD），使用 float64 提高统计精度
-    samples64 = samples.astype(np.float64, copy=False)
+def _estimate_sigma_and_tail_ratio(samples: np.ndarray) -> tuple[float, float]:
+    """在独占的 float64 样本缓冲上原地计算噪声标准差与残差尾部比例"""
+    # 合并 MAD 估计与尾部检验：单次转换 float64、单次中位数，并原地计算绝对偏差
+    # AMD Ryzen 7 7735H（WSL2）1280x852 预览下，可显著降低耗时与峰值内存分配
+    samples64 = samples.astype(np.float64, copy=True)
     median = float(np.median(samples64))
-    mad = float(np.median(np.abs(samples64 - median)))
+    np.subtract(samples64, median, out=samples64)
+    np.abs(samples64, out=samples64)
+    mad = float(np.median(samples64))
 
     # 将 MAD 换算为残差标准差，再按 Laplacian 噪声增益还原灰度噪声标准差
     residual_sigma = MAD_TO_GAUSSIAN_SIGMA * mad
-    return residual_sigma / LAPLACIAN_NOISE_GAIN, residual_sigma
+    estimated_sigma = residual_sigma / LAPLACIAN_NOISE_GAIN
 
-
-def _residual_tail_ratio(samples: np.ndarray, residual_sigma: float) -> float:
-    """计算偏离残差中位数超过尾部阈值的样本比例"""
-    # 计算各样本与残差中位数的距离
-    samples64 = samples.astype(np.float64, copy=False)
-    median = float(np.median(samples64))
-    deviations = np.abs(samples64 - median)
-
-    # 确定尾部阈值，以数值容差作为阈值下限
+    # 确定尾部阈值，以数值容差作为阈值下限并统计超限样本比例
     threshold = max(
         ROBUST_TAIL_SIGMA * residual_sigma,
         RESIDUAL_NUMERICAL_TOLERANCE,
     )
-
-    # 统计超过阈值的样本比例
-    return float(np.mean(deviations > threshold))
+    tail_ratio = float(np.count_nonzero(samples64 > threshold) / samples64.size)
+    return estimated_sigma, tail_ratio
 
 
 def compute_noise_metrics(luma: np.ndarray, *, validate: bool = True) -> NoiseMetrics:
@@ -139,10 +133,11 @@ def compute_noise_metrics(luma: np.ndarray, *, validate: bool = True) -> NoiseMe
             is_reliable=False,
         )
 
-    # 寻找候选平坦区域并提取残差
+    # 寻找候选平坦区域并提取残差，提取后立即释放二维中间数组
     flat_mask = _flat_mask(luma)
     residual = _laplacian_interior(luma)
     samples = residual[flat_mask]
+    del flat_mask, residual
 
     # 计算候选区域覆盖比例，以全图像素数为分母
     # 候选区域已排除一像素边界
@@ -160,8 +155,7 @@ def compute_noise_metrics(luma: np.ndarray, *, validate: bool = True) -> NoiseMe
         )
 
     # 估计噪声标准差，并检查残差尾部样本比例
-    estimated_sigma, residual_sigma = _noise_sigma_from_samples(samples)
-    tail_ratio = _residual_tail_ratio(samples, residual_sigma)
+    estimated_sigma, tail_ratio = _estimate_sigma_and_tail_ratio(samples)
     is_reliable = tail_ratio <= MAX_RESIDUAL_TAIL_RATIO
 
     return NoiseMetrics(
