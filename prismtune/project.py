@@ -38,7 +38,7 @@ class ImageProject:
         """
         # 记录方向校正后的原图尺寸
         # 生成只读预览源图后即可释放全分辨率数组
-        source = decode_image(data)
+        source, bit_depth = decode_image(data)
         height, width = source.shape[:2]
         # 解码结果已是标准图像，缩放前可省去一次全分辨率扫描
         self._source_preview = prepare_preview_source(source, validate_input=False)
@@ -48,7 +48,10 @@ class ImageProject:
         # 保留原始文件供导出时重新解码，使用文件摘要核对原图身份
         self._source_bytes = data
         self._source_image = SourceImageInfo(
-            sha256=sha256(data).hexdigest(), width=width, height=height
+            sha256=sha256(data).hexdigest(),
+            width=width,
+            height=height,
+            bit_depth=bit_depth,
         )
 
         # 每次打开文件都分配新的项目标识，独立记录本次编辑历史

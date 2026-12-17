@@ -11,8 +11,10 @@ const importButton = document.querySelector("#import-image");
 const fileInput = document.querySelector('#files input[type="file"]');
 const importStatus = document.querySelector("#import-status");
 const sourceSize = document.querySelector("#source-size");
+const bitDepthNotice = document.querySelector("#bit-depth-notice");
 const previewStage = document.querySelector(".preview-stage");
 const previewFooter = document.querySelector(".preview>footer");
+const importHint = previewFooter.textContent;
 const previewSize = document.querySelector("#preview-size");
 
 let synchronized = false;
@@ -54,7 +56,7 @@ fileInput.addEventListener("change", async () => {
 
 /**
  * 根据项目快照更新原图信息和预览
- * @param {{project_id: string, source_image: {width: number, height: number}, preview: {preview_key: string, metrics: import("./analysis.js").ImageMetrics} | null} | null} project - 当前项目
+ * @param {{project_id: string, source_image: {width: number, height: number, bit_depth: number}, preview: {preview_key: string, metrics: import("./analysis.js").ImageMetrics} | null} | null} project - 当前项目
  */
 async function showProject(project) {
 	projectStatus.textContent = project ? "已打开项目" : "未打开项目";
@@ -64,14 +66,16 @@ async function showProject(project) {
 	}
 	if (!project) {
 		sourceSize.textContent = "未载入图片";
+		bitDepthNotice.textContent = "";
 		previewStage.textContent = "未载入图片";
-		previewFooter.textContent = "从工程面板导入 JPEG、PNG 或 WebP 图片";
+		previewFooter.textContent = importHint;
 		previewSize.textContent = "未载入预览";
 		return;
 	}
 
-	const { width, height } = project.source_image;
+	const { width, height, bit_depth: bitDepth } = project.source_image;
 	sourceSize.textContent = `${width} × ${height} px`;
+	bitDepthNotice.textContent = `原始位深 ${bitDepth} 位`;
 	previewFooter.textContent = `原图 ${width} × ${height} px`;
 	if (!project.preview) {
 		previewStage.textContent = "正在生成预览";

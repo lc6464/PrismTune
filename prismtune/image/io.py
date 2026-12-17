@@ -1,15 +1,28 @@
-"""JPEG、PNG 与 WebP 静态图像的解码、色彩转换与编码"""
+"""静态图像的解码、色彩转换与编码"""
 
 import warnings
-from contextlib import ExitStack, closing
+from contextlib import closing
 from io import BytesIO
 
+import imagecodecs
 import numpy as np
-from PIL import Image, ImageCms, ImageOps
+import pillow_heif
+from PIL import Image, ImageCms
 
 from .core import validate_image
 
-SUPPORTED_FORMATS = frozenset({"JPEG", "PNG", "WEBP"})
+# 预览与导出均从主图生成，跳过缩略图、深度图和其他辅助图像
+pillow_heif.register_heif_opener(thumbnails=False, depth_images=False, aux_images=False)
+
+_PIXEL_DECODERS = {
+    "JPEG": imagecodecs.jpeg_decode,
+    "PNG": imagecodecs.png_decode,
+    "WEBP": imagecodecs.webp_decode,
+}
+# 部分 libheif 构建只提供解码器，插件仅在支持 HEVC 编码时注册保存入口
+OUTPUT_FORMATS = frozenset(_PIXEL_DECODERS)
+if "HEIF" in Image.SAVE:
+    OUTPUT_FORMATS |= {"HEIF"}
 # 原始文件大小上限为 50 MiB
 MAX_INPUT_BYTES = 50 * 1024 * 1024
 # 图像编解码允许的最大像素总数
@@ -22,8 +35,8 @@ class ImageDecodeError(ValueError):
     """图像文件无法解码或不符合导入要求"""
 
 
-def _check_png_bit_depth(data: bytes) -> None:
-    """从 PNG 文件头校验原始位深"""
+def _png_bit_depth(data: bytes) -> int:
+    """从 PNG 的 IHDR 数据块读取原始位深"""
     # 首个数据块应为 IHDR，包含 13 字节的图像头数据
     if (
         len(data) < 33
@@ -34,9 +47,7 @@ def _check_png_bit_depth(data: bytes) -> None:
 
     # Pillow 可能将 16 位彩色 PNG 映射到 RGB 或 RGBA 模式
     # IHDR 的宽高字段各占 4 字节，紧随其后的是原始位深
-    bit_depth = data[24]
-    if bit_depth not in {1, 2, 4, 8}:
-        raise ImageDecodeError(f"PNG 位深为 {bit_depth} 位，仅支持 1、2、4 或 8 位")
+    return data[24]
 
 
 def _check_image_dimensions(width: int, height: int) -> None:
@@ -52,118 +63,178 @@ def _check_image_dimensions(width: int, height: int) -> None:
         raise ValueError(f"图像像素数 {pixel_count} 超过限制 {MAX_IMAGE_PIXELS}")
 
 
-def _check_decode_metadata(image: Image.Image, data: bytes) -> None:
-    """在加载像素前校验图像格式、尺寸与颜色模式"""
-    frame_count = getattr(image, "n_frames", 1)
-    if frame_count != 1:
-        raise ImageDecodeError(f"图像包含 {frame_count} 帧，仅支持单帧图像")
-
-    actual_format = (image.format or "").upper()
-    if actual_format not in SUPPORTED_FORMATS:
-        display_format = actual_format or "未知"
-        raise ImageDecodeError(f"不支持的图像格式：{display_format}")
-
-    # 尺寸检查与编码路径共用，解码失败时统一转换为解码异常
+def _check_input_size(width: int, height: int) -> None:
+    """校验解码尺寸并将超限原因传给导入端"""
     try:
-        _check_image_dimensions(*image.size)
+        _check_image_dimensions(width, height)
     except ValueError as error:
         raise ImageDecodeError(str(error)) from error
 
-    if actual_format == "PNG":
-        _check_png_bit_depth(data)
-    if image.mode not in {"1", "RGB", "L", "RGBA", "LA", "P"}:
-        raise ImageDecodeError(f"不支持的颜色模式：{image.mode}")
+
+def _orient_pixels(pixels: np.ndarray, orientation: int) -> np.ndarray:
+    """按 EXIF 方向返回像素数组的视图"""
+    # 方向 5 至 8 先交换宽高，再沿目标图像的坐标轴翻转
+    if orientation in (5, 6, 7, 8):
+        pixels = pixels.swapaxes(0, 1)
+    if orientation in (2, 3, 6, 7):
+        pixels = pixels[:, ::-1]
+    if orientation in (3, 4, 7, 8):
+        pixels = pixels[::-1]
+    return pixels
+
+
+def _heif_orientation(photo: pillow_heif.HeifFile) -> int:
+    """读取主图仍需应用的 EXIF 方向"""
+    metadata = photo.info.get("exif")
+    if not metadata:
+        return 1
+
+    # pillow-heif 1.9 仅通过主图的内部对象提供容器变换列表
+    # 变换信息不可用时保留 libheif 的解码方向，避免重复旋转或镜像
+    primary = photo[photo.primary_index]
+    transforms = getattr(getattr(primary, "_c_image", None), "transformations", None)
+    if transforms is None or any(item[0] in {"irot", "imir"} for item in transforms):
+        return 1
+
+    exif = Image.Exif()
+    exif.load(metadata)
+    return exif.get(274, 1)
+
+
+def _unpremultiply_alpha(pixels: np.ndarray, bit_depth: int) -> np.ndarray:
+    """在 ICC 转换前将 HEIF 预乘颜色还原为原位深的独立颜色通道"""
+    maximum = (1 << bit_depth) - 1
+    alpha = pixels[..., -1]
+    result = np.empty_like(pixels)
+    result[..., -1] = alpha
+
+    # 逐通道复用缩放系数和临时数组，完全透明的像素保持零值
+    scale = np.zeros(alpha.shape, dtype=np.float32)
+    np.divide(np.float32(maximum), alpha, out=scale, where=alpha != 0)
+    channel = np.empty_like(scale)
+    for index in range(pixels.shape[2] - 1):
+        np.multiply(pixels[..., index], scale, out=channel)
+        # 有损压缩可能使预乘颜色略高于透明度
+        np.minimum(channel, maximum, out=channel)
+        result[..., index] = np.rint(channel, out=channel)
+    return result
+
+
+def _decode_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None]:
+    """读取方向校正后的整数像素、原始位深和嵌入的 ICC Profile"""
+    # libheif 在解码时应用主图的容器变换，保留 10/12 位样本的原始数值
+    if pillow_heif.is_supported(data):
+        mime = pillow_heif.get_file_mimetype(data)
+        if mime in {"image/heic-sequence", "image/heif-sequence"}:
+            raise ImageDecodeError("仅支持 HEIC/HEIF 静态照片，请选择单张图片")
+        if mime in {"image/heic", "image/heif"}:
+            photo = pillow_heif.open_heif(
+                data, convert_hdr_to_8bit=False, hdr_to_16bit=False
+            )
+            _check_input_size(*photo.size)
+            pixels = np.asarray(photo)
+            # libheif 解码后的实际尺寸可能与文件头不同
+            _check_input_size(pixels.shape[1], pixels.shape[0])
+            bit_depth = photo.info["bit_depth"]
+            if photo.premultiplied_alpha:
+                pixels = _unpremultiply_alpha(pixels, bit_depth)
+            pixels = _orient_pixels(pixels, _heif_orientation(photo))
+            return pixels, bit_depth, photo.info.get("icc_profile")
+
+    # Pillow 负责文件识别和元数据，像素由对应解码器直接写入 NumPy 数组
+    with BytesIO(data) as buffer, closing(Image.open(buffer)) as image:
+        fmt = image.format or "未知"
+        if fmt not in _PIXEL_DECODERS:
+            raise ImageDecodeError(f"不支持的图像格式：{fmt}")
+        _check_input_size(*image.size)
+
+        frame_count = getattr(image, "n_frames", 1)
+        if frame_count != 1:
+            raise ImageDecodeError(f"图像包含 {frame_count} 帧，仅支持单帧图像")
+        if image.mode not in {"1", "RGB", "L", "RGBA", "LA", "P", "I;16"}:
+            raise ImageDecodeError(f"不支持的颜色模式：{image.mode}")
+
+        bit_depth = _png_bit_depth(data) if fmt == "PNG" else 8
+        # PNG 未在文件头提供 EXIF 时，getexif 会触发整图解码
+        orientation = 1
+        if fmt != "PNG" or "exif" in image.info or b"eXIf" in data:
+            orientation = image.getexif().get(274, 1)
+        profile = image.info.get("icc_profile")
+
+    pixels = _PIXEL_DECODERS[fmt](data)
+    return _orient_pixels(pixels, orientation), bit_depth, profile
 
 
 def _convert_to_working_srgb(
-    image: Image.Image,
-    icc_profile: bytes,
-) -> Image.Image:
-    """按嵌入的 ICC Profile 将颜色转换到 sRGB，保留原有透明度"""
+    color: np.ndarray, icc_profile: bytes, maximum: int
+) -> np.ndarray:
+    """按嵌入的 ICC Profile 将灰度或彩色整数样本转换为 sRGB"""
     try:
         source_profile = ImageCms.ImageCmsProfile(BytesIO(icc_profile))
-    except (ImageCms.PyCMSError, OSError, ValueError) as error:
+    except (ImageCms.PyCMSError, OSError, ValueError, TypeError) as error:
         raise ImageDecodeError("无效的 ICC Profile") from error
 
-    source_space = source_profile.profile.xcolor_space
-    if isinstance(source_space, bytes):
-        source_space = source_space.decode("ascii", errors="replace")
-    source_space = source_space.strip().upper()
+    source_space = source_profile.profile.xcolor_space.strip().upper()
     if source_space not in {"RGB", "GRAY"}:
         raise ImageDecodeError(f"不支持的 ICC 源颜色空间：{source_space or '未知'}")
-
-    # 灰度配置文件需要原始灰度值，调色板图像则先展开为 RGB
-    grayscale = image.mode in {"1", "L", "LA"}
-    if grayscale != (source_space == "GRAY"):
+    mode = "GRAY" if color.ndim == 2 else "RGB"
+    if source_space != mode:
         raise ImageDecodeError(
-            f"ICC Profile 颜色空间 {source_space} 与图像模式 {image.mode} 不匹配"
+            f"ICC Profile 颜色空间 {source_space} 与图像模式 {mode} 不匹配"
         )
 
-    # 仅在需要展开调色板、透明色或转换通道布局时创建临时图像
-    mode = "L" if grayscale else "RGB"
-    has_alpha = image.has_transparency_data
-    with ExitStack() as stack:
-        target = mode + "A" if has_alpha else mode
-        normalized = image
-        if image.mode != target:
-            normalized = stack.enter_context(closing(image.convert(target)))
-
-        # 单独保留透明度，颜色转换只处理灰度或 RGB 通道
-        color = normalized
-        if has_alpha:
-            color = stack.enter_context(closing(normalized.convert(mode)))
-
-        try:
-            converted = ImageCms.profileToProfile(
-                color,
-                source_profile,
-                ImageCms.createProfile("sRGB"),
-                outputMode="RGB",
-            )
-        except ImageCms.PyCMSError as error:
-            raise ImageDecodeError(
-                "无法按嵌入的 ICC Profile 将图像转换为 sRGB"
-            ) from error
-
-        if has_alpha:
-            with closing(normalized.getchannel("A")) as alpha:
-                converted.putalpha(alpha)
-        return converted
+    # ICC 转换器按整数类型的完整范围解释通道值
+    if maximum != np.iinfo(color.dtype).max:
+        levels = np.linspace(0, 65535, maximum + 1)
+        color = np.rint(levels).astype(np.uint16)[color]
+    try:
+        return imagecodecs.cms_transform(
+            color,
+            icc_profile,
+            imagecodecs.cms_profile("srgb"),
+            colorspace=mode,
+            outcolorspace="RGB",
+            outdtype=color.dtype,
+        )
+    except (imagecodecs.CmsError, ValueError) as error:
+        raise ImageDecodeError("无法按嵌入的 ICC Profile 将图像转换为 sRGB") from error
 
 
-def _decode_pixels(image: Image.Image) -> np.ndarray:
-    """将图像转换为 sRGB 并提取 RGB8 像素数组
+def _normalize_pixels(
+    pixels: np.ndarray, bit_depth: int, profile: bytes | None
+) -> np.ndarray:
+    """将整数像素归一化为 float32 sRGB，并将透明区域合成到白底"""
+    # 低位深 PNG 和调色板由解码器展开到 8 位，HEIF 的有效位数可能小于 16
+    maximum = 255 if pixels.dtype == np.uint8 else (1 << bit_depth) - 1
+    alpha = None
+    if pixels.ndim == 3 and pixels.shape[2] in (2, 4):
+        alpha = pixels[..., -1]
+        pixels = pixels[..., :-1]
+    if pixels.ndim == 3 and pixels.shape[2] == 1:
+        pixels = pixels[..., 0]
 
-    未嵌入 ICC Profile 时按 sRGB 解释颜色，透明区域合成到白色背景。
-    """
-    icc_profile = image.info.get("icc_profile")
-    with ExitStack() as stack:
-        # 复用通道布局已符合要求的源图，临时图像由当前作用域释放
-        normalized = image
-        if icc_profile is not None:
-            if not isinstance(icc_profile, bytes):
-                raise ImageDecodeError("图像 ICC Profile 数据类型无效")
-            normalized = _convert_to_working_srgb(image, icc_profile)
-            stack.callback(normalized.close)
-        else:
-            mode = "RGBA" if image.has_transparency_data else "RGB"
-            if image.mode != mode:
-                normalized = stack.enter_context(closing(image.convert(mode)))
+    color_max = maximum
+    if profile is not None:
+        pixels = _convert_to_working_srgb(pixels, profile, maximum)
+        color_max = np.iinfo(pixels.dtype).max
+    if pixels.ndim == 2:
+        pixels = np.broadcast_to(pixels[..., None], (*pixels.shape, 3))
 
-        # 直接使用 Alpha 通道作为蒙版，在 RGB 背景上合成
-        if normalized.mode == "RGBA":
-            background = Image.new("RGB", normalized.size, "white")
-            stack.callback(background.close)
-            background.paste(normalized, mask=normalized)
-            normalized = background
-
-        return np.asarray(normalized, dtype=np.uint8)
+    rgb = np.divide(pixels, np.float32(color_max), dtype=np.float32, order="C")
+    if alpha is not None:
+        # 复用透明度缓冲区计算白底贡献，完全不透明的像素保留原值
+        opacity = np.divide(alpha, np.float32(maximum), dtype=np.float32)
+        rgb *= opacity[..., None]
+        np.subtract(1, opacity, out=opacity)
+        rgb += opacity[..., None]
+    return rgb
 
 
-def decode_image(data: bytes) -> np.ndarray:
-    """将单帧 JPEG、PNG 或 WebP 文件解码为标准 sRGB 图像
+def decode_image(data: bytes) -> tuple[np.ndarray, int]:
+    """解码静态图像，返回 sRGB 像素数组和原始位深
 
-    按 EXIF 方向校正图像后转换颜色，返回范围 [0, 1] 的 (H, W, 3) float32 数组。
+    支持 JPEG、PNG、WebP 和 HEIC/HEIF，多图 HEIF 文件只读取主图。
+    方向校正后的像素按有效位深归一化为范围 [0, 1] 的 (H, W, 3) float32 数组。
     文件损坏或不符合导入要求时抛出 ImageDecodeError。
     """
     if not isinstance(data, bytes):
@@ -179,22 +250,14 @@ def decode_image(data: bytes) -> np.ndarray:
         # 将 Pillow 的超大图像警告作为解码错误处理
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with BytesIO(data) as buffer, closing(Image.open(buffer)) as encoded:
-                # 先检查文件头，避免为超限图像分配像素缓冲区
-                _check_decode_metadata(encoded, data)
-                # 原地校正 EXIF 方向，免去方向正常时的整图复制
-                ImageOps.exif_transpose(encoded, in_place=True)
-                rgb8 = _decode_pixels(encoded)
+            pixels, bit_depth, profile = _decode_pixels(data)
+            return _normalize_pixels(pixels, bit_depth, profile), bit_depth
     except ImageDecodeError:
         raise
     except (Image.DecompressionBombWarning, Image.DecompressionBombError) as error:
         raise ImageDecodeError("图像像素数超过解码安全上限") from error
-    except (OSError, SyntaxError, ValueError) as error:
+    except (OSError, SyntaxError, ValueError, EOFError, RuntimeError) as error:
         raise ImageDecodeError("无法解码图像数据") from error
-
-    # 释放解码和颜色转换的临时图像后再分配浮点数组
-    # RGB8 通道值均在 [0, 255] 内，归一化后即可得到标准范围的有限值
-    return np.divide(rgb8, np.float32(255.0), dtype=np.float32)
 
 
 def _validate_quality(quality: object) -> int:
@@ -211,13 +274,15 @@ def _encoding_options(
     lossless: bool | None,
 ) -> dict[str, object]:
     """校验输出格式和编码参数，生成 Pillow 保存选项"""
-    # 统一格式名称，文件扩展名 JPG 对应 Pillow 的 JPEG 编码器
+    # 将常用扩展名映射到 Pillow 注册的编码器
     if not isinstance(format, str):
         raise TypeError("format 必须是字符串")
     output_format = format.upper()
     if output_format == "JPG":
         output_format = "JPEG"
-    if output_format not in SUPPORTED_FORMATS:
+    elif output_format == "HEIC":
+        output_format = "HEIF"
+    if output_format not in OUTPUT_FORMATS:
         raise ValueError(f"不支持的输出格式：{format}")
 
     if lossless is not None and not isinstance(lossless, bool):
@@ -229,6 +294,14 @@ def _encoding_options(
         if lossless is not None:
             raise ValueError("PNG 固定使用无损压缩，不接受 lossless 参数")
         return {"format": output_format, "compress_level": 6}
+
+    if output_format == "HEIF":
+        if lossless is not None:
+            raise ValueError("HEIC 不接受 lossless 参数")
+        return {
+            "format": output_format,
+            "quality": 85 if quality is None else _validate_quality(quality),
+        }
 
     if output_format == "JPEG":
         if lossless is not None:
@@ -257,7 +330,7 @@ def encode_image(
     lossless: bool | None = None,
     validate_input: bool = True,
 ) -> bytes:
-    """将标准 sRGB 图像编码为 JPEG、PNG 或 WebP 文件内容
+    """将标准 sRGB 图像编码为 JPEG、PNG、WebP 或 HEIC 文件内容
 
     输入为范围 [0, 1] 的 (H, W, 3) float32 数组，编码前逐通道舍入到 8 位整数。
     PNG 与无损 WebP 保留量化后的 RGB8 像素值。
@@ -285,5 +358,5 @@ def encode_image(
         with closing(Image.fromarray(quantized)) as encoded_image, BytesIO() as buffer:
             encoded_image.save(buffer, **options)
             return buffer.getvalue()
-    except OSError as error:
-        raise RuntimeError(f"当前 Pillow 环境无法编码 {format}: {error}") from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError(f"当前 Pillow 环境无法编码 {format}") from error

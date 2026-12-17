@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.input is None:
         source = synthetic_image()
     else:
-        source = decode_image(args.input.resolve().read_bytes())
+        source, _ = decode_image(args.input.resolve().read_bytes())
     started = perf_counter()
     preview_source = prepare_preview_source(
         source,

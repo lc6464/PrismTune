@@ -9,7 +9,7 @@ from .snapshot import ParameterSnapshot
 
 
 class SourceImageInfo(BaseModel):
-    """原始文件的摘要和方向校正后的图像尺寸"""
+    """原始文件的摘要、位深和方向校正后的图像尺寸"""
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
@@ -17,6 +17,7 @@ class SourceImageInfo(BaseModel):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     width: int = Field(gt=0)
     height: int = Field(gt=0)
+    bit_depth: int = Field(gt=0)
 
 
 class PreviewSnapshot(BaseModel):

@@ -15,7 +15,9 @@
 
 ### `POST /api/images`
 
-以 `Content-Type: application/octet-stream` 直接发送单张 JPEG、PNG 或 WebP 文件的字节。文件上限为 50 MiB，图像上限为 48,000,000 像素，单边最多 16,383 像素。
+以 `Content-Type: application/octet-stream` 直接发送单张图片的文件字节。文件上限为 50 MiB，图像上限为 48,000,000 像素，单边最多 16,383 像素。
+
+支持 JPEG、PNG、WebP 和 HEIC/HEIF 静态照片。多图 HEIF 文件只读取主图，图像序列返回 `422`。16 位 PNG 和 10/12 位 HEIF 保留高位深样本，原始位深随项目快照返回。交互预览使用 8 位 WebP。
 
 当前仅接受应用所见客户端地址为 `127.0.0.1` 或 `::1` 的上传。反向代理需正确传递客户端地址。
 
@@ -65,7 +67,7 @@
 | 快照字段 | 内容 |
 | -------- | ---- |
 | `project_id` | 本次导入的项目 UUID |
-| `source_image` | 原文件 `sha256` 和方向校正后的 `width`、`height` |
+| `source_image` | 原文件 `sha256`、原始位深 `bit_depth` 和方向校正后的 `width`、`height` |
 | `original_metrics` | 中性参数下的预览指标 |
 | `parameters` | `revision`、`current_parameters`、`suggested_parameters` 和 `history` |
 | `preview` | 当前预览的 `preview_key` 和 `metrics`，尚未就绪时为 `null` |

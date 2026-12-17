@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> None:
     params = image_parameters(args)
 
     source_bytes = args.input.read_bytes()
-    source = decode_image(source_bytes)
+    source, _ = decode_image(source_bytes)
     result = render_image(source, params)
     output_bytes = encode_image(
         result,

@@ -4,14 +4,17 @@ import struct
 import unittest
 import zlib
 from io import BytesIO
-from unittest.mock import patch
+from unittest.mock import Mock, PropertyMock, patch
 
+import imagecodecs
 import numpy as np
-from PIL import Image, ImageCms, ImageFile, features
+import pillow_heif
+from PIL import Image, ImageCms, features
 
 from prismtune.image.io import (
     MAX_IMAGE_DIMENSION,
     MAX_IMAGE_PIXELS,
+    OUTPUT_FORMATS,
     ImageDecodeError,
     _check_image_dimensions,
     decode_image,
@@ -143,7 +146,7 @@ class DecodeImageTests(unittest.TestCase):
         pixels = _rgb8_pattern(8, 9)
         data = _image_bytes(Image.fromarray(pixels), "JPEG", quality=95)
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
 
         self.assertEqual(decoded.shape, pixels.shape)
         self.assertEqual(decoded.dtype, np.float32)
@@ -156,7 +159,7 @@ class DecodeImageTests(unittest.TestCase):
         data = _image_bytes(Image.fromarray(pixels), "PNG")
 
         with patch("prismtune.image.io.validate_image") as validate:
-            decoded = decode_image(data)
+            decoded, _ = decode_image(data)
 
         validate.assert_not_called()
         np.testing.assert_array_equal(
@@ -167,7 +170,7 @@ class DecodeImageTests(unittest.TestCase):
         pixels = _rgb8_pattern()
         data = _image_bytes(Image.fromarray(pixels), "PNG")
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
 
         np.testing.assert_array_equal(
             np.rint(decoded * np.float32(255.0)).astype(np.uint8),
@@ -179,7 +182,7 @@ class DecodeImageTests(unittest.TestCase):
         pixels = _rgb8_pattern()
         data = _image_bytes(Image.fromarray(pixels), "WEBP", lossless=True)
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
 
         np.testing.assert_array_equal(
             np.rint(decoded * np.float32(255.0)).astype(np.uint8),
@@ -190,7 +193,7 @@ class DecodeImageTests(unittest.TestCase):
         grayscale = np.array([[0, 64], [128, 255]], dtype=np.uint8)
         data = _image_bytes(Image.fromarray(grayscale, mode="L"), "PNG")
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         self.assertEqual(decoded.shape, (2, 2, 3))
@@ -204,7 +207,7 @@ class DecodeImageTests(unittest.TestCase):
         )
         data = _image_bytes(Image.fromarray(rgba, mode="RGBA"), "PNG")
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         expected = np.array(
@@ -217,7 +220,7 @@ class DecodeImageTests(unittest.TestCase):
         la = np.array([[[0, 128], [80, 255]]], dtype=np.uint8)
         data = _image_bytes(Image.fromarray(la, mode="LA"), "PNG")
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         expected = np.array(
@@ -233,7 +236,7 @@ class DecodeImageTests(unittest.TestCase):
         palette.putdata([0, 1])
         data = _image_bytes(palette, "PNG", transparency=0)
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         expected = np.array([[[255, 255, 255], [0, 0, 255]]], dtype=np.uint8)
@@ -246,7 +249,7 @@ class DecodeImageTests(unittest.TestCase):
         exif[274] = 6
         data = _image_bytes(image, "PNG", exif=exif)
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         np.testing.assert_array_equal(quantized, np.rot90(pixels, k=3))
@@ -258,7 +261,7 @@ class DecodeImageTests(unittest.TestCase):
         exif[274] = 2
         data = _image_bytes(image, "PNG", exif=exif)
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         np.testing.assert_array_equal(quantized, pixels[:, ::-1, :])
@@ -267,7 +270,7 @@ class DecodeImageTests(unittest.TestCase):
         pixels = _rgb8_pattern(2, 3)
         data = _image_bytes(Image.fromarray(pixels), "PNG")
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
 
         self.assertEqual(decoded.shape, pixels.shape)
 
@@ -297,12 +300,21 @@ class DecodeImageTests(unittest.TestCase):
         with self.assertRaisesRegex(ImageDecodeError, "^不支持的颜色模式.*CMYK"):
             decode_image(data)
 
+    def test_rejects_gif_before_counting_frames(self) -> None:
+        data = _image_bytes(Image.new("RGB", (2, 2)), "GIF")
+        with (
+            patch("PIL.GifImagePlugin.GifImageFile.n_frames", new_callable=PropertyMock) as frames,
+            self.assertRaisesRegex(ImageDecodeError, "^不支持的图像格式：GIF"),
+        ):
+            decode_image(data)
+        frames.assert_not_called()
+
     def test_rejects_multiframe_input_explicitly(self) -> None:
         first = Image.new("RGB", (2, 2), "red")
         second = Image.new("RGB", (2, 2), "blue")
         data = _image_bytes(
             first,
-            "GIF",
+            "PNG",
             save_all=True,
             append_images=[second],
             loop=0,
@@ -332,12 +344,87 @@ class DecodeImageTests(unittest.TestCase):
                 decode_image(data)
         self.assertIs(type(caught.exception.__cause__), ValueError)
 
-    def test_rejects_16bit_png(self) -> None:
-        pixels = np.array([[0, 32768, 65535]], dtype=np.uint16)
+    def test_16bit_grayscale_png_preserves_tonal_range(self) -> None:
+        pixels = np.array([[0, 255, 256, 32768, 65535]], dtype=np.uint16)
         data = _image_bytes(Image.fromarray(pixels), "PNG")
 
-        with self.assertRaisesRegex(ImageDecodeError, "^PNG 位深.*16 位"):
-            decode_image(data)
+        image, bit_depth = decode_image(data)
+        self.assertEqual(bit_depth, 16)
+        np.testing.assert_array_equal(
+            np.rint(image * 65535), np.repeat(pixels[..., None], 3, axis=2)
+        )
+
+    def test_rgb16_png_preserves_all_levels(self) -> None:
+        ramp = np.arange(65536, dtype=np.uint16).reshape(256, 256)
+        pixels = np.stack((ramp, ramp.T, 65535 - ramp), axis=2)
+        image, bit_depth = decode_image(imagecodecs.png_encode(pixels))
+        self.assertEqual(bit_depth, 16)
+        np.testing.assert_array_equal(np.rint(image * 65535), pixels)
+
+    def test_rgb16_transparency_distinguishes_low_bits(self) -> None:
+        pixels = np.array([[[256, 256, 256], [257, 256, 256]]], dtype=np.uint16)
+        data = imagecodecs.png_encode(pixels)
+        # 在 IHDR 后插入指定首个颜色透明的 tRNS 数据块
+        chunk = b"tRNS" + struct.pack(">3H", 256, 256, 256)
+        trns = struct.pack(">I", 6) + chunk + struct.pack(">I", zlib.crc32(chunk))
+        image, _ = decode_image(data[:33] + trns + data[33:])
+        np.testing.assert_array_equal(image[0, 0], [1, 1, 1])
+        np.testing.assert_array_equal(np.rint(image[0, 1] * 65535), pixels[0, 1])
+
+    @unittest.skipUnless("HEIF" in OUTPUT_FORMATS, "当前环境缺少 HEVC 编码器")
+    def test_heif_applies_orientation_once(self) -> None:
+        image = Image.new("RGB", (64, 32), "black")
+        image.paste("white", (0, 0, 32, 32))
+        for orientation in (2, 6):
+            exif = Image.Exif()
+            exif[274] = orientation
+            # pillow-heif 1.9 从 EXIF 字节生成容器变换，传入 Exif 对象时仅写元数据
+            for metadata in (exif, exif.tobytes()):
+                with self.subTest(orientation=orientation, metadata=type(metadata)):
+                    data = _image_bytes(image, "HEIF", exif=metadata)
+                    decoded, _ = decode_image(data)
+                    if orientation == 2:
+                        self.assertEqual(decoded.shape, (32, 64, 3))
+                        self.assertLess(decoded[16, 8, 0], 0.1)
+                        self.assertGreater(decoded[16, 56, 0], 0.9)
+                    else:
+                        self.assertEqual(decoded.shape, (64, 32, 3))
+                        self.assertGreater(decoded[8, 16, 0], 0.9)
+                        self.assertLess(decoded[56, 16, 0], 0.1)
+
+    @unittest.skipUnless("HEIF" in OUTPUT_FORMATS, "当前环境缺少 HEVC 编码器")
+    def test_heif_premultiplied_alpha_is_applied_once(self) -> None:
+        for mode, dtype, unit in (("RGBa", np.uint8, 1), ("RGBa;10", np.uint16, 4)):
+            with self.subTest(mode=mode):
+                pixels = np.zeros((64, 64, 4), dtype=dtype)
+                pixels[:, 32:, :3] = 64 * unit
+                pixels[:, 32:, 3] = 128 * unit
+                photo = pillow_heif.from_bytes(mode, (64, 64), pixels.tobytes())
+                with BytesIO() as buffer:
+                    photo.save(buffer, quality=100)
+                    decoded, _ = decode_image(buffer.getvalue())
+                np.testing.assert_allclose(decoded[32, 8], 1, atol=0.01)
+                np.testing.assert_allclose(decoded[32, 48], 0.75, atol=0.01)
+
+    @unittest.skipUnless("HEIF" in OUTPUT_FORMATS, "当前环境缺少 HEVC 编码器")
+    def test_heif_preserves_native_precision(self) -> None:
+        for depth in (10, 12):
+            with self.subTest(depth=depth):
+                maximum = (1 << depth) - 1
+                ramp = np.arange(64 * 64, dtype=np.uint16) & maximum
+                pixels = np.repeat(ramp, 3)
+                photo = pillow_heif.from_bytes(f"RGB;{depth}", (64, 64), pixels.tobytes())
+                with BytesIO() as buffer:
+                    photo.save(buffer, quality=95)
+                    data = buffer.getvalue()
+
+                # HEVC 编码有损，使用同一文件的原始解码样本作为对照
+                reference = pillow_heif.open_heif(
+                    data, convert_hdr_to_8bit=False, hdr_to_16bit=False
+                )
+                decoded, bit_depth = decode_image(data)
+                self.assertEqual(bit_depth, depth)
+                np.testing.assert_array_equal(np.rint(decoded * maximum), np.asarray(reference))
 
     def test_rejects_invalid_embedded_icc_profile(self) -> None:
         data = _image_bytes(
@@ -358,7 +445,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=_srgb_profile_bytes(),
         )
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
 
         self.assertEqual(decoded.shape, (2, 2, 3))
         self.assertEqual(decoded.dtype, np.float32)
@@ -372,7 +459,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=_srgb_profile_bytes(),
         )
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         expected = np.array(
@@ -403,7 +490,7 @@ class DecodeImageTests(unittest.TestCase):
             )
             expected = np.asarray(reference)
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         self.assertEqual(decoded.shape, (1, 4, 3))
@@ -423,7 +510,8 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=_gray_profile_bytes(),
         )
 
-        quantized = np.rint(decode_image(data) * np.float32(255.0)).astype(np.uint8)
+        decoded, _ = decode_image(data)
+        quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         np.testing.assert_array_equal(quantized[0, 0], [255, 255, 255])
         self.assertEqual(len(set(quantized[0, 1].tolist())), 1)
@@ -470,7 +558,7 @@ class DecodeImageTests(unittest.TestCase):
             icc_profile=_srgb_profile_bytes(),
         )
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         expected = np.array([[[255, 0, 0], [0, 0, 255]]], dtype=np.uint8)
@@ -481,7 +569,7 @@ class DecodeImageTests(unittest.TestCase):
         image.putdata([0, 1, 1, 0])
         data = _image_bytes(image, "PNG")
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         expected_l = np.array([[0, 255, 255, 0]], dtype=np.uint8)
@@ -492,7 +580,7 @@ class DecodeImageTests(unittest.TestCase):
         data, expected = _palette_png(2, [0, 1, 2, 3])
         self.assertEqual(data[24], 2)
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         np.testing.assert_array_equal(quantized, expected)
@@ -501,7 +589,7 @@ class DecodeImageTests(unittest.TestCase):
         data, expected = _palette_png(4, [0, 5, 10, 15])
         self.assertEqual(data[24], 4)
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         np.testing.assert_array_equal(quantized, expected)
@@ -509,7 +597,7 @@ class DecodeImageTests(unittest.TestCase):
     def test_low_bit_palette_transparency_is_composited(self) -> None:
         data, expected = _palette_png(2, [0, 1, 2, 3], transparency=0)
 
-        decoded = decode_image(data)
+        decoded, _ = decode_image(data)
         quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         np.testing.assert_array_equal(quantized, expected)
@@ -524,6 +612,19 @@ class DecodeImageTests(unittest.TestCase):
 
 
 class EncodeImageTests(unittest.TestCase):
+    @unittest.skipUnless("HEIF" in OUTPUT_FORMATS, "当前环境缺少 HEVC 编码器")
+    def test_heic_and_heif_encode_single_8bit_image(self) -> None:
+        image = _float_image(64, 64)
+        for name in ("HEIC", "heif"):
+            with self.subTest(format=name):
+                data = encode_image(image, format=name)
+                with Image.open(BytesIO(data)) as encoded:
+                    self.assertEqual(encoded.get_format_mimetype(), "image/heic")
+                    self.assertEqual(encoded.n_frames, 1)
+                decoded, bit_depth = decode_image(data)
+                self.assertEqual(bit_depth, 8)
+                self.assertEqual(decoded.shape, image.shape)
+
     def test_jpeg_output_is_standard_decodable_rgb(self) -> None:
         encoded = encode_image(_float_image(16, 16), format="JPEG")
 
@@ -610,6 +711,7 @@ class EncodeImageTests(unittest.TestCase):
             ("PNG", {"quality": 90}),
             ("PNG", {"lossless": True}),
             ("JPEG", {"lossless": False}),
+            ("HEIC", {"lossless": True}),
         )
 
         for format, options in cases:
@@ -787,8 +889,9 @@ class ImageSizeLimitTests(unittest.TestCase):
         )
         for width, height, message in cases:
             with self.subTest(width=width, height=height):
+                load = Mock()
                 with (
-                    patch.object(ImageFile.ImageFile, "load") as load,
+                    patch.dict("prismtune.image.io._PIXEL_DECODERS", PNG=load),
                     self.assertRaisesRegex(ImageDecodeError, f"^图像.*{message}"),
                 ):
                     decode_image(_png_header_only(width, height))
@@ -801,10 +904,10 @@ class ImageSizeLimitTests(unittest.TestCase):
         # 模拟像素缺失，避免为 48 MP 图像分配灰度缓冲区
         for width, height in ((16_000, 3_000), (MAX_IMAGE_DIMENSION, 1)):
             missing = OSError("missing pixels")
-            load_patch = patch.object(ImageFile.ImageFile, "load", side_effect=missing)
+            load = Mock(side_effect=missing)
             with self.subTest(width=width, height=height):
                 with (
-                    load_patch as load,
+                    patch.dict("prismtune.image.io._PIXEL_DECODERS", PNG=load),
                     self.assertRaises(ImageDecodeError) as caught,
                 ):
                     decode_image(_png_header_only(width, height))
@@ -855,7 +958,8 @@ class DecodeColorKeyAndOrientationTests(unittest.TestCase):
         pixels = np.array([[0, 128]], dtype=np.uint8)
         data = _image_bytes(Image.fromarray(pixels, mode="L"), "PNG", transparency=0)
 
-        quantized = np.rint(decode_image(data) * np.float32(255.0)).astype(np.uint8)
+        decoded, _ = decode_image(data)
+        quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         np.testing.assert_array_equal(quantized, [[[255, 255, 255], [128, 128, 128]]])
 
@@ -865,7 +969,8 @@ class DecodeColorKeyAndOrientationTests(unittest.TestCase):
             Image.fromarray(pixels, mode="RGB"), "PNG", transparency=(255, 0, 0)
         )
 
-        quantized = np.rint(decode_image(data) * np.float32(255.0)).astype(np.uint8)
+        decoded, _ = decode_image(data)
+        quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         np.testing.assert_array_equal(quantized, [[[255, 255, 255], [0, 0, 255]]])
 
@@ -878,7 +983,8 @@ class DecodeColorKeyAndOrientationTests(unittest.TestCase):
             icc_profile=_srgb_profile_bytes(),
         )
 
-        quantized = np.rint(decode_image(data) * np.float32(255.0)).astype(np.uint8)
+        decoded, _ = decode_image(data)
+        quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
         np.testing.assert_allclose(
             quantized, [[[255, 255, 255], [0, 0, 255]]], rtol=0.0, atol=1
@@ -902,7 +1008,7 @@ class DecodeColorKeyAndOrientationTests(unittest.TestCase):
                 exif[274] = orientation
                 data = _image_bytes(Image.fromarray(pixels), "PNG", exif=exif)
 
-                decoded = decode_image(data)
+                decoded, _ = decode_image(data)
                 quantized = np.rint(decoded * np.float32(255.0)).astype(np.uint8)
 
                 np.testing.assert_array_equal(quantized, target)
@@ -914,19 +1020,21 @@ class DecodeColorKeyAndOrientationTests(unittest.TestCase):
             Image.fromarray(_rgb8_pattern(8, 16)), "JPEG", quality=95, exif=exif
         )
 
-        self.assertEqual(decode_image(data).shape, (16, 8, 3))
+        decoded, _ = decode_image(data)
+        self.assertEqual(decoded.shape, (16, 8, 3))
 
     def test_orientation_is_not_applied_twice_after_reencoding(self) -> None:
         exif = Image.Exif()
         exif[274] = 6
         data = _image_bytes(Image.fromarray(_rgb8_pattern(2, 3)), "PNG", exif=exif)
-        first = decode_image(data)
+        first, _ = decode_image(data)
 
         reencoded = encode_image(first, format="PNG")
         with Image.open(BytesIO(reencoded)) as image:
             self.assertNotIn(274, image.getexif())
 
-        np.testing.assert_array_equal(decode_image(reencoded), first)
+        second, _ = decode_image(reencoded)
+        np.testing.assert_array_equal(second, first)
 
 
 class DecodeRobustnessTests(unittest.TestCase):
@@ -945,7 +1053,7 @@ class DecodeRobustnessTests(unittest.TestCase):
             for length in range(1, len(data), max(1, len(data) // 40)):
                 with self.subTest(format=format, length=length):
                     try:
-                        decoded = decode_image(data[:length])
+                        decoded, _ = decode_image(data[:length])
                     except ValueError:
                         continue
                     self.assertEqual(decoded.shape, (16, 16, 3))
@@ -965,13 +1073,13 @@ class ImageIoPipelineIntegrationTests(unittest.TestCase):
     def test_decode_render_encode_round_trip_does_not_mutate_source(self) -> None:
         original_rgb8 = _rgb8_pattern(8, 9)
         input_bytes = _image_bytes(Image.fromarray(original_rgb8), "PNG")
-        source = decode_image(input_bytes)
+        source, _ = decode_image(input_bytes)
         before = source.copy()
         params = ImageParameters(denoising=0.5, sharpening=0.25)
 
         rendered = render_image(source, params)
         output_bytes = encode_image(rendered, format="PNG")
-        decoded_output = decode_image(output_bytes)
+        decoded_output, _ = decode_image(output_bytes)
 
         np.testing.assert_array_equal(source, before)
         self.assertEqual(decoded_output.shape, source.shape)

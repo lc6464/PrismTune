@@ -40,7 +40,7 @@
 					<div class="file-actions">
 						<button type="button" disabled title="项目创建尚未接入">新建项目</button>
 						<button type="button" disabled title="项目读取尚未接入">打开项目</button>
-						<input type="file" accept="image/jpeg,image/png,image/webp" hidden />
+						<input type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif,.hif" hidden />
 						<button type="button" id="import-image" disabled>导入图片</button>
 						<button type="button" disabled title="图像导出尚未接入">导出图像</button>
 					</div>
@@ -49,6 +49,7 @@
 				<section aria-label="当前图片">
 					<h3>当前图片</h3>
 					<p id="source-size">未载入图片</p>
+					<p id="bit-depth-notice"></p>
 				</section>
 				<section aria-label="操作历史">
 					<h3>操作历史</h3>
@@ -74,7 +75,7 @@
 				<div class="preview-stage" role="status">
 					<p>未载入图片</p>
 				</div>
-				<footer>从工程面板导入 JPEG、PNG 或 WebP 图片</footer>
+				<footer>从工程面板导入 JPEG、PNG、WebP 或 HEIC/HEIF 图片</footer>
 			</section>
 			<section class="analysis" aria-label="确定性图像分析">
 				<header>

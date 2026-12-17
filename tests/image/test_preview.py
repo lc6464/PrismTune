@@ -206,7 +206,7 @@ class PreviewIntegrationTests(unittest.TestCase):
             Image.fromarray(rgb8).save(buffer, format="PNG")
             encoded_input = buffer.getvalue()
 
-        original = decode_image(encoded_input)
+        original, _ = decode_image(encoded_input)
         before = original.copy()
         preview_source = prepare_preview_source(
             original,
@@ -243,7 +243,7 @@ class PreviewEndToEndTests(unittest.TestCase):
         with BytesIO() as buffer:
             Image.fromarray(_textured_rgb8()).save(buffer, format="PNG")
             self.encoded_input = buffer.getvalue()
-        self.original = decode_image(self.encoded_input)
+        self.original, _ = decode_image(self.encoded_input)
         self.original_before = self.original.copy()
         self.preview_source = prepare_preview_source(
             self.original, max_width=30, max_height=30
@@ -308,7 +308,7 @@ class PreviewEndToEndTests(unittest.TestCase):
         for format, options in formats:
             with self.subTest(format=format, options=options):
                 encoded = encode_image(rendered, format=format, **options)
-                redecoded = decode_image(encoded)
+                redecoded, _ = decode_image(encoded)
                 actual = np.rint(redecoded * np.float32(255.0)).astype(np.uint8)
                 self.assertEqual(redecoded.shape, rendered.shape)
                 if format == "PNG" or options.get("lossless"):

@@ -27,8 +27,8 @@ class DemoPreviewTests(unittest.TestCase):
             for name in ("before.webp", "after.webp", "comparison.png"):
                 with self.subTest(name=name):
                     self.assertTrue((output_dir / name).is_file())
-            before = decode_image((output_dir / "before.webp").read_bytes())
-            after = decode_image((output_dir / "after.webp").read_bytes())
+            before, _ = decode_image((output_dir / "before.webp").read_bytes())
+            after, _ = decode_image((output_dir / "after.webp").read_bytes())
 
         self.assertEqual(before.shape, (160, 240, 3))
         self.assertEqual(after.shape, before.shape)
@@ -77,9 +77,9 @@ class DemoImageIoTests(unittest.TestCase):
                 [str(source), str(brighter), "--format", "PNG", "--exposure", "1"]
             )
 
-            original = decode_image(source.read_bytes())
-            neutral_image = decode_image(neutral.read_bytes())
-            brighter_image = decode_image(brighter.read_bytes())
+            original, _ = decode_image(source.read_bytes())
+            neutral_image, _ = decode_image(neutral.read_bytes())
+            brighter_image, _ = decode_image(brighter.read_bytes())
 
         np.testing.assert_array_equal(neutral_image, original)
         self.assertGreater(float(brighter_image.mean()), float(original.mean()))
