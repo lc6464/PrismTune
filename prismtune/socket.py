@@ -1,18 +1,24 @@
-"""WebSocket 连接与项目快照同步"""
+"""WebSocket 连接、活动项目编辑与状态同步"""
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from uuid import UUID
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
-from .connection import ClientConnection
+from .connection import ClientConnection, can_write_project
+from .editor import ParameterEditor
+from .models.requests import RevisionRequest
+from .models.snapshot import ParameterSnapshot
 from .models.socket import SocketEvent, SocketRequest
 from .project import ImageProject
 
 type SocketHandler = Callable[[ClientConnection, SocketRequest], Awaitable[None]]
+type AutosaveScheduler = Callable[[ImageProject, ParameterSnapshot], None]
 
 # 单个客户端发送项目快照的最长等待时间，单位为秒
 _BROADCAST_TIMEOUT = 5
@@ -24,12 +30,53 @@ class SocketServer:
     连接建立和项目切换时主动发送完整快照，客户端也可按需读取当前状态。
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        schedule_autosave: AutosaveScheduler | None = None,
+    ) -> None:
         self.connections: set[ClientConnection] = set()
         self.active_project: ImageProject | None = None
+        self._schedule_autosave = schedule_autosave
         self.handlers: dict[str, SocketHandler] = {
             "project.get_state": self.handle_project_get_state,
         }
+
+    def apply_edit[T: RevisionRequest](
+        self,
+        connection: ClientConnection,
+        project_id: UUID,
+        operation: Callable[[ParameterEditor, T], ParameterSnapshot],
+        request: T,
+    ) -> ParameterSnapshot:
+        """在活动项目上同步执行参数或历史操作，返回提交后的快照
+
+        调用方传入编辑器的未绑定方法和对应请求。有效变更通过同步回调调度项目自动保存。
+        """
+        # 请求发出后可能已断线或换图，重新打开同一文件也会分配新的项目标识
+        if connection not in self.connections or not can_write_project(
+            connection.websocket
+        ):
+            raise PermissionError("当前客户端无权编辑项目")
+        project = self.active_project
+        if project is None or project.project_id != project_id:
+            raise LookupError("项目已关闭或切换")
+
+        # 在同一事件循环内完成版本校验与提交，编辑器在状态不变时返回原快照
+        editor = project.editor
+        previous = editor.snapshot
+        current = operation(editor, request)
+        if current is previous:
+            return current
+
+        # 保存任务绑定提交时的项目和快照，磁盘写入由持久化层防抖执行
+        if self._schedule_autosave is not None:
+            try:
+                self._schedule_autosave(project, current)
+            except Exception:
+                # 参数已提交，登记失败时仍需向调用方返回实际状态
+                logging.getLogger(__name__).exception("登记项目自动保存任务失败")
+        return current
 
     def _build_project_state_payload(self) -> dict:
         """构造项目状态响应与事件共用的 JSON 载荷"""

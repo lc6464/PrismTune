@@ -80,6 +80,11 @@ class ImageProject:
         self._preview_cache[parameters] = initial
 
     @property
+    def project_id(self) -> UUID:
+        """本次打开项目的运行时标识"""
+        return self._project_id
+
+    @property
     def source_bytes(self) -> bytes:
         """导出全分辨率图像时使用的原始文件内容"""
         return self._source_bytes

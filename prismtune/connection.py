@@ -1,9 +1,17 @@
-"""客户端物理连接的响应与事件编码和发送"""
+"""客户端写入权限与 WebSocket 消息发送"""
 
 from fastapi import WebSocket
 from pydantic import JsonValue
+from starlette.requests import HTTPConnection
 
 from .models.socket import SocketError, SocketEvent, SocketFailure, SocketResponse
+
+
+def can_write_project(connection: HTTPConnection) -> bool:
+    """检查 HTTP 或 WebSocket 客户端的项目写入权限"""
+    # 控制权接入前仅允许本机导入和编辑
+    client = connection.client
+    return client is not None and client.host in {"127.0.0.1", "::1"}
 
 
 class ClientConnection:

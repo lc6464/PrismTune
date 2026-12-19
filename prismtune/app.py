@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from .connection import can_write_project
 from .image.io import MAX_INPUT_BYTES, ImageDecodeError
 from .project import ImageProject
 from .socket import SocketServer
@@ -39,8 +40,7 @@ def create_app() -> FastAPI:
     @app.post("/api/images", tags=["project"], status_code=204)
     async def import_image(request: Request) -> Response:
         """从请求体导入单张图像并向已连接的客户端推送新项目快照"""
-        # 控制权接入前仅接受本机上传，其他设备可读取项目快照和预览
-        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+        if not can_write_project(request):
             raise HTTPException(403, "当前仅支持本机导入图像")
         if request.headers.get("content-type") != "application/octet-stream":
             raise HTTPException(415, "请以 application/octet-stream 上传原始文件")
