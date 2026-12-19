@@ -2,6 +2,7 @@
  * 绑定参数调节控件，按项目快照同步当前值与原图建议
  * @param {import("./project.js").ProjectClient} client - 当前项目客户端
  * @param {import("./socket.js").SocketConnection} connection - 项目使用的控制连接
+ * @returns {Promise<Readonly<Record<string, number>> | undefined>} 控件与历史面板共用的中性值
  */
 export async function initializeParameters(client, connection) {
 	const status = document.querySelector("#parameter-status");
@@ -162,4 +163,5 @@ export async function initializeParameters(client, connection) {
 	connection.addEventListener("statuschange", synchronize);
 	client.addEventListener("change", synchronize);
 	synchronize();
+	return Object.freeze(defaults);
 }

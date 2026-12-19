@@ -1,51 +1,115 @@
 import { showAnalysis } from "./analysis.js";
-import { importImage, previewUrl } from "./images.js";
+import { initializeExport } from "./export.js";
+import { renderHistoryPanel } from "./history.js";
+import { importImage } from "./images.js";
 import { initializePanels } from "./panels.js";
 import { initializeParameters } from "./parameters.js";
 import { ProjectClient } from "./project.js";
 import { SocketConnection } from "./socket.js";
+import { createPreviewViewer } from "./viewer.js";
 
 initializePanels();
 
 const serviceStatus = document.querySelector("#service-status");
 const projectStatus = document.querySelector("#project-status");
-const importButton = document.querySelector("#import-image");
-const fileInput = document.querySelector('#files input[type="file"]');
+const importButton = /** @type {HTMLButtonElement} */ (document.querySelector("#import-image"));
+const fileInput = /** @type {HTMLInputElement} */ (document.querySelector('#files input[type="file"]'));
 const importStatus = document.querySelector("#import-status");
+const historyPanel = document.querySelector("#history-panel");
 const sourceSize = document.querySelector("#source-size");
 const bitDepthNotice = document.querySelector("#bit-depth-notice");
-const previewStage = document.querySelector(".preview-stage");
+const analysisSource = document.querySelector("#analysis-source");
 const previewFooter = document.querySelector(".preview>footer");
-const importHint = previewFooter.textContent;
-const previewSize = document.querySelector("#preview-size");
-const undoButton = document.querySelector("#undo");
-const redoButton = document.querySelector("#redo");
-const connection = new SocketConnection();
-const client = new ProjectClient(connection);
-initializeParameters(client, connection);
 
 let synchronized = false;
 let importing = false;
-/** @type {HTMLImageElement | null} */
-let currentImage = null;
 
-/** 等待首份项目快照或上一次导入完成后再开放文件选择 */
-function updateImportButton() {
-	importButton.disabled = !synchronized || importing;
-	importButton.textContent = importing ? "正在导入" : "导入图片";
+const connection = new SocketConnection();
+const client = new ProjectClient(connection);
+const undoButton = document.querySelector("#undo");
+const redoButton = document.querySelector("#redo");
+const retryButton = document.createElement("button");
+retryButton.type = "button";
+retryButton.textContent = "重新生成预览";
+/** @type {Readonly<Record<string, number>> | undefined} */
+let defaults;
+initializeParameters(client, connection).then(values => {
+	defaults = values;
+	renderHistoryPanel(historyPanel, client.snapshot, defaults);
+});
+
+const viewer = createPreviewViewer({
+	retryButton,
+	stage: document.querySelector(".preview-stage"),
+	footer: previewFooter,
+	sizeLabel: document.querySelector("#preview-size"),
+	originalButton: /** @type {HTMLButtonElement} */ (document.querySelector("#view-original")),
+	resultButton: /** @type {HTMLButtonElement} */ (document.querySelector("#view-result")),
+	compareButton: /** @type {HTMLButtonElement} */ (document.querySelector("#view-compare")),
+	zoomOutButton: /** @type {HTMLButtonElement} */ (document.querySelector("#zoom-out")),
+	zoomInButton: /** @type {HTMLButtonElement} */ (document.querySelector("#zoom-in")),
+	fitButton: /** @type {HTMLButtonElement} */ (document.querySelector("#zoom-fit")),
+	zoomLabel: document.querySelector("#zoom-level"),
+	importHint: previewFooter.textContent,
+	onStateChange: syncDerivedUi,
+});
+
+const exporter = initializeExport({
+	canExport: () => synchronized && !importing && viewer.isResultReadyFor(client.snapshot),
+	getMode: viewer.getMode,
+	onStateChange: updateActionButtons,
+});
+
+/** 同步导入/导出/取消按钮及分析面板数据源 */
+function syncDerivedUi() {
+	updateActionButtons();
+	syncAnalysisPanel();
 }
+
+/** 在预览、连接或下载状态变化后统一更新操作按钮 */
+function updateActionButtons() {
+	importButton.disabled = !synchronized || importing || exporter.isExporting();
+	importButton.textContent = importing ? "正在导入" : "导入图片";
+	const history = client.snapshot?.parameters.history;
+	undoButton.disabled = !history || history.cursor === 0;
+	redoButton.disabled = !history || history.cursor === history.entries.length;
+	retryButton.disabled = !synchronized;
+	exporter.updateButtons();
+}
+
+/** 按当前查看模式展示对应的确定性指标，避免把旧项目指标留在新图旁 */
+function syncAnalysisPanel() {
+	const currentProject = client.snapshot;
+	if (!currentProject || !viewer.isResultReadyFor(currentProject)) {
+		showAnalysis(null);
+		analysisSource.textContent = "当前预览";
+		return;
+	}
+	if (viewer.getMode() === "original") {
+		analysisSource.textContent = "原图预览";
+		showAnalysis(currentProject.original_metrics);
+	} else {
+		analysisSource.textContent = "当前预览";
+		showAnalysis(currentProject.preview.metrics);
+	}
+}
+
+// 窄屏切换回预览面板时重新约束缩放和平移范围
+document.querySelector('nav [data-panel="editor"]')?.addEventListener("click", () => {
+	requestAnimationFrame(() => viewer.refit());
+});
 
 importButton.addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", async () => {
 	const file = fileInput.files[0];
 	// 清空选择以便再次导入同一个文件
 	fileInput.value = "";
-	if (!file || !synchronized || importing) {
+	if (!file || !synchronized || importing || exporter.isExporting()) {
 		return;
 	}
 
 	importing = true;
-	updateImportButton();
+	updateActionButtons();
 	importStatus.removeAttribute("data-error");
 	importStatus.textContent = `正在导入 ${file.name}`;
 	try {
@@ -57,106 +121,45 @@ fileInput.addEventListener("change", async () => {
 		importStatus.textContent = error instanceof TypeError ? "上传中断，请检查服务连接" : error.message;
 	} finally {
 		importing = false;
-		updateImportButton();
+		updateActionButtons();
 	}
 });
 
 /**
- * 根据项目快照更新原图信息和预览
- * @param {import("./project.js").ProjectSnapshot | null} project - 当前项目
+ * 根据服务端权威快照更新项目信息、历史面板、预览视图与弹窗状态
+ * @param {import("./project.js").ProjectSnapshot | null} project - 当前项目快照
  */
-async function showProject(project) {
+function showProject(project) {
+	exporter.updateProject(project);
 	projectStatus.textContent = project ? "已打开项目" : "未打开项目";
-	if (!project?.preview) {
-		currentImage = null;
-		showAnalysis(null);
-	}
+	renderHistoryPanel(historyPanel, project, defaults);
+
 	if (!project) {
 		sourceSize.textContent = "未载入图片";
 		bitDepthNotice.textContent = "";
-		previewStage.textContent = "未载入图片";
-		previewFooter.textContent = importHint;
-		previewSize.textContent = "未载入预览";
-		return;
+	} else {
+		const { width, height, bit_depth: bitDepth } = project.source_image;
+		sourceSize.textContent = `${width} × ${height} px`;
+		bitDepthNotice.textContent = `原始位深 ${bitDepth} 位`;
 	}
 
-	const { width, height, bit_depth: bitDepth } = project.source_image;
-	sourceSize.textContent = `${width} × ${height} px`;
-	bitDepthNotice.textContent = `原始位深 ${bitDepth} 位`;
-	previewFooter.textContent = `原图 ${width} × ${height} px`;
-	if (!project.preview) {
-		if (project.preview_failed) {
-			previewStage.replaceChildren(retryButton);
-			previewSize.textContent = "预览生成失败";
-		} else {
-			showPreviewLoading("正在生成预览");
-		}
-		return;
-	}
-
-	// 同一项目和参数对应同一张预览，重连时可复用已载入的图像
-	const url = previewUrl(project.project_id, project.preview.preview_key);
-	if (currentImage?.getAttribute("src") === url) {
-		return;
-	}
-
-	const image = new Image();
-	showAnalysis(null);
-	currentImage = image;
-	image.alt = "当前项目预览";
-	image.src = url;
-	showPreviewLoading("正在载入预览");
-	try {
-		await image.decode();
-	} catch {
-		if (currentImage === image) {
-			currentImage = null;
-			previewStage.textContent = "预览载入失败，请刷新页面重试";
-			previewSize.textContent = "预览载入失败";
-		}
-		return;
-	}
-
-	// 解码期间可能已切换项目或参数，仅显示最新快照对应的图像
-	if (currentImage === image) {
-		previewStage.replaceChildren(image);
-		showAnalysis(project.preview.metrics);
-		previewSize.textContent = `预览 ${image.naturalWidth} × ${image.naturalHeight} px`;
-	}
+	viewer.updateProject(project);
 }
 
-/** 以不定进度条展示预览生成和载入状态 */
-function showPreviewLoading(message) {
-	const progress = document.createElement("progress");
-	progress.setAttribute("aria-label", message);
-	previewStage.replaceChildren(progress);
-	previewSize.textContent = message;
-}
-
-const retryButton = document.createElement("button");
-retryButton.type = "button";
-retryButton.textContent = "重新生成预览";
 retryButton.addEventListener("click", async () => {
 	const project = client.snapshot;
-	showPreviewLoading("正在生成预览");
+	if (!project?.preview_failed) {
+		return;
+	}
+	viewer.showPreviewLoading("正在生成预览");
 	try {
 		await client.retryPreview();
 	} catch (error) {
-		// 新快照可能已替换失败的预览
 		if (client.snapshot === project) {
-			previewStage.replaceChildren(retryButton);
-			previewSize.textContent = error.message;
+			viewer.showPreviewFailure(error.message);
 		}
 	}
 });
-
-/** 根据历史游标和连接状态更新预览操作 */
-function updatePreviewActions() {
-	const history = client.snapshot?.parameters.history;
-	undoButton.disabled = !history || history.cursor === 0;
-	redoButton.disabled = !history || history.cursor === history.entries.length;
-	retryButton.disabled = !synchronized;
-}
 
 /** 展示当前项目的历史操作错误 */
 async function navigateHistory(operation) {
@@ -175,8 +178,7 @@ redoButton.addEventListener("click", () => navigateHistory(client.redo()));
 
 connection.addEventListener("statuschange", event => {
 	synchronized = false;
-	updateImportButton();
-	updatePreviewActions();
+	updateActionButtons();
 	const status = /** @type {CustomEvent<import("./socket.js").SocketStatus>} */ (event).detail;
 	const labels = {
 		closed: "连接已关闭",
@@ -189,8 +191,7 @@ connection.addEventListener("statuschange", event => {
 });
 client.addEventListener("change", () => {
 	synchronized = true;
-	updateImportButton();
-	updatePreviewActions();
+	updateActionButtons();
 	showProject(client.snapshot);
 	serviceStatus.textContent = "服务已连接";
 	serviceStatus.dataset.state = "online";

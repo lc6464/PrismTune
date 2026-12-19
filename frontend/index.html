@@ -10,11 +10,14 @@
 	<link rel="stylesheet" href="styles/main.css" />
 	<link rel="modulepreload" href="scripts/main.js" />
 	<link rel="modulepreload" href="scripts/analysis.js" />
+	<link rel="modulepreload" href="scripts/export.js" />
+	<link rel="modulepreload" href="scripts/history.js" />
 	<link rel="modulepreload" href="scripts/images.js" />
 	<link rel="modulepreload" href="scripts/panels.js" />
 	<link rel="modulepreload" href="scripts/parameters.js" />
 	<link rel="modulepreload" href="scripts/project.js" />
 	<link rel="modulepreload" href="scripts/socket.js" />
+	<link rel="modulepreload" href="scripts/viewer.js" />
 	<script type="module" src="scripts/main.js"></script>
 </head>
 
@@ -45,9 +48,11 @@
 						<input type="file"
 							accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif,.hif" hidden />
 						<button type="button" id="import-image" disabled>导入图片</button>
-						<button type="button" disabled title="图像导出尚未接入">导出图像</button>
+						<button type="button" id="export-image" disabled>导出图像</button>
+						<button type="button" id="cancel-export" hidden>取消导出</button>
 					</div>
 					<p id="import-status" role="status"></p>
+					<p id="export-status" role="status"></p>
 				</section>
 				<section aria-label="当前图片">
 					<h3>当前图片</h3>
@@ -55,8 +60,12 @@
 					<p id="bit-depth-notice"></p>
 				</section>
 				<section aria-label="操作历史">
-					<h3>操作历史</h3>
-					<p>历史记录尚未接入</p>
+					<details id="history-details" open>
+						<summary>操作历史</summary>
+						<div id="history-panel">
+							<p>未打开项目</p>
+						</div>
+					</details>
 				</section>
 			</div>
 		</aside>
@@ -65,14 +74,17 @@
 				<header>
 					<h1 class="visually-hidden">图像预览</h1>
 					<div role="group" aria-label="预览模式">
-						<button type="button" disabled>原图</button>
-						<button type="button" disabled>结果</button>
-						<button type="button" disabled>对比</button>
+						<button type="button" id="view-original" aria-pressed="false" disabled>原图</button>
+						<button type="button" id="view-result" aria-pressed="true" disabled>结果</button>
+						<button type="button" id="view-compare" aria-pressed="false" disabled>对比</button>
 					</div>
 					<div role="group" aria-label="预览操作">
 						<button type="button" id="undo" disabled>撤销</button>
 						<button type="button" id="redo" disabled>重做</button>
-						<button type="button" disabled>适应窗口</button>
+						<button type="button" id="zoom-out" disabled aria-label="缩小预览">−</button>
+						<span id="zoom-level" class="preview-zoom-level">100%</span>
+						<button type="button" id="zoom-in" disabled aria-label="放大预览">+</button>
+						<button type="button" id="zoom-fit" disabled>适应窗口</button>
 					</div>
 				</header>
 				<div class="preview-stage" role="status">
@@ -83,7 +95,8 @@
 			<section class="analysis" aria-label="确定性图像分析">
 				<header>
 					<h2>确定性图像分析</h2>
-					<select aria-label="当前预览统计类型">
+					<span id="analysis-source">当前预览</span>
+					<select aria-label="预览统计类型">
 						<option value="luma">灰度与细节</option>
 						<option value="color">颜色</option>
 					</select>
@@ -155,6 +168,46 @@
 		<span id="preview-size">未载入预览</span>
 		<span>PrismTune</span>
 	</footer>
+	<dialog id="export-dialog" aria-labelledby="export-dialog-title">
+		<form id="export-form" method="dialog">
+			<header>
+				<h2 id="export-dialog-title">导出原始分辨率图像</h2>
+			</header>
+			<div class="export-fields">
+				<label>
+					输出格式
+					<select id="export-format">
+						<option value="PNG">PNG（无损）</option>
+						<option value="JPEG">JPEG</option>
+						<option value="WEBP">WebP</option>
+						<option value="HEIC" disabled>HEIC</option>
+					</select>
+				</label>
+				<label id="export-png-depth-field">
+					PNG 位深
+					<select id="export-png-depth">
+						<option value="8">8 位</option>
+						<option value="16">16 位</option>
+					</select>
+				</label>
+				<label id="export-lossless-field" hidden>
+					<input type="checkbox" id="export-lossless" />
+					无损 WebP
+				</label>
+				<label id="export-quality-field" hidden>
+					压缩质量（1–100）
+					<input type="number" id="export-quality" required min="1" max="100" step="1" value="92" />
+				</label>
+				<p id="export-bit-depth-hint"></p>
+				<p id="export-view-notice" hidden></p>
+				<p id="export-heic-hint" role="status">正在检查 HEIC 编码支持</p>
+			</div>
+			<footer>
+				<button type="button" id="export-cancel">取消</button>
+				<button type="submit" id="export-confirm">开始导出</button>
+			</footer>
+		</form>
+	</dialog>
 </body>
 
 </html>
