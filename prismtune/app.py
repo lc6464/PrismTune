@@ -6,13 +6,26 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.types import Scope
 
 from .connection import can_write_project
 from .image.io import MAX_INPUT_BYTES, ImageDecodeError
+from .models.parameters import ImageParameters
 from .project import ImageProject
 from .socket import SocketServer
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+
+
+class FrontendFiles(StaticFiles):
+    """提供工作区页面及每次使用前需确认版本的静态资源"""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        """保留静态文件的条件请求和 304 响应"""
+        response = await super().get_response(path, scope)
+        # 页面、样式和 ES 模块沿用固定地址，更新后需避免混用不同版本
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def create_app() -> FastAPI:
@@ -36,6 +49,13 @@ def create_app() -> FastAPI:
     async def hello():
         """服务可达性检查接口"""
         return {"success": True}
+
+    parameter_definitions = ImageParameters.definitions()
+
+    @app.get("/api/parameters", tags=["project"])
+    async def get_parameters() -> dict[str, dict[str, float]]:
+        """获取全局图像调节参数的控件定义"""
+        return parameter_definitions
 
     @app.post("/api/images", tags=["project"], status_code=204)
     async def import_image(request: Request) -> Response:
@@ -78,7 +98,7 @@ def create_app() -> FastAPI:
         )
 
     # 业务路由优先匹配，根静态挂载作为最后的路径匹配入口
-    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+    app.mount("/", FrontendFiles(directory=FRONTEND_DIR, html=True), name="frontend")
 
     return app
 

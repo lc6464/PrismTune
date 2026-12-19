@@ -360,6 +360,49 @@ input {
 	background: var(--subtle);
 }
 
+#parameter-status:not(:empty) {
+	margin: 8px 12px;
+	font-size: 12px;
+}
+
+#parameter-status[data-error] {
+	color: var(--red);
+}
+
+fieldset>div {
+	display: grid;
+	grid-template-columns: 1fr auto;
+	align-items: center;
+	gap: 4px 8px;
+	margin-bottom: 12px;
+	font-size: 12px;
+}
+
+fieldset>div label {
+	margin: 0;
+	gap: 4px;
+}
+
+fieldset>div button {
+	padding: 4px 6px;
+}
+
+fieldset input[type="range"] {
+	grid-column: 1 / -1;
+	width: 100%;
+	margin: 0;
+	padding: 0;
+	accent-color: var(--blue);
+}
+
+fieldset small {
+	grid-column: 1 / -1;
+	display: flex;
+	justify-content: space-between;
+	color: var(--muted);
+	font-size: 11px;
+}
+
 #parameters>footer {
 	display: flex;
 	gap: 8px;

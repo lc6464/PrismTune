@@ -38,6 +38,16 @@ class ImageParametersTests(unittest.TestCase):
                 self.assertEqual(properties[name]["minimum"], minimum)
                 self.assertEqual(properties[name]["maximum"], maximum)
 
+    def test_manual_parameter_definitions(self) -> None:
+        definitions = ImageParameters.definitions()
+        self.assertEqual(definitions.keys(), BOUNDS.keys())
+        for name, default in ImageParameters().model_dump().items():
+            with self.subTest(name=name):
+                field = definitions[name]
+                self.assertEqual((field["min"], field["max"]), BOUNDS[name])
+                self.assertEqual(field["default"], default)
+                self.assertEqual(field["step"], 0.05 if name == "exposure" else 0.01)
+
     def test_boundaries_are_inclusive_and_outside_values_rejected(self) -> None:
         for name, (minimum, maximum) in BOUNDS.items():
             with self.subTest(name=name):

@@ -13,6 +13,20 @@
 | GET  | `/styles/...`、`/scripts/...` | 返回前端静态文件，不存在时为 404                     |
 | GET  | `/api/hello`                  | 返回 `200` 和 `{"success":true}`，用于基础可达性检查 |
 
+### `GET /api/parameters`
+
+返回以参数名为键的调节定义，打开项目前即可读取。`min` 和 `max` 为含端点的取值范围，`default` 为重置时的中性值，`step` 为手动调节步长。
+
+```json
+{
+  "exposure": { "min": -3, "max": 3, "default": 0, "step": 0.05 },
+  "gamma": { "min": 0.25, "max": 4, "default": 1, "step": 0.01 },
+  "contrast": { "min": -1, "max": 1, "default": 0, "step": 0.01 },
+  "denoising": { "min": 0, "max": 1, "default": 0, "step": 0.01 },
+  "sharpening": { "min": 0, "max": 1, "default": 0, "step": 0.01 }
+}
+```
+
 ### `POST /api/images`
 
 以 `Content-Type: application/octet-stream` 直接发送单张图片的文件字节。文件上限为 50 MiB，图像上限为 48,000,000 像素，单边最多 16,383 像素。

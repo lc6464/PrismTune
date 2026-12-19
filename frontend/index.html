@@ -12,6 +12,7 @@
 	<link rel="modulepreload" href="scripts/analysis.js" />
 	<link rel="modulepreload" href="scripts/images.js" />
 	<link rel="modulepreload" href="scripts/panels.js" />
+	<link rel="modulepreload" href="scripts/parameters.js" />
 	<link rel="modulepreload" href="scripts/project.js" />
 	<link rel="modulepreload" href="scripts/socket.js" />
 	<script type="module" src="scripts/main.js"></script>
@@ -101,12 +102,16 @@
 				<button type="button" disabled>重算建议</button>
 			</header>
 			<div class="panel-content">
-				<p>图像处理与参数建议尚未接入</p>
+				<template id="parameter-control">
+					<button type="button">重置</button>
+					<input type="range" />
+					<small><span></span><span></span><span></span></small>
+				</template>
 				<fieldset disabled>
 					<legend>亮度</legend>
-					<label>曝光补偿<input type="number" placeholder="未接入" /></label>
-					<label>Gamma<input type="number" placeholder="未接入" /></label>
-					<label>对比度<input type="number" placeholder="未接入" /></label>
+					<div><label>曝光补偿<input type="number" name="exposure" required /></label></div>
+					<div><label>Gamma<input type="number" name="gamma" required /></label></div>
+					<div><label>对比度<input type="number" name="contrast" required /></label></div>
 				</fieldset>
 				<fieldset disabled>
 					<legend>颜色</legend>
@@ -117,13 +122,14 @@
 				</fieldset>
 				<fieldset disabled>
 					<legend>细节</legend>
-					<label>降噪强度<input type="number" placeholder="未接入" /></label>
-					<label>锐化强度<input type="number" placeholder="未接入" /></label>
+					<div><label>降噪强度<input type="number" name="denoising" required /></label></div>
+					<div><label>锐化强度<input type="number" name="sharpening" required /></label></div>
 				</fieldset>
 			</div>
+			<p id="parameter-status" role="status">正在加载参数定义</p>
 			<footer>
 				<button type="button" disabled>应用全部建议</button>
-				<button type="button" disabled>全部重置</button>
+				<button id="reset-parameters" type="button" disabled>全部重置</button>
 			</footer>
 		</aside>
 		<aside id="agent" aria-label="Agent">

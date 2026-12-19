@@ -1,6 +1,7 @@
 import { showAnalysis } from "./analysis.js";
 import { importImage, previewUrl } from "./images.js";
 import { initializePanels } from "./panels.js";
+import { initializeParameters } from "./parameters.js";
 import { ProjectClient } from "./project.js";
 import { SocketConnection } from "./socket.js";
 
@@ -21,6 +22,7 @@ const undoButton = document.querySelector("#undo");
 const redoButton = document.querySelector("#redo");
 const connection = new SocketConnection();
 const client = new ProjectClient(connection);
+initializeParameters(client, connection);
 
 let synchronized = false;
 let importing = false;
