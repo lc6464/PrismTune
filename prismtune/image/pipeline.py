@@ -61,6 +61,7 @@ def _run_pipeline(
 ) -> np.ndarray:
     """使用已映射的滤波参数，按固定顺序将各项调节写回工作图"""
     # 在色调变换放大暗部噪声前执行双边滤波
+    # 接入白平衡时，渲染管线与建议管线都应先应用通道增益再降噪
     if parameters.denoising > 0.0:
         working_image = bilateral_filter(
             working_image,
@@ -89,6 +90,7 @@ def _run_pipeline(
         )
 
     # 对比度作用于色调变换后的通道值，保留越界值供后续处理
+    # 对比度会改变通道间的差值，接入饱和度时需联合检查色彩变化与通道越界
     if parameters.contrast != 0.0:
         working_image = adjust_contrast(
             working_image,

@@ -203,249 +203,137 @@ def _step_down_strength(
     return max(0.0, round(value - step, 2))
 
 
-def _guard_at_analysis_scale(
-    analysis_source: np.ndarray,
+def _denoise_source(source: np.ndarray, strength: float) -> np.ndarray:
+    """为当前尺度生成可复用的降噪底图，关闭降噪时直接引用源图"""
+    if strength == 0.0:
+        return source
+    return apply_adjustments_in_place(source.copy(), ImageParameters(denoising=strength))
+
+
+def _guard_adjustments(
+    source: np.ndarray,
     denoised: np.ndarray,
-    after_tone: np.ndarray,
     parameters: ImageParameters,
     config: SuggestionPipelineConfig,
+    *,
+    after_tone: np.ndarray | None = None,
+    preview: bool = False,
 ) -> tuple[ImageParameters, list[str]]:
-    """在分析尺度复用前序处理结果，检查锐化增益与新增裁剪"""
-    adjustments: list[str] = []
-    work_buffer = np.empty_like(analysis_source)
+    """按锐化、正向对比度、色调的顺序回退超限的组合建议
 
-    exposure = parameters.exposure
-    gamma = parameters.gamma
-    contrast = parameters.contrast
-    denoising = parameters.denoising
-    sharpening = parameters.sharpening
-
-    # 缓存对比度后的未裁剪中间图，避免回退锐化时重复执行降噪、曝光、Gamma 与对比度
-    after_contrast = after_tone.copy()
-    if contrast != 0.0:
-        after_contrast = apply_adjustments_in_place(
-            after_contrast, ImageParameters(contrast=contrast)
-        )
-
-    def evaluate_from_base(
-        base: np.ndarray, sharpening_value: float
-    ) -> tuple[float, float]:
-        np.copyto(work_buffer, base)
-        result = apply_adjustments_in_place(
-            work_buffer, ImageParameters(sharpening=sharpening_value)
-        )
-        validate_rgb_array(result)
-        return _measure_clipping_ratios(analysis_source, result)
-
-    # 对同一锐化候选同时检查新增裁剪与 Laplacian 增益，避免降低锐化缓解裁剪后反而触发增益超限
-    ratios: tuple[float, float] | None = None
-    if sharpening > 0.0:
-        np.copyto(work_buffer, after_contrast)
-        np.clip(work_buffer, 0.0, 1.0, out=work_buffer)
-        base_laplacian_variance = _laplacian_variance_from_clipped_rgb(work_buffer)
-
-        reduced_edge = False
-        reduced_clipping = False
-        while sharpening > 0.0:
-            np.copyto(work_buffer, after_contrast)
-            post_sharpening = apply_adjustments_in_place(
-                work_buffer, ImageParameters(sharpening=sharpening)
-            )
-            validate_rgb_array(post_sharpening)
-            ratios = _measure_clipping_ratios(analysis_source, post_sharpening)
-            np.clip(post_sharpening, 0.0, 1.0, out=post_sharpening)
-            post_laplacian_variance = _laplacian_variance_from_clipped_rgb(
-                post_sharpening
-            )
-            gain = (post_laplacian_variance + _LAPLACIAN_GAIN_FLOOR) / (
-                base_laplacian_variance + _LAPLACIAN_GAIN_FLOOR
-            )
-            clipping_ok = _within_clipping_limits(ratios, config)
-            gain_ok = gain <= config.max_sharpening_laplacian_gain
-            if clipping_ok and gain_ok:
-                break
-            if not gain_ok:
-                reduced_edge = True
-            if not clipping_ok:
-                reduced_clipping = True
-            sharpening = _step_down_strength(sharpening, SHARPENING_STEP)
-            ratios = None
-        if reduced_edge:
-            adjustments.append("sharpening_edge_gain_reduced")
-        if reduced_clipping:
-            adjustments.append("sharpening_clipping_reduced")
-
-    if ratios is None:
-        ratios = evaluate_from_base(after_contrast, sharpening)
-
-    # 锐化退至 0 后若仍存在新增裁剪，再依次回调正向对比度与色调
-    if not _within_clipping_limits(ratios, config) and contrast > 0.0:
-        while contrast > 0.0 and not _within_clipping_limits(ratios, config):
-            contrast = _step_down_strength(contrast, CONTRAST_STEP)
-            np.copyto(after_contrast, after_tone)
-            if contrast != 0.0:
-                after_contrast = apply_adjustments_in_place(
-                    after_contrast, ImageParameters(contrast=contrast)
-                )
-            ratios = evaluate_from_base(after_contrast, sharpening)
-        adjustments.append("contrast_clipping_reduced")
-
-    if not _within_clipping_limits(ratios, config) and (
-        exposure != 0.0 or gamma != 1.0
-    ):
-        while (exposure != 0.0 or gamma != 1.0) and not _within_clipping_limits(
-            ratios, config
-        ):
-            exposure, gamma = _step_toward_neutral_tone(exposure, gamma)
-            np.copyto(work_buffer, denoised)
-            result = apply_adjustments_in_place(
-                work_buffer,
-                ImageParameters(
-                    exposure=exposure,
-                    gamma=gamma,
-                    contrast=contrast,
-                    sharpening=sharpening,
-                ),
-            )
-            validate_rgb_array(result)
-            ratios = _measure_clipping_ratios(analysis_source, result)
-        adjustments.append("tone_clipping_reduced")
-
-    candidate = ImageParameters(
-        exposure=exposure,
-        gamma=gamma,
-        contrast=contrast,
-        denoising=denoising,
-        sharpening=sharpening,
-    )
-    return candidate, adjustments
-
-
-def _guard_at_preview_scale(
-    preview_source: np.ndarray,
-    parameters: ImageParameters,
-    config: SuggestionPipelineConfig,
-) -> tuple[ImageParameters, list[str]]:
-    """在原始预览分辨率做最终锐化增益与裁剪复核，捕获分析缩图漏检的细小异常
-
-    启用降噪时只生成一份降噪底图，关闭时直接读取预览源图。
-    各次复核共用一份工作图，超限时采用较大的回退步长，减少预览尺寸下的渲染次数。
+    分析尺度复用色调处理结果，逐档回退锐化与对比度。
+    预览尺度从降噪底图重新渲染，采用粗步进减少复核次数。
+    接入白平衡和饱和度时，应将两项调节纳入候选渲染和新增裁剪检查，并确定超限时的回退顺序。
     """
-    adjustments: list[str] = []
-    if parameters == ImageParameters():
-        return parameters, adjustments
-
     exposure = parameters.exposure
     gamma = parameters.gamma
     contrast = parameters.contrast
-    denoising = parameters.denoising
     sharpening = parameters.sharpening
+    work_buffer = np.empty_like(source)
 
-    # 降噪不参与回退，在预览尺度最多执行一次
-    if denoising > 0.0:
-        denoised_preview = apply_adjustments_in_place(
-            preview_source.copy(), ImageParameters(denoising=denoising)
-        )
-    else:
-        denoised_preview = preview_source
+    def render(base: np.ndarray, adjustments: ImageParameters) -> np.ndarray:
+        """从指定底图渲染未裁剪的候选图，下一次调用会覆盖本次结果"""
+        np.copyto(work_buffer, base)
+        apply_adjustments_in_place(work_buffer, adjustments)
+        validate_rgb_array(work_buffer)
+        return work_buffer
 
-    work_buffer = np.empty_like(preview_source)
+    # 分析尺度缓存锐化前的未裁剪图像，预览尺度仅保留一份工作缓冲区
+    before_sharpening = None
+    if after_tone is not None and sharpening > 0.0:
+        before_sharpening = after_tone
+        if contrast != 0.0:
+            before_sharpening = apply_adjustments_in_place(
+                after_tone.copy(), ImageParameters(contrast=contrast)
+            )
 
-    def evaluate_preview(
-        exposure_value: float,
-        gamma_value: float,
-        contrast_value: float,
-        sharpening_value: float,
-    ) -> tuple[float, float]:
-        np.copyto(work_buffer, denoised_preview)
-        result = apply_adjustments_in_place(
-            work_buffer,
+    def render_candidate(strength: float) -> np.ndarray:
+        """按当前色调与对比度选取可复用的底图，应用剩余调节"""
+        # 仅当前序调节参数保持不变时，才能复用对应的中间图像
+        # 接入白平衡和饱和度时，需同步调整缓存生成位置与复用条件
+        if exposure == parameters.exposure and gamma == parameters.gamma:
+            if before_sharpening is not None and contrast == parameters.contrast:
+                return render(before_sharpening, ImageParameters(sharpening=strength))
+            if after_tone is not None:
+                return render(
+                    after_tone, ImageParameters(contrast=contrast, sharpening=strength)
+                )
+        return render(
+            denoised,
             ImageParameters(
-                exposure=exposure_value,
-                gamma=gamma_value,
-                contrast=contrast_value,
-                sharpening=sharpening_value,
+                exposure=exposure,
+                gamma=gamma,
+                contrast=contrast,
+                sharpening=strength,
             ),
         )
-        validate_rgb_array(result)
-        return _measure_clipping_ratios(preview_source, result)
 
-    # 对同一锐化候选在预览尺度同时复核新增裁剪与 Laplacian 增益，避免降锐化后增益反弹超限
-    ratios: tuple[float, float] | None = None
+    reduced_for_gain = False
+    reduced_for_clipping = False
     if sharpening > 0.0:
-        np.copyto(work_buffer, denoised_preview)
-        pre_sharpening = apply_adjustments_in_place(
-            work_buffer,
-            ImageParameters(exposure=exposure, gamma=gamma, contrast=contrast),
-        )
-        validate_rgb_array(pre_sharpening)
-        np.clip(pre_sharpening, 0.0, 1.0, out=pre_sharpening)
-        base_laplacian_variance = _laplacian_variance_from_clipped_rgb(pre_sharpening)
+        # 锐化增益以相同色调和对比度下的未锐化图像为基准
+        # 回退锐化期间其他参数保持不变，每个尺度只需计算一次基准
+        baseline = render_candidate(0.0)
+        np.clip(baseline, 0.0, 1.0, out=baseline)
+        baseline_variance = _laplacian_variance_from_clipped_rgb(baseline)
 
-        reduced_edge = False
-        reduced_clipping = False
         while sharpening > 0.0:
-            np.copyto(work_buffer, denoised_preview)
-            post_sharpening = apply_adjustments_in_place(
-                work_buffer,
-                ImageParameters(
-                    exposure=exposure,
-                    gamma=gamma,
-                    contrast=contrast,
-                    sharpening=sharpening,
-                ),
+            # 先统计未裁剪的越界像素，再复用工作缓冲区计算成片的锐化增益
+            candidate = render_candidate(sharpening)
+            ratios = _measure_clipping_ratios(source, candidate)
+            np.clip(candidate, 0.0, 1.0, out=candidate)
+            variance = _laplacian_variance_from_clipped_rgb(candidate)
+            gain = (variance + _LAPLACIAN_GAIN_FLOOR) / (
+                baseline_variance + _LAPLACIAN_GAIN_FLOOR
             )
-            validate_rgb_array(post_sharpening)
-            ratios = _measure_clipping_ratios(preview_source, post_sharpening)
-            np.clip(post_sharpening, 0.0, 1.0, out=post_sharpening)
-            post_laplacian_variance = _laplacian_variance_from_clipped_rgb(
-                post_sharpening
-            )
-            gain = (post_laplacian_variance + _LAPLACIAN_GAIN_FLOOR) / (
-                base_laplacian_variance + _LAPLACIAN_GAIN_FLOOR
-            )
+
+            # 降低锐化后增益可能反弹，每个候选都要同时满足两项上限
             clipping_ok = _within_clipping_limits(ratios, config)
             gain_ok = gain <= config.max_sharpening_laplacian_gain
             if clipping_ok and gain_ok:
                 break
             if not gain_ok:
-                reduced_edge = True
+                reduced_for_gain = True
             if not clipping_ok:
-                reduced_clipping = True
-            sharpening = _step_down_strength(sharpening, SHARPENING_STEP, coarse=True)
-            ratios = None
-        if reduced_edge:
-            adjustments.append("preview_sharpening_edge_gain_reduced")
-        if reduced_clipping:
-            adjustments.append("preview_sharpening_clipping_reduced")
+                reduced_for_clipping = True
+            sharpening = _step_down_strength(sharpening, SHARPENING_STEP, coarse=preview)
 
-    if ratios is None:
-        ratios = evaluate_preview(exposure, gamma, contrast, sharpening)
+    # 锐化关闭时先回退正向对比度，再收缩曝光与 Gamma，保留压缩动态范围的负对比度
+    if sharpening == 0.0:
+        while True:
+            candidate = render_candidate(0.0)
+            ratios = _measure_clipping_ratios(source, candidate)
+            if _within_clipping_limits(ratios, config):
+                break
+            if contrast > 0.0:
+                contrast = _step_down_strength(contrast, CONTRAST_STEP, coarse=preview)
+            elif exposure != 0.0 or gamma != 1.0:
+                exposure, gamma = _step_toward_neutral_tone(
+                    exposure, gamma, coarse=preview
+                )
+            else:
+                break
 
-    if not _within_clipping_limits(ratios, config) and contrast > 0.0:
-        while contrast > 0.0 and not _within_clipping_limits(ratios, config):
-            contrast = _step_down_strength(contrast, CONTRAST_STEP, coarse=True)
-            ratios = evaluate_preview(exposure, gamma, contrast, sharpening)
-        adjustments.append("preview_contrast_clipping_reduced")
+    # 每个原因按固定顺序记录一次，区分分析阶段和预览复核触发的回退
+    prefix = "preview_" if preview else ""
+    reasons = []
+    if reduced_for_gain:
+        reasons.append(prefix + "sharpening_edge_gain_reduced")
+    if reduced_for_clipping:
+        reasons.append(prefix + "sharpening_clipping_reduced")
+    if contrast != parameters.contrast:
+        reasons.append(prefix + "contrast_clipping_reduced")
+    if exposure != parameters.exposure or gamma != parameters.gamma:
+        reasons.append(prefix + "tone_clipping_reduced")
 
-    if not _within_clipping_limits(ratios, config) and (
-        exposure != 0.0 or gamma != 1.0
-    ):
-        while (exposure != 0.0 or gamma != 1.0) and not _within_clipping_limits(
-            ratios, config
-        ):
-            exposure, gamma = _step_toward_neutral_tone(exposure, gamma, coarse=True)
-            ratios = evaluate_preview(exposure, gamma, contrast, sharpening)
-        adjustments.append("preview_tone_clipping_reduced")
-
-    candidate = ImageParameters(
+    guarded = ImageParameters(
         exposure=exposure,
         gamma=gamma,
         contrast=contrast,
-        denoising=denoising,
+        denoising=parameters.denoising,
         sharpening=sharpening,
     )
-    return candidate, adjustments
+    return guarded, reasons
 
 
 def suggest_parameters(
@@ -502,13 +390,9 @@ def suggest_parameters(
     denoising = suggest_denoising(base_noise, config.denoising, validate=False)
 
     # 在分析副本上只执行一次降噪，供后续色调搜索与分析尺度安全回退共用
-    if denoising.denoising > 0.0:
-        denoised = apply_adjustments_in_place(
-            analysis_source.copy(), ImageParameters(denoising=denoising.denoising)
-        )
-    else:
-        denoised = analysis_source
-
+    # 接入白平衡后，分析与预览尺度应使用同一组通道增益
+    # 曝光与 Gamma 搜索应基于完成白平衡和降噪的分析图
+    denoised = _denoise_source(analysis_source, denoising.denoising)
     tone = suggest_exposure_gamma(denoised, config.tone, validate=False)
 
     # 在分析副本上应用前序建议，使对比度评价反映曝光与 Gamma 调节后的亮度分布
@@ -540,15 +424,19 @@ def suggest_parameters(
         denoising=denoising.denoising,
         sharpening=sharpening.sharpening,
     )
-    candidate, adjustments = _guard_at_analysis_scale(
-        analysis_source, denoised, after_tone, candidate, config
+    candidate, adjustments = _guard_adjustments(
+        analysis_source, denoised, candidate, config, after_tone=after_tone
     )
     del analysis_source, denoised, after_tone
 
-    # 预览尺寸大于分析副本时，在原始预览尺度执行最终锐化增益与裁剪复核
-    if max(preview_source.shape[:2]) > config.analysis_max_size:
-        candidate, preview_adjustments = _guard_at_preview_scale(
-            preview_source, candidate, config
+    # 缩图可能掩盖细小高光与纹理，仍有调节生效时在原预览尺寸复核
+    if (
+        max(preview_source.shape[:2]) > config.analysis_max_size
+        and candidate != ImageParameters()
+    ):
+        denoised_preview = _denoise_source(preview_source, candidate.denoising)
+        candidate, preview_adjustments = _guard_adjustments(
+            preview_source, denoised_preview, candidate, config, preview=True
         )
         adjustments.extend(preview_adjustments)
 
