@@ -3,14 +3,11 @@
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ...models.parameters import ImageParameters
+from ..algorithms.contrast import contrast_to_factor, factor_to_contrast
 from ..metrics.brightness import BrightnessMetrics
 from ..metrics.contrast import ContrastMetrics
-from ._quantize import quantize_in_bounds
+from ._quantize import CONTRAST_STEP, parameter_tick, parameter_value
 
-# 自动对比度建议的步长
-_CONTRAST_STEP = 0.05
-# 对比度参数每增加一个单位，通道缩放倍率的增量
-_CONTRAST_SCALE = 0.5
 # 灰度直方图的等宽区间数
 _HISTOGRAM_BINS = 256
 
@@ -96,15 +93,15 @@ class ContrastSuggestion(BaseModel):
 def _estimate_additional_clipping_ratio(
     histogram: tuple[int, ...], contrast: float
 ) -> float:
-    """利用 256 桶灰度直方图估算正向对比度造成的新增纯黑与纯白像素占比"""
+    """利用灰度直方图估算增强对比度后新增的灰度端点像素占比"""
     if contrast <= 0.0:
         return 0.0
     total = sum(histogram)
     if total <= 0:
         return 0.0
 
-    factor = 1.0 + _CONTRAST_SCALE * contrast
-    # 0.5 + factor * (x - 0.5) 落至 <= 0 或 >= 1 的临界灰度
+    factor = contrast_to_factor(contrast)
+    # 令 0.5 + factor * (x - 0.5) 分别等于 0 和 1，反推裁剪前的两个临界输入灰度
     shadow_threshold = 0.5 * (1.0 - 1.0 / factor)
     highlight_threshold = 0.5 * (1.0 + 1.0 / factor)
 
@@ -121,27 +118,31 @@ def suggest_contrast(
     contrast_metrics: ContrastMetrics,
     brightness_metrics: BrightnessMetrics,
     config: ContrastSuggestionConfig | None = None,
+    *,
+    validate: bool = True,
 ) -> ContrastSuggestion:
     """结合全局对比度与亮度分布指标生成量化的对比度建议
 
-    综合灰度标准差与 P95-P5 跨度相对目标值的比例，映射为以 0.5 为支点的线性对比度参数。
+    两组指标应来自同一幅图像，灰度标准差和 P95-P5 跨度共同决定目标缩放倍率。
     灰度跨度过小或建议落在死区内时，保持中性值 0.0。
     增强对比度前用 P5 和 P95 判断灰度分布相对中灰的位置，再用 256 桶灰度直方图估算新增裁剪比例。
+    validate 默认校验指标和配置，关闭时由调用方保证输入有效。
     """
-    # 校验同一幅图像的对比度、亮度指标和建议配置
-    if not isinstance(contrast_metrics, ContrastMetrics):
-        raise TypeError("contrast_metrics 必须是 ContrastMetrics")
-    contrast_metrics = ContrastMetrics.model_validate(contrast_metrics.model_dump())
+    # 校验对比度指标、亮度指标和建议配置
+    if validate:
+        if not isinstance(contrast_metrics, ContrastMetrics):
+            raise TypeError("contrast_metrics 必须是 ContrastMetrics")
+        contrast_metrics = ContrastMetrics.model_validate(contrast_metrics.model_dump())
 
-    if not isinstance(brightness_metrics, BrightnessMetrics):
-        raise TypeError("brightness_metrics 必须是 BrightnessMetrics")
-    brightness_metrics = BrightnessMetrics.model_validate(
-        brightness_metrics.model_dump()
-    )
+        if not isinstance(brightness_metrics, BrightnessMetrics):
+            raise TypeError("brightness_metrics 必须是 BrightnessMetrics")
+        brightness_metrics = BrightnessMetrics.model_validate(
+            brightness_metrics.model_dump()
+        )
 
     if config is None:
         config = ContrastSuggestionConfig()
-    else:
+    elif validate:
         if not isinstance(config, ContrastSuggestionConfig):
             raise TypeError("config 必须是 ContrastSuggestionConfig 或 None")
         config = ContrastSuggestionConfig.model_validate(config.model_dump())
@@ -153,34 +154,33 @@ def suggest_contrast(
         return ContrastSuggestion(contrast=0.0, luma_std=std, luma_percentile_span=span)
 
     # 分别按灰度标准差和分位数跨度估算所需倍率，取平均值作为目标倍率
-    # 根据 adjust_contrast 的映射 factor = 1 + 0.5 * contrast 反推对比度
+    # 先用连续参数判断死区，避免量化将微小调节放大到一个完整档位
     target_scale = 0.5 * (
         (config.target_luma_std / std) + (config.target_percentile_span / span)
     )
-    raw_contrast = 2.0 * (target_scale - 1.0)
+    raw_contrast = factor_to_contrast(target_scale)
     if abs(raw_contrast) <= config.deadband:
         return ContrastSuggestion(contrast=0.0, luma_std=std, luma_percentile_span=span)
 
-    contrast = quantize_in_bounds(raw_contrast, _CONTRAST_STEP, config.contrast_bounds)
+    tick = parameter_tick(raw_contrast, CONTRAST_STEP, config.contrast_bounds)
 
-    # P95 <= 0.5 或 P5 >= 0.5 时保持中性值，避免正向拉伸使画面进一步偏暗或偏亮
-    # 其余正向建议按 0.05 逐档降低，直至预计新增裁剪占比符合上限
-    if contrast > 0.0:
-        if brightness_metrics.luma_p95 <= 0.5 or brightness_metrics.luma_p5 >= 0.5:
-            contrast = 0.0
-        else:
-            step_count = round(contrast / _CONTRAST_STEP)
-            while step_count > 0:
-                candidate = round(step_count * _CONTRAST_STEP, 2)
-                clipping_ratio = _estimate_additional_clipping_ratio(
-                    brightness_metrics.luma_histogram, candidate
-                )
-                if clipping_ratio <= config.max_additional_clipping_ratio:
-                    contrast = candidate
-                    break
-                step_count -= 1
-            else:
-                contrast = 0.0
+    # P5 和 P95 位于中灰同侧时取消正向拉伸，避免画面进一步偏暗或偏亮
+    if tick > 0 and (
+        brightness_metrics.luma_p95 <= 0.5 or brightness_metrics.luma_p5 >= 0.5
+    ):
+        tick = 0
+
+    # 逐档降低正向建议，直至预计新增裁剪占比符合上限或退回中性档位
+    # 直方图只反映加权灰度，组合校验还会检查各颜色通道的实际越界情况
+    contrast = parameter_value(tick, CONTRAST_STEP)
+    while tick > 0:
+        clipping_ratio = _estimate_additional_clipping_ratio(
+            brightness_metrics.luma_histogram, contrast
+        )
+        if clipping_ratio <= config.max_additional_clipping_ratio:
+            break
+        tick -= 1
+        contrast = parameter_value(tick, CONTRAST_STEP)
 
     return ContrastSuggestion(
         contrast=contrast, luma_std=std, luma_percentile_span=span

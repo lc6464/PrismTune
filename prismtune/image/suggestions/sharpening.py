@@ -5,10 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ...models.parameters import ImageParameters
 from ..metrics.noise import NoiseMetrics
 from ..metrics.sharpness import SharpnessMetrics
-from ._quantize import quantize_in_bounds
+from ._quantize import SHARPENING_STEP, quantize_in_bounds
 
-# 自动锐化建议的强度步长
-_SHARPENING_STEP = 0.05
 # 判定图像近乎平坦时允许的最大平均梯度幅值和 Laplacian 方差
 _FLAT_MAX_MEAN_GRADIENT = 1e-4
 _FLAT_MAX_LAPLACIAN_VARIANCE = 1e-6
@@ -110,26 +108,30 @@ def suggest_sharpening(
     sharpness: SharpnessMetrics,
     noise: NoiseMetrics | None = None,
     config: SharpeningSuggestionConfig | None = None,
+    *,
+    validate: bool = True,
 ) -> SharpeningSuggestion:
     """结合梯度均值、Laplacian 方差与可选噪声指标生成量化的全局锐化建议
 
     结合平均梯度幅值与 Laplacian 方差判断画面柔和程度，减少单阶跃边缘模糊时的误判。
     提供可靠的噪声估计时，随噪声标准差增大按比例减弱锐化，避免放大噪声。
     估计不可靠时限制锐化上限，省略噪声指标时仅依据清晰度计算强度。
+    validate 默认校验指标和配置，关闭时由调用方保证输入有效。
     """
     # 校验清晰度指标、可选的噪声指标和锐化建议配置
-    if not isinstance(sharpness, SharpnessMetrics):
-        raise TypeError("sharpness 必须是 SharpnessMetrics")
-    sharpness = SharpnessMetrics.model_validate(sharpness.model_dump())
+    if validate:
+        if not isinstance(sharpness, SharpnessMetrics):
+            raise TypeError("sharpness 必须是 SharpnessMetrics")
+        sharpness = SharpnessMetrics.model_validate(sharpness.model_dump())
 
-    if noise is not None:
-        if not isinstance(noise, NoiseMetrics):
-            raise TypeError("noise 必须是 NoiseMetrics 或 None")
-        noise = NoiseMetrics.model_validate(noise.model_dump())
+        if noise is not None:
+            if not isinstance(noise, NoiseMetrics):
+                raise TypeError("noise 必须是 NoiseMetrics 或 None")
+            noise = NoiseMetrics.model_validate(noise.model_dump())
 
     if config is None:
         config = SharpeningSuggestionConfig()
-    else:
+    elif validate:
         if not isinstance(config, SharpeningSuggestionConfig):
             raise TypeError("config 必须是 SharpeningSuggestionConfig 或 None")
         config = SharpeningSuggestionConfig.model_validate(config.model_dump())
@@ -201,7 +203,7 @@ def suggest_sharpening(
                 strength_limit, config.max_sharpening_when_unreliable_noise
             )
 
-    sharpening = quantize_in_bounds(strength, _SHARPENING_STEP, (0.0, strength_limit))
+    sharpening = quantize_in_bounds(strength, SHARPENING_STEP, (0.0, strength_limit))
     return SharpeningSuggestion(
         sharpening=sharpening,
         luma_gradient_magnitude_mean=mean_gradient,

@@ -4,10 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ...models.parameters import ImageParameters
 from ..metrics.noise import NoiseMetrics
-from ._quantize import quantize_in_bounds
-
-# 自动降噪建议的强度步长
-_DENOISING_STEP = 0.05
+from ._quantize import DENOISING_STEP, quantize_in_bounds
 
 
 class DenoisingSuggestionConfig(BaseModel):
@@ -48,7 +45,7 @@ class DenoisingSuggestionConfig(BaseModel):
 
 
 class DenoisingSuggestion(BaseModel):
-    """降噪阶段的建议参数与生效状态"""
+    """降噪阶段的建议强度与噪声估计值"""
 
     model_config = ConfigDict(
         strict=True,
@@ -62,13 +59,15 @@ class DenoisingSuggestion(BaseModel):
         le=1.0,
         description="建议降噪强度，按 0.05 量化；不可靠估计或低噪图返回 0.0",
     )
-    is_applied: bool = Field(
-        description="是否基于可靠噪声估计给出了非零降噪建议",
-    )
     estimated_luma_noise_std: float | None = Field(
         ge=0.0,
         description="输入噪声指标中的有效估计值，不可靠时为 None",
     )
+
+    @property
+    def is_available(self) -> bool:
+        """降噪建议是否可用，可靠估计下的零强度表示建议关闭降噪"""
+        return self.estimated_luma_noise_std is not None
 
     @model_validator(mode="after")
     def validate_parameters(self) -> "DenoisingSuggestion":
@@ -78,21 +77,26 @@ class DenoisingSuggestion(BaseModel):
 
 
 def suggest_denoising(
-    noise: NoiseMetrics, config: DenoisingSuggestionConfig | None = None
+    noise: NoiseMetrics,
+    config: DenoisingSuggestionConfig | None = None,
+    *,
+    validate: bool = True,
 ) -> DenoisingSuggestion:
     """根据确定性噪声指标生成量化的降噪强度建议
 
     is_reliable 为 False 或估计值为 None 时跳过降噪，后续分析使用中性强度 0.0，以免误降噪损失细节。
     可靠估计值低于或等于低噪阈值时建议关闭降噪，保留实际估计值，包括有效的 0.0。
+    validate 默认校验指标和配置，关闭时由调用方保证输入有效。
     """
     # 校验噪声指标和建议配置
-    if not isinstance(noise, NoiseMetrics):
-        raise TypeError("noise 必须是 NoiseMetrics")
-    noise = NoiseMetrics.model_validate(noise.model_dump())
+    if validate:
+        if not isinstance(noise, NoiseMetrics):
+            raise TypeError("noise 必须是 NoiseMetrics")
+        noise = NoiseMetrics.model_validate(noise.model_dump())
 
     if config is None:
         config = DenoisingSuggestionConfig()
-    else:
+    elif validate:
         if not isinstance(config, DenoisingSuggestionConfig):
             raise TypeError("config 必须是 DenoisingSuggestionConfig 或 None")
         config = DenoisingSuggestionConfig.model_validate(config.model_dump())
@@ -101,7 +105,6 @@ def suggest_denoising(
     if not noise.is_reliable or noise.estimated_luma_noise_std is None:
         return DenoisingSuggestion(
             denoising=0.0,
-            is_applied=False,
             estimated_luma_noise_std=None,
         )
 
@@ -110,7 +113,6 @@ def suggest_denoising(
     if noise_std <= config.low_noise_threshold:
         return DenoisingSuggestion(
             denoising=0.0,
-            is_applied=False,
             estimated_luma_noise_std=noise_std,
         )
 
@@ -122,11 +124,10 @@ def suggest_denoising(
     )
     denoising = quantize_in_bounds(
         strength_ratio * config.max_denoising,
-        _DENOISING_STEP,
+        DENOISING_STEP,
         (0.0, config.max_denoising),
     )
     return DenoisingSuggestion(
         denoising=denoising,
-        is_applied=denoising > 0.0,
         estimated_luma_noise_std=noise_std,
     )

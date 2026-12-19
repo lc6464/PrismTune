@@ -10,9 +10,8 @@ from ...models.parameters import ImageParameters
 from ..algorithms.tone import adjust_exposure, adjust_gamma
 from ..core.luminance import srgb_to_luma, srgb_to_luminance
 from ..core.validation import validate_rgb_array
+from ._quantize import EXPOSURE_STEP, GAMMA_STEP, parameter_tick, parameter_value
 
-_EXPOSURE_STEP = 0.05
-_GAMMA_STEP = 0.01
 # 调整代价以 3 EV 和 log2(Gamma)=2 为参考尺度，搜索范围只决定候选边界
 _EXPOSURE_SCALE = 3.0
 _GAMMA_LOG2_SCALE = 2.0
@@ -126,36 +125,31 @@ def _score_candidate(
     )
 
 
-def _parameter_tick(value: float, step: float, bounds: tuple[float, float]) -> int:
-    """将参数映射到搜索范围内的整数档位"""
-    # 将边界映射到最近档位，再按实际两位小数参数修正，避免除法舍入排除合法端点
-    minimum = round(bounds[0] / step)
-    maximum = round(bounds[1] / step)
-    if round(minimum * step, 2) < bounds[0]:
-        minimum += 1
-    if round(maximum * step, 2) > bounds[1]:
-        maximum -= 1
-    return max(minimum, min(maximum, round(value / step)))
-
-
 def suggest_exposure_gamma(
-    image: np.ndarray, config: ToneSuggestionConfig | None = None
+    image: np.ndarray,
+    config: ToneSuggestionConfig | None = None,
+    *,
+    validate: bool = True,
 ) -> ToneSuggestion:
     """通过统计初值和局部搜索生成量化的曝光与 Gamma 建议
 
     输入为有限的 (H, W, 3) float32 sRGB 编码分析数组，允许上游处理产生的越界值。
     调用方从不可变原图准备固定尺寸分析副本，建议最长边为 512 像素。
-    集成建议管线时，传入白平衡与降噪阶段完成后的分析结果。
+    当前管线使用降噪阶段输出的分析图，后续接入白平衡时也应在色调搜索前完成。
     从线性亮度中位数和高光分位数推导曝光初值，再按曝光后的灰度中位数估计 Gamma。
     候选在实际评价前量化为 0.05 EV 和 0.01 Gamma，以整数档位去重。
     搜索保留中性候选，复用正式变换，返回本阶段的两个参数和评价代价。
+    validate 默认校验配置和分析图像，关闭时由调用方保证输入有效。
     """
-    # 搜索前统一校验配置，覆盖通过 model_copy 更新的参数范围
+    # 独立调用时复核搜索配置和图像，候选评分仍逐次检查变换结果的有限性
     if config is None:
         config = ToneSuggestionConfig()
-    else:
+    elif validate:
+        if not isinstance(config, ToneSuggestionConfig):
+            raise TypeError("config 必须是 ToneSuggestionConfig 或 None")
         config = ToneSuggestionConfig.model_validate(config.model_dump())
-    validate_rgb_array(image)
+    if validate:
+        validate_rgb_array(image)
 
     # 以裁剪后的输入建立评分基准，缺少明暗跨度时保留中性参数
     source = np.clip(image, 0.0, 1.0)
@@ -183,7 +177,7 @@ def suggest_exposure_gamma(
 
     # 补充中性、曝光初值的中点和保护高光的初值，覆盖曝光/Gamma 的不同分配
     exposure_ticks = {
-        _parameter_tick(value, _EXPOSURE_STEP, config.exposure_bounds)
+        parameter_tick(value, EXPOSURE_STEP, config.exposure_bounds)
         for value in (
             0.0,
             exposure_initial,
@@ -200,7 +194,7 @@ def suggest_exposure_gamma(
         nonlocal best
         # 曝光和 Gamma 档位均已限制在配置范围内，变换各自分配输出数组
         # 曝光变换遇到浮点溢出会直接抛出异常，灰度统计和 Gamma 候选可复用其结果
-        exposure = round(exposure_tick * _EXPOSURE_STEP, 2)
+        exposure = parameter_value(exposure_tick, EXPOSURE_STEP)
         exposed = adjust_exposure(image, exposure, validate=False)
 
         # 按曝光后的中位数补充 Gamma 初值和相邻候选，中性 Gamma 始终参与初搜
@@ -213,7 +207,7 @@ def suggest_exposure_gamma(
                 else 1.0
             )
             gamma_ticks = {
-                _parameter_tick(value, _GAMMA_STEP, config.gamma_bounds)
+                parameter_tick(value, GAMMA_STEP, config.gamma_bounds)
                 for value in (
                     1.0,
                     initial_gamma - 0.05,
@@ -227,7 +221,7 @@ def suggest_exposure_gamma(
             if key in evaluated:
                 continue
             evaluated.add(key)
-            gamma = round(gamma_tick * _GAMMA_STEP, 2)
+            gamma = parameter_value(gamma_tick, GAMMA_STEP)
             candidate = adjust_gamma(exposed, gamma, validate=False)
             score = _score_candidate(
                 image, candidate, exposure, gamma, source_span, config
@@ -246,18 +240,18 @@ def suggest_exposure_gamma(
         evaluate_exposure(exposure_tick)
 
     # 先覆盖统计初值的偏差，再按最终参数步进细化
-    for exposure_step, gamma_step in ((0.25, 0.10), (_EXPOSURE_STEP, _GAMMA_STEP)):
+    for exposure_step, gamma_step in ((0.25, 0.10), (EXPOSURE_STEP, GAMMA_STEP)):
         refined_exposures = {
-            _parameter_tick(
+            parameter_tick(
                 best.exposure + offset * exposure_step,
-                _EXPOSURE_STEP,
+                EXPOSURE_STEP,
                 config.exposure_bounds,
             )
             for offset in (-1, 0, 1)
         }
         refined_gammas = {
-            _parameter_tick(
-                best.gamma + offset * gamma_step, _GAMMA_STEP, config.gamma_bounds
+            parameter_tick(
+                best.gamma + offset * gamma_step, GAMMA_STEP, config.gamma_bounds
             )
             for offset in (-1, 0, 1)
         }

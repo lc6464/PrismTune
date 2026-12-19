@@ -17,6 +17,7 @@ from ..metrics import (
 )
 from ..pipeline import apply_adjustments_in_place
 from ..preview import prepare_preview_source
+from ._quantize import CONTRAST_STEP, EXPOSURE_STEP, GAMMA_STEP, SHARPENING_STEP
 from .contrast import ContrastSuggestion, ContrastSuggestionConfig, suggest_contrast
 from .denoising import DenoisingSuggestion, DenoisingSuggestionConfig, suggest_denoising
 from .sharpening import (
@@ -26,8 +27,6 @@ from .sharpening import (
 )
 from .tone import ToneSuggestion, ToneSuggestionConfig, suggest_exposure_gamma
 
-_PARAMETER_STEP = 0.05
-_GAMMA_STEP = 0.01
 # Laplacian 方差增益检查的稳定项，避免低纹理图像分母过小引发误回退
 _LAPLACIAN_GAIN_FLOOR = 1e-4
 
@@ -86,7 +85,12 @@ class SuggestionPipelineConfig(BaseModel):
 
 
 class SuggestionPipelineResult(BaseModel):
-    """图像侧确定性建议管线的最终参数、分阶段诊断与安全回退记录"""
+    """确定性建议管线的最终参数、分阶段诊断与安全回退记录
+
+    单项与全部应用均从 parameters 读取最终建议值。
+    initial_ 开头的字段记录组合校验前的各阶段建议，安全回退可能改变最终参数。
+    initial_denoising.is_available 为 False 时跳过降噪，保留用户当前的降噪强度。
+    """
 
     model_config = ConfigDict(
         strict=True,
@@ -98,10 +102,12 @@ class SuggestionPipelineResult(BaseModel):
     parameters: ImageParameters = Field(
         description="通过组合安全性校验后的最终建议参数"
     )
-    denoising: DenoisingSuggestion = Field(description="降噪阶段的初始建议诊断")
-    tone: ToneSuggestion = Field(description="曝光与 Gamma 阶段的初始建议诊断")
-    contrast: ContrastSuggestion = Field(description="对比度阶段的初始建议诊断")
-    sharpening: SharpeningSuggestion = Field(description="锐化阶段的初始建议诊断")
+    initial_denoising: DenoisingSuggestion = Field(description="降噪阶段的初始建议诊断")
+    initial_tone: ToneSuggestion = Field(description="曝光与 Gamma 阶段的初始建议诊断")
+    initial_contrast: ContrastSuggestion = Field(description="对比度阶段的初始建议诊断")
+    initial_sharpening: SharpeningSuggestion = Field(
+        description="锐化阶段的初始建议诊断"
+    )
     safety_adjustments: tuple[str, ...] = Field(
         default=(),
         description="组合安全性校验触发的确定性回退说明，未触发时为空元组",
@@ -152,25 +158,25 @@ def _step_toward_neutral_tone(
         next_exposure = 0.0
     elif coarse:
         step = max(
-            _PARAMETER_STEP,
-            round(abs(exposure) * 0.5 / _PARAMETER_STEP) * _PARAMETER_STEP,
+            EXPOSURE_STEP,
+            round(abs(exposure) * 0.5 / EXPOSURE_STEP) * EXPOSURE_STEP,
         )
         next_exposure = (
             0.0
             if abs(exposure) <= step
             else round(exposure - math.copysign(step, exposure), 2)
         )
-    elif abs(exposure) >= _PARAMETER_STEP:
-        next_exposure = round(exposure - math.copysign(_PARAMETER_STEP, exposure), 2)
+    elif abs(exposure) >= EXPOSURE_STEP:
+        next_exposure = round(exposure - math.copysign(EXPOSURE_STEP, exposure), 2)
     else:
         next_exposure = 0.0
 
     gamma_delta = gamma - 1.0
-    if abs(gamma_delta) < _GAMMA_STEP:
+    if abs(gamma_delta) < GAMMA_STEP:
         next_gamma = 1.0
     else:
         ratio = 0.5 if coarse else 0.25
-        step = max(0.05, round(abs(gamma_delta) * ratio / _GAMMA_STEP) * _GAMMA_STEP)
+        step = max(0.05, round(abs(gamma_delta) * ratio / GAMMA_STEP) * GAMMA_STEP)
         if abs(gamma_delta) <= step:
             next_gamma = 1.0
         else:
@@ -178,15 +184,21 @@ def _step_toward_neutral_tone(
     return next_exposure, next_gamma
 
 
-def _step_down_strength(value: float, *, coarse: bool = False) -> float:
-    """将非负强度按 0.05 步进或粗步进向 0.0 回调"""
+def _step_down_strength(
+    value: float, step_size: float, *, coarse: bool = False
+) -> float:
+    """将正向对比度或锐化强度向中性值 0 回调
+
+    step_size 为对应参数的单档步长，常规回退每次降低一档。
+    粗步进每次降低约一半强度，至少回退两档，剩余不足两档时直接归零。
+    """
     if value <= 0.0:
         return 0.0
     if not coarse:
-        return max(0.0, round(value - _PARAMETER_STEP, 2))
+        return max(0.0, round(value - step_size, 2))
     step = max(
-        _PARAMETER_STEP * 2,
-        round(value * 0.5 / _PARAMETER_STEP) * _PARAMETER_STEP,
+        step_size * 2,
+        round(value * 0.5 / step_size) * step_size,
     )
     return max(0.0, round(value - step, 2))
 
@@ -256,7 +268,7 @@ def _guard_at_analysis_scale(
                 reduced_edge = True
             if not clipping_ok:
                 reduced_clipping = True
-            sharpening = _step_down_strength(sharpening)
+            sharpening = _step_down_strength(sharpening, SHARPENING_STEP)
             ratios = None
         if reduced_edge:
             adjustments.append("sharpening_edge_gain_reduced")
@@ -269,7 +281,7 @@ def _guard_at_analysis_scale(
     # 锐化退至 0 后若仍存在新增裁剪，再依次回调正向对比度与色调
     if not _within_clipping_limits(ratios, config) and contrast > 0.0:
         while contrast > 0.0 and not _within_clipping_limits(ratios, config):
-            contrast = _step_down_strength(contrast)
+            contrast = _step_down_strength(contrast, CONTRAST_STEP)
             np.copyto(after_contrast, after_tone)
             if contrast != 0.0:
                 after_contrast = apply_adjustments_in_place(
@@ -400,7 +412,7 @@ def _guard_at_preview_scale(
                 reduced_edge = True
             if not clipping_ok:
                 reduced_clipping = True
-            sharpening = _step_down_strength(sharpening, coarse=True)
+            sharpening = _step_down_strength(sharpening, SHARPENING_STEP, coarse=True)
             ratios = None
         if reduced_edge:
             adjustments.append("preview_sharpening_edge_gain_reduced")
@@ -412,7 +424,7 @@ def _guard_at_preview_scale(
 
     if not _within_clipping_limits(ratios, config) and contrast > 0.0:
         while contrast > 0.0 and not _within_clipping_limits(ratios, config):
-            contrast = _step_down_strength(contrast, coarse=True)
+            contrast = _step_down_strength(contrast, CONTRAST_STEP, coarse=True)
             ratios = evaluate_preview(exposure, gamma, contrast, sharpening)
         adjustments.append("preview_contrast_clipping_reduced")
 
@@ -448,10 +460,11 @@ def suggest_parameters(
     依次生成降噪、曝光与 Gamma、对比度和锐化建议，再对组合结果进行安全性校验。
     preview_source 始终只读，相同的输入和配置可重复生成相同的建议。
     original_metrics 应来自同一份预览源图，优先复用其中受图像尺度影响的噪声与清晰度指标。
+    validate_input 控制预览源图的校验，调用方提供的配置和指标始终在入口校验。
     候选搜索与初检使用分析副本，最长边由 analysis_max_size 限制，默认为 512 像素。
     缩图可能掩盖细小高光或高频纹理，因此缩图后还需在原预览尺寸下复核新增裁剪比例和锐化增益。
     """
-    # 标量与配置模型优先校验，覆盖通过 model_copy 修改的非法字段
+    # 先复核配置与原图指标，确保通过 model_copy 更新的字段也满足约束
     if config is None:
         config = SuggestionPipelineConfig()
     else:
@@ -485,7 +498,8 @@ def suggest_parameters(
         validate_input=False,
     )
 
-    denoising = suggest_denoising(base_noise, config.denoising)
+    # 各阶段复用入口已校验的配置和指标，管线内部生成的输入可跳过重复校验
+    denoising = suggest_denoising(base_noise, config.denoising, validate=False)
 
     # 在分析副本上只执行一次降噪，供后续色调搜索与分析尺度安全回退共用
     if denoising.denoising > 0.0:
@@ -495,7 +509,7 @@ def suggest_parameters(
     else:
         denoised = analysis_source
 
-    tone = suggest_exposure_gamma(denoised, config.tone)
+    tone = suggest_exposure_gamma(denoised, config.tone, validate=False)
 
     # 在分析副本上应用前序建议，使对比度评价反映曝光与 Gamma 调节后的亮度分布
     after_tone = apply_adjustments_in_place(
@@ -510,11 +524,13 @@ def suggest_parameters(
     contrast_after_tone = compute_contrast_metrics(luma_after_tone, validate=False)
     del luma_after_tone
     contrast = suggest_contrast(
-        contrast_after_tone, brightness_after_tone, config.contrast
+        contrast_after_tone, brightness_after_tone, config.contrast, validate=False
     )
 
     # 以原始预览的清晰度与噪声估计锐化强度，避免缩图改变细节尺度
-    sharpening = suggest_sharpening(base_sharpness, base_noise, config.sharpening)
+    sharpening = suggest_sharpening(
+        base_sharpness, base_noise, config.sharpening, validate=False
+    )
 
     # 组合各阶段的初始建议，再按新增裁剪和锐化增益回退参数
     candidate = ImageParameters(
@@ -538,9 +554,9 @@ def suggest_parameters(
 
     return SuggestionPipelineResult(
         parameters=candidate,
-        denoising=denoising,
-        tone=tone,
-        contrast=contrast,
-        sharpening=sharpening,
+        initial_denoising=denoising,
+        initial_tone=tone,
+        initial_contrast=contrast,
+        initial_sharpening=sharpening,
         safety_adjustments=tuple(adjustments),
     )

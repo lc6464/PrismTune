@@ -38,7 +38,7 @@ class DenoisingSuggestionTests(unittest.TestCase):
         result = suggest_denoising(unreliable)
 
         self.assertEqual(result.denoising, 0.0)
-        self.assertFalse(result.is_applied)
+        self.assertFalse(result.is_available)
         self.assertIsNone(result.estimated_luma_noise_std)
 
     def test_reliable_zero_and_low_noise_return_neutral(self) -> None:
@@ -51,7 +51,7 @@ class DenoisingSuggestionTests(unittest.TestCase):
                 )
                 result = suggest_denoising(metrics)
                 self.assertEqual(result.denoising, 0.0)
-                self.assertFalse(result.is_applied)
+                self.assertTrue(result.is_available)
                 self.assertEqual(result.estimated_luma_noise_std, sigma)
 
     def test_higher_reliable_noise_increases_denoising_within_ceiling(self) -> None:
@@ -71,7 +71,7 @@ class DenoisingSuggestionTests(unittest.TestCase):
             )
         )
 
-        self.assertTrue(low.is_applied)
+        self.assertTrue(low.is_available)
         self.assertLess(low.denoising, mid.denoising)
         self.assertLessEqual(mid.denoising, high.denoising)
         self.assertEqual(high.denoising, DenoisingSuggestionConfig().max_denoising)
@@ -232,7 +232,9 @@ class SharpeningSuggestionTests(unittest.TestCase):
         on_noisy = suggest_sharpening(soft, noisy)
         on_unreliable = suggest_sharpening(soft, unreliable)
 
-        self.assertEqual(on_clean.sharpening, SharpeningSuggestionConfig().max_sharpening)
+        self.assertEqual(
+            on_clean.sharpening, SharpeningSuggestionConfig().max_sharpening
+        )
         self.assertEqual(on_noisy.sharpening, 0.0)
         self.assertEqual(on_noisy.noise_damping_factor, 0.0)
         self.assertLessEqual(

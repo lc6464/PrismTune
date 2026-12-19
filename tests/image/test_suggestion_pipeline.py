@@ -102,7 +102,7 @@ class SuggestionPipelineTests(unittest.TestCase):
 
         result = suggest_parameters(noisy)
 
-        self.assertTrue(result.denoising.is_applied)
+        self.assertTrue(result.initial_denoising.is_available)
         self.assertGreater(result.parameters.denoising, 0.0)
         self.assertEqual(result.parameters.sharpening, 0.0)
 
@@ -117,7 +117,7 @@ class SuggestionPipelineTests(unittest.TestCase):
         result = suggest_parameters(mixed)
 
         self.assertEqual(result.parameters.denoising, 0.0)
-        self.assertFalse(result.denoising.is_applied)
+        self.assertFalse(result.initial_denoising.is_available)
         self.assertLessEqual(
             result.parameters.sharpening,
             SuggestionPipelineConfig().sharpening.max_sharpening_when_unreliable_noise,
@@ -192,9 +192,11 @@ class SuggestionPipelineTests(unittest.TestCase):
 
         result = suggest_parameters(blurred, config=config)
 
-        self.assertGreater(result.sharpening.sharpening, 0.0)
+        self.assertGreater(result.initial_sharpening.sharpening, 0.0)
         self.assertIn("sharpening_edge_gain_reduced", result.safety_adjustments)
-        self.assertLess(result.parameters.sharpening, result.sharpening.sharpening)
+        self.assertLess(
+            result.parameters.sharpening, result.initial_sharpening.sharpening
+        )
 
         pre_params = result.parameters.model_copy(update={"sharpening": 0.0})
         pre_lap = compute_sharpness_metrics(
@@ -221,7 +223,9 @@ class SuggestionPipelineTests(unittest.TestCase):
         result = suggest_parameters(source, config=config)
 
         self.assertIn("preview_sharpening_edge_gain_reduced", result.safety_adjustments)
-        self.assertLess(result.parameters.sharpening, result.sharpening.sharpening)
+        self.assertLess(
+            result.parameters.sharpening, result.initial_sharpening.sharpening
+        )
 
         pre_params = result.parameters.model_copy(update={"sharpening": 0.0})
         pre_lap = compute_sharpness_metrics(
@@ -321,7 +325,7 @@ class SuggestionPipelineTests(unittest.TestCase):
                 self.assertGreater(gain_025, config.max_sharpening_laplacian_gain)
 
                 result = suggest_parameters(source, config=config)
-                self.assertEqual(result.sharpening.sharpening, 0.50)
+                self.assertEqual(result.initial_sharpening.sharpening, 0.50)
                 self.assertIn(clipping_tag, result.safety_adjustments)
                 self.assertIn(gain_tag, result.safety_adjustments)
                 self.assertLess(result.parameters.sharpening, 0.25)
@@ -363,7 +367,7 @@ class SuggestionPipelineTests(unittest.TestCase):
         result = suggest_parameters(source, config=config)
 
         self.assertIn("tone_clipping_reduced", result.safety_adjustments)
-        self.assertLess(result.parameters.exposure, result.tone.exposure)
+        self.assertLess(result.parameters.exposure, result.initial_tone.exposure)
 
         unclipped = image_pipeline.apply_adjustments_in_place(
             source.copy(), result.parameters

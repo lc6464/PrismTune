@@ -13,7 +13,8 @@ from prismtune.image.suggestions import (
     ToneSuggestionConfig,
     suggest_exposure_gamma,
 )
-from prismtune.image.suggestions.tone import _parameter_tick, _score_candidate
+from prismtune.image.suggestions._quantize import parameter_tick
+from prismtune.image.suggestions.tone import _score_candidate
 from prismtune.models.parameters import ImageParameters
 
 
@@ -38,7 +39,9 @@ class ToneSuggestionTests(unittest.TestCase):
                 output = adjust_gamma(
                     adjust_exposure(image, suggestion.exposure), suggestion.gamma
                 )
-                after = compute_brightness_metrics(srgb_to_luma(np.clip(output, 0.0, 1.0)))
+                after = compute_brightness_metrics(
+                    srgb_to_luma(np.clip(output, 0.0, 1.0))
+                )
                 self.assertLess(
                     abs(after.luma_median - 0.45), abs(before.luma_median - 0.45)
                 )
@@ -138,9 +141,9 @@ class ToneSuggestionTests(unittest.TestCase):
         self.assertEqual((suggestion.exposure, suggestion.gamma), (0.0, 1.0))
 
     def test_quantization_keeps_exact_boundary_ticks(self) -> None:
-        self.assertEqual(_parameter_tick(0.35, 0.05, (-0.35, 0.35)), 7)
-        self.assertEqual(_parameter_tick(-0.35, 0.05, (-0.35, 0.35)), -7)
-        self.assertEqual(_parameter_tick(0.29, 0.01, (0.29, 1.0)), 29)
+        self.assertEqual(parameter_tick(0.35, 0.05, (-0.35, 0.35)), 7)
+        self.assertEqual(parameter_tick(-0.35, 0.05, (-0.35, 0.35)), -7)
+        self.assertEqual(parameter_tick(0.29, 0.01, (0.29, 1.0)), 29)
 
     def test_candidate_score_is_independent_of_search_bounds(self) -> None:
         metrics = compute_brightness_metrics(srgb_to_luma(self.image))
