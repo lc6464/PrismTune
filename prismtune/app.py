@@ -63,8 +63,7 @@ def create_app() -> FastAPI:
             except ImageDecodeError as error:
                 raise HTTPException(422, str(error)) from error
 
-            socket_server.active_project = project
-            await socket_server.broadcast_project_state()
+            await socket_server.activate_project(project)
             return Response(status_code=204)
 
     @app.get("/api/projects/{project_id}/preview/{preview_key}", tags=["project"])

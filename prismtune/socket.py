@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from threading import Event
 from uuid import UUID
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -27,7 +28,7 @@ _BROADCAST_TIMEOUT = 5
 class SocketServer:
     """应用内的 WebSocket 连接集合与单一活动项目入口
 
-    连接建立和项目切换时主动发送完整快照，客户端也可按需读取当前状态。
+    连接建立、项目切换、参数编辑和预览就绪时主动发送完整快照。
     """
 
     def __init__(
@@ -38,9 +39,25 @@ class SocketServer:
         self.connections: set[ClientConnection] = set()
         self.active_project: ImageProject | None = None
         self._schedule_autosave = schedule_autosave
+
+        # 每次渲染独享一个取消信号，下一轮直接读取活动项目的最新参数
+        self._preview_task: asyncio.Task[None] | None = None
+        self._preview_cancel: Event | None = None
+
+        # 广播期间发生的状态变化合并为下一份完整快照
+        self._broadcast_task: asyncio.Task[None] | None = None
+        self._state_changed = False
+
         self.handlers: dict[str, SocketHandler] = {
             "project.get_state": self.handle_project_get_state,
         }
+
+    async def activate_project(self, project: ImageProject) -> None:
+        """切换到已生成首帧的项目并向客户端发布状态"""
+        if self._preview_cancel is not None:
+            self._preview_cancel.set()
+        self.active_project = project
+        await asyncio.shield(self._schedule_broadcast())
 
     def apply_edit[T: RevisionRequest](
         self,
@@ -51,7 +68,8 @@ class SocketServer:
     ) -> ParameterSnapshot:
         """在活动项目上同步执行参数或历史操作，返回提交后的快照
 
-        调用方传入编辑器的未绑定方法和对应请求。有效变更通过同步回调调度项目自动保存。
+        调用方在事件循环中传入编辑器的未绑定方法和对应请求。
+        有效变更触发自动保存、项目状态广播和预览调度。
         """
         # 请求发出后可能已断线或换图，重新打开同一文件也会分配新的项目标识
         if connection not in self.connections or not can_write_project(
@@ -76,7 +94,72 @@ class SocketServer:
             except Exception:
                 # 参数已提交，登记失败时仍需向调用方返回实际状态
                 logging.getLogger(__name__).exception("登记项目自动保存任务失败")
+
+        # 缓存命中时快照已包含预览，未命中时先发布参数与历史
+        self._schedule_broadcast()
+        if self._preview_cancel is not None:
+            self._preview_cancel.set()
+        self.schedule_preview()
         return current
+
+    def schedule_preview(self) -> None:
+        """为当前缺失的预览启动渲染，也可在渲染失败后重新调度"""
+        project = self.active_project
+        if self._preview_task is None and project is not None and not project.preview_ready:
+            self._preview_task = asyncio.create_task(self._render_previews())
+
+    async def _render_previews(self) -> None:
+        """依次渲染最新参数，跳过等待期间被后续编辑取代的版本"""
+        try:
+            while (project := self.active_project) is not None:
+                # 渲染期间可能已换图或撤销到缓存中的参数
+                if project.preview_ready:
+                    return
+
+                # 等待工作线程退出当前阶段后再开始下一轮，限制交互渲染的并行数量
+                cancel = Event()
+                self._preview_cancel = cancel
+                revision = project.editor.snapshot.revision
+                try:
+                    preview = await project.ensure_preview(cancel)
+                except Exception:
+                    # 旧任务失败时继续处理新需求，当前任务失败时等待显式重试或编辑
+                    if cancel.is_set():
+                        continue
+                    logging.getLogger(__name__).exception("生成项目预览失败")
+                    return
+
+                if (
+                    preview is not None
+                    and project is self.active_project
+                    and project.editor.snapshot.revision == revision
+                ):
+                    self._schedule_broadcast()
+                    return
+        except asyncio.CancelledError:
+            # 事件循环关闭时，工作线程仍可在下一阶段前结束
+            if self._preview_cancel is not None:
+                self._preview_cancel.set()
+            raise
+        finally:
+            self._preview_cancel = None
+            self._preview_task = None
+
+    def _schedule_broadcast(self) -> asyncio.Task[None]:
+        """登记状态变化，复用正在发送项目快照的任务"""
+        self._state_changed = True
+        if self._broadcast_task is None:
+            self._broadcast_task = asyncio.create_task(self._broadcast_changes())
+        return self._broadcast_task
+
+    async def _broadcast_changes(self) -> None:
+        """按顺序广播完整快照，发送期间有更新时再读取最新状态"""
+        try:
+            while self._state_changed:
+                self._state_changed = False
+                await self.broadcast_project_state()
+        finally:
+            self._broadcast_task = None
 
     def _build_project_state_payload(self) -> dict:
         """构造项目状态响应与事件共用的 JSON 载荷"""

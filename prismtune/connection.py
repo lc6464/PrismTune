@@ -1,5 +1,7 @@
 """客户端写入权限与 WebSocket 消息发送"""
 
+import asyncio
+
 from fastapi import WebSocket
 from pydantic import JsonValue
 from starlette.requests import HTTPConnection
@@ -19,12 +21,15 @@ class ClientConnection:
 
     def __init__(self, websocket: WebSocket) -> None:
         self.websocket = websocket
+        # 后台预览广播和请求响应可能同时写入同一条连接
+        self._send_lock = asyncio.Lock()
 
     async def send(
         self, message: SocketResponse | SocketFailure | SocketError | SocketEvent
     ) -> None:
         """编码并发送已构造的响应或事件消息"""
-        await self.websocket.send_json(message.model_dump(mode="json"))
+        async with self._send_lock:
+            await self.websocket.send_json(message.model_dump(mode="json"))
 
     async def send_event(
         self, event: str, payload: dict[str, JsonValue] | None = None

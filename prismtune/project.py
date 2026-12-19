@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections import OrderedDict
 from hashlib import sha256
+from threading import Event
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
@@ -65,6 +66,9 @@ class ImageProject:
         # 仅渲染当前历史位置，中性参数下可直接复用首帧指标
         parameters = self.editor.snapshot.current_parameters
         initial = self._render_preview(parameters)
+
+        assert initial is not None  # 首帧随项目同步创建，始终完成渲染
+
         if parameters == ImageParameters():
             self._original_metrics = initial.snapshot.metrics
         else:
@@ -94,14 +98,24 @@ class ImageProject:
         """交互渲染共用的只读预览源图"""
         return self._source_preview
 
-    def _render_preview(self, parameters: ImageParameters) -> _PreviewResult:
-        """按指定参数渲染预览，返回图像指标、预览标识和 WebP 数据"""
+    def _render_preview(
+        self, parameters: ImageParameters, cancel: Event | None = None
+    ) -> _PreviewResult | None:
+        """渲染预览并计算指标，收到取消信号时在阶段之间提前返回 None"""
+        # 任务在线程池中等待期间也可能发生编辑或换图
+        if cancel is not None and cancel.is_set():
+            return None
+
         # 每次从生成后保持只读的标准预览源图重新渲染
         rendered = render_image(self.source_preview, parameters, validate_input=False)
+        if cancel is not None and cancel.is_set():
+            return None
 
         # 渲染出口已检查有限性并裁剪，指标计算和编码共用该结果
         # 在量化和有损编码前统计指标，排除编码误差对分析结果的影响
         metrics = compute_image_metrics(rendered, validate_input=False)
+        if cancel is not None and cancel.is_set():
+            return None
 
         # 按固定字段顺序生成参数摘要，使相同参数对应同一预览地址
         # 正负零在参数比较时相等，序列化前统一为正零
@@ -125,11 +139,18 @@ class ImageProject:
             self._preview_cache.move_to_end(parameters)
         return result
 
-    async def ensure_preview(self) -> PreviewSnapshot | None:
+    @property
+    def preview_ready(self) -> bool:
+        """当前参数对应的预览是否已缓存"""
+        return self.editor.snapshot.current_parameters in self._preview_cache
+
+    async def ensure_preview(
+        self, cancel: Event | None = None
+    ) -> PreviewSnapshot | None:
         """获取当前参数对应的预览快照
 
         缓存命中时直接返回预览快照，未命中时在线程池中渲染。
-        渲染完成后若参数版本仍然一致，则缓存结果并返回快照，否则丢弃结果并返回 None。
+        任务取消或参数版本变化时丢弃结果并返回 None。
         """
         # 撤销、重做和历史跳转都可以直接复用目标参数对应的预览
         cached = self._get_cached_preview()
@@ -139,10 +160,14 @@ class ImageProject:
         # 从同一份快照取得渲染参数和用于核对结果的版本号
         state = self.editor.snapshot
         parameters = state.current_parameters
-        result = await asyncio.to_thread(self._render_preview, parameters)
+        result = await asyncio.to_thread(self._render_preview, parameters, cancel)
 
-        # 回到事件循环后核对版本，避免过期任务挤出当前预览
-        if self.editor.snapshot.revision != state.revision:
+        # WebP 编码期间仍可能换图或编辑，回到事件循环后再决定是否写入缓存
+        if (
+            result is None
+            or (cancel is not None and cancel.is_set())
+            or self.editor.snapshot.revision != state.revision
+        ):
             return None
 
         # 将最新使用的预览移至末尾，超出容量时淘汰首项
