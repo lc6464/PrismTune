@@ -35,11 +35,14 @@ def adjust_contrast(
 
     image 为有限的 (H, W, 3) float32 sRGB 编码数组，允许包含越界中间值。
     contrast 位于 [-1.0, 1.0]，0 为中性值，正值增强对比度，负值降低对比度。
+    三个通道与支点的距离按同一倍率缩放，通道间的差值也随之变化。
+    后续饱和度调节需考虑对比度带来的色彩变化。
     输出保留中间越界值，由渲染管线末尾统一校验并裁剪。
     output_buffer 缺省时创建新数组，指定时须为同形状的可写 float32 数组。
     输出缓冲区可与 image 完全重合或相互独立，函数返回实际写入的数组。
     validate 默认校验参数、图像和缓冲区，关闭时由调用方保证这些输入有效。
     """
+    # 先校验对比度，再检查图像和输出缓冲区的重叠范围
     if validate:
         validate_contrast_parameters(contrast)
         validate_rgb_array(image)
@@ -55,6 +58,8 @@ def adjust_contrast(
 
     if output_buffer is None:
         output_buffer = np.empty_like(image)
+
+    # 中性参数只需为独立的输出缓冲区复制输入
     if contrast == 0.0:
         if not is_same_buffer(output_buffer, image):
             np.copyto(output_buffer, image)

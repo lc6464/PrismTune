@@ -6,9 +6,9 @@ import numpy as np
 from PIL import Image
 
 from .core import validate_image, validate_rgb_array
-from .io import _integer_to_float32_rgb, _prepare_srgb_integer_pixels
+from .io import decode_integer_pixels
 
-# 8 位无透明通道逐通道查表：直接由 Pillow L 模式转 F 模式，省去整张单通道 float32 副本
+# 将 8 位通道值映射到 [0, 1]，使用与完整解码相同的 float32 除法
 _UINT8_TO_FLOAT32_LUT = tuple(
     float(np.float32(value) / np.float32(255.0)) for value in range(256)
 )
@@ -58,12 +58,9 @@ def prepare_preview_source(
     # 逐通道以 float32 重采样，避免缩放前量化到 8 位
     resized = np.empty((target_height, target_width, 3), dtype=np.float32)
     for channel_index in range(3):
-        with closing(Image.fromarray(source[..., channel_index])) as channel:
-            scaled = channel.resize(
-                (target_width, target_height), Image.Resampling.LANCZOS
-            )
-            with closing(scaled):
-                resized[..., channel_index] = np.asarray(scaled)
+        resized[..., channel_index] = _resize_float32_channel(
+            source[..., channel_index], (target_width, target_height)
+        )
 
     # 先检查重采样结果的有限性，避免裁剪掩盖无穷值
     # 将 LANCZOS 在高对比度边缘产生的过冲裁剪到标准范围
@@ -76,20 +73,26 @@ def _resize_uint8_channel(
     channel: np.ndarray, target_size: tuple[int, int]
 ) -> np.ndarray:
     """用 Pillow 查表将单通道 uint8 直接转为 F 模式并执行 LANCZOS 缩放"""
-    contiguous = np.ascontiguousarray(channel)
-    with closing(Image.fromarray(contiguous, mode="L")) as l_image:
-        del contiguous
-        with closing(l_image.point(_UINT8_TO_FLOAT32_LUT, mode="F")) as f_image:
-            with closing(f_image.resize(target_size, Image.Resampling.LANCZOS)) as scaled:
+    # RGB 数组中的单个通道通常跨步存储，先整理为 Pillow 可直接读取的连续数组
+    with closing(
+        Image.fromarray(np.ascontiguousarray(channel), mode="L")
+    ) as byte_image:
+        # 通过查表从 L 模式直接转为 F 模式，省去一份原尺寸的 NumPy float32 通道数组
+        with closing(byte_image.point(_UINT8_TO_FLOAT32_LUT, mode="F")) as float_image:
+            with closing(
+                float_image.resize(target_size, Image.Resampling.LANCZOS)
+            ) as scaled:
                 return np.asarray(scaled)
 
 
 def _resize_float32_channel(
-    channel_f32: np.ndarray, target_size: tuple[int, int]
+    channel: np.ndarray, target_size: tuple[int, int]
 ) -> np.ndarray:
     """将单通道 float32 交给 Pillow 执行 LANCZOS 缩放"""
-    with closing(Image.fromarray(channel_f32)) as f_image:
-        with closing(f_image.resize(target_size, Image.Resampling.LANCZOS)) as scaled:
+    with closing(Image.fromarray(channel)) as float_image:
+        with closing(
+            float_image.resize(target_size, Image.Resampling.LANCZOS)
+        ) as scaled:
             return np.asarray(scaled)
 
 
@@ -101,63 +104,68 @@ def prepare_preview_from_bytes(
 ) -> tuple[np.ndarray, tuple[int, int], int]:
     """直接从图像文件字节逐通道生成预览源图，返回预览数组、原图宽高与原始位深
 
-    与 decode_image 后再调用 prepare_preview_source 保持相同数值语义，
-    支持 JPEG、PNG、WebP 与 HEIC/HEIF（含 10/12/16 位高位深输入），
-    在缩图路径中避免常驻全分辨率三通道 float32 数组。
+    支持 JPEG、PNG、WebP 和 HEIC/HEIF，包括 16 位 PNG 和 10/12 位 HEIF。
+    返回方向校正后的原图尺寸，预览像素与依次调用 decode_image 和 prepare_preview_source 的结果一致。
+    缩图时逐通道归一化和重采样，省去全分辨率三通道 float32 数组。
     """
     # 先校验标量尺寸上限，再解码图像字节
     _validate_limit("max_width", max_width)
     _validate_limit("max_height", max_height)
 
-    pixels, alpha, color_max, alpha_max, bit_depth = _prepare_srgb_integer_pixels(data)
+    # 根据方向校正后的尺寸决定是否缩图，小图直接转换为标准图像
+    decoded = decode_integer_pixels(data)
+    pixels = decoded.pixels
     height, width = pixels.shape[:2]
     target_width, target_height = _preview_size(width, height, max_width, max_height)
     if (target_width, target_height) == (width, height):
-        return (
-            _integer_to_float32_rgb(pixels, alpha, color_max, alpha_max),
-            (width, height),
-            bit_depth,
-        )
+        return decoded.to_float32_srgb(), (width, height), decoded.bit_depth
 
     target_size = (target_width, target_height)
     resized = np.empty((target_height, target_width, 3), dtype=np.float32)
 
-    # 无透明通道的 8 位图像使用 Pillow 查表直转 F 模式，省去额外的单通道 NumPy float32 数组
-    if alpha is None and pixels.dtype == np.uint8 and color_max == 255:
+    # 无透明通道的 8 位图像可直接查表，灰度图只需缩放一次
+    if decoded.alpha is None and pixels.dtype == np.uint8 and decoded.color_max == 255:
         if pixels.ndim == 2:
-            plane = _resize_uint8_channel(pixels, target_size)
-            resized[...] = plane[..., None]
+            gray = _resize_uint8_channel(pixels, target_size)
+            resized[...] = gray[..., None]
         else:
             for channel_index in range(3):
                 resized[..., channel_index] = _resize_uint8_channel(
                     pixels[..., channel_index], target_size
                 )
     else:
-        # 含透明通道或高位深图像逐通道归一化并合成白底，同样避免全分辨率三通道浮点数组
+        # 高位深或带透明通道的图像按各自的有效上限归一化
+        # 有透明通道时预先计算各颜色通道共用的不透明度和白底贡献
         opacity = (
-            np.divide(alpha, np.float32(alpha_max), dtype=np.float32)
-            if alpha is not None
+            np.divide(decoded.alpha, np.float32(decoded.alpha_max), dtype=np.float32)
+            if decoded.alpha is not None
             else None
         )
-        white_contrib = (
+        background_weight = (
             np.subtract(np.float32(1.0), opacity) if opacity is not None else None
         )
 
-        def _scale_plane(plane: np.ndarray) -> np.ndarray:
-            channel_f32 = np.divide(plane, np.float32(color_max), dtype=np.float32)
-            if opacity is not None and white_contrib is not None:
-                np.multiply(channel_f32, opacity, out=channel_f32)
-                np.add(channel_f32, white_contrib, out=channel_f32)
-            return _resize_float32_channel(channel_f32, target_size)
+        def _resize_channel(channel: np.ndarray) -> np.ndarray:
+            """按有效上限归一化单通道，合成白底后缩放"""
+            normalized = np.divide(
+                channel, np.float32(decoded.color_max), dtype=np.float32
+            )
+            # 在原始尺寸下合成白底，避免透明像素的颜色渗入缩放后的边缘
+            if opacity is not None and background_weight is not None:
+                np.multiply(normalized, opacity, out=normalized)
+                np.add(normalized, background_weight, out=normalized)
+            return _resize_float32_channel(normalized, target_size)
 
         if pixels.ndim == 2:
-            scaled = _scale_plane(pixels)
-            resized[...] = scaled[..., None]
+            gray = _resize_channel(pixels)
+            resized[...] = gray[..., None]
         else:
             for channel_index in range(3):
-                resized[..., channel_index] = _scale_plane(pixels[..., channel_index])
+                resized[..., channel_index] = _resize_channel(
+                    pixels[..., channel_index]
+                )
 
     # 先检查重采样结果的有限性，再将 LANCZOS 边缘过冲裁剪到标准范围
     validate_rgb_array(resized)
     np.clip(resized, 0.0, 1.0, out=resized)
-    return resized, (width, height), bit_depth
+    return resized, (width, height), decoded.bit_depth

@@ -7,8 +7,11 @@ from ..metrics.brightness import BrightnessMetrics
 from ..metrics.contrast import ContrastMetrics
 from ._quantize import quantize_in_bounds
 
+# 自动对比度建议的步长
 _CONTRAST_STEP = 0.05
+# 对比度参数每增加一个单位，通道缩放倍率的增量
 _CONTRAST_SCALE = 0.5
+# 灰度直方图的等宽区间数
 _HISTOGRAM_BINS = 256
 
 
@@ -102,14 +105,14 @@ def _estimate_additional_clipping_ratio(
 
     factor = 1.0 + _CONTRAST_SCALE * contrast
     # 0.5 + factor * (x - 0.5) 落至 <= 0 或 >= 1 的临界灰度
-    dark_cut = 0.5 * (1.0 - 1.0 / factor)
-    bright_cut = 0.5 * (1.0 + 1.0 / factor)
+    shadow_threshold = 0.5 * (1.0 - 1.0 / factor)
+    highlight_threshold = 0.5 * (1.0 + 1.0 / factor)
 
-    # 排除原本就处于端点桶 0 和 255 的像素，只统计内部桶新增越界比例
+    # 跳过两个端点区间，用其余区间的中心值代表区间内的像素
     clipped = 0
     for index in range(1, _HISTOGRAM_BINS - 1):
         center = (index + 0.5) / _HISTOGRAM_BINS
-        if center <= dark_cut or center >= bright_cut:
+        if center <= shadow_threshold or center >= highlight_threshold:
             clipped += histogram[index]
     return clipped / total
 
@@ -122,9 +125,10 @@ def suggest_contrast(
     """结合全局对比度与亮度分布指标生成量化的对比度建议
 
     综合灰度标准差与 P95-P5 跨度相对目标值的比例，映射为以 0.5 为支点的线性对比度参数。
-    纯色、近乎无跨度或死区内图像保持中性值 0.0；正向增强对比度前结合亮度分位数与
-    256 桶灰度直方图检查暗部和高光余量，避免将极暗、极亮或高对比场景推入大面积裁剪。
+    灰度跨度过小或建议落在死区内时，保持中性值 0.0。
+    增强对比度前用 P5 和 P95 判断灰度分布相对中灰的位置，再用 256 桶灰度直方图估算新增裁剪比例。
     """
+    # 校验同一幅图像的对比度、亮度指标和建议配置
     if not isinstance(contrast_metrics, ContrastMetrics):
         raise TypeError("contrast_metrics 必须是 ContrastMetrics")
     contrast_metrics = ContrastMetrics.model_validate(contrast_metrics.model_dump())
@@ -142,44 +146,42 @@ def suggest_contrast(
             raise TypeError("config 必须是 ContrastSuggestionConfig 或 None")
         config = ContrastSuggestionConfig.model_validate(config.model_dump())
 
+    # 灰度分布过于集中时保持中性值，避免放大微小变化
     std = contrast_metrics.luma_std
     span = contrast_metrics.luma_percentile_span
     if span <= config.minimum_luma_percentile_span or std <= 0.0:
-        return ContrastSuggestion(
-            contrast=0.0, luma_std=std, luma_percentile_span=span
-        )
+        return ContrastSuggestion(contrast=0.0, luma_std=std, luma_percentile_span=span)
 
-    # 将目标缩放倍率反推为 adjust_contrast 的参数：factor = 1 + 0.5 * contrast
+    # 分别按灰度标准差和分位数跨度估算所需倍率，取平均值作为目标倍率
+    # 根据 adjust_contrast 的映射 factor = 1 + 0.5 * contrast 反推对比度
     target_scale = 0.5 * (
         (config.target_luma_std / std) + (config.target_percentile_span / span)
     )
-    raw = 2.0 * (target_scale - 1.0)
-    if abs(raw) <= config.deadband:
-        return ContrastSuggestion(
-            contrast=0.0, luma_std=std, luma_percentile_span=span
-        )
+    raw_contrast = 2.0 * (target_scale - 1.0)
+    if abs(raw_contrast) <= config.deadband:
+        return ContrastSuggestion(contrast=0.0, luma_std=std, luma_percentile_span=span)
 
-    quantized = quantize_in_bounds(raw, _CONTRAST_STEP, config.contrast_bounds)
+    contrast = quantize_in_bounds(raw_contrast, _CONTRAST_STEP, config.contrast_bounds)
 
-    # 正向增强围绕 0.5 展开：整体偏暗（P95<=0.5）或偏亮（P5>=0.5）时禁止正向拉伸，
-    # 其余情形沿 0.05 步进回调，直到直方图估算的新增裁剪占比不超过上限
-    if quantized > 0.0:
+    # P95 <= 0.5 或 P5 >= 0.5 时保持中性值，避免正向拉伸使画面进一步偏暗或偏亮
+    # 其余正向建议按 0.05 逐档降低，直至预计新增裁剪占比符合上限
+    if contrast > 0.0:
         if brightness_metrics.luma_p95 <= 0.5 or brightness_metrics.luma_p5 >= 0.5:
-            quantized = 0.0
+            contrast = 0.0
         else:
-            step_count = round(quantized / _CONTRAST_STEP)
+            step_count = round(contrast / _CONTRAST_STEP)
             while step_count > 0:
                 candidate = round(step_count * _CONTRAST_STEP, 2)
-                added = _estimate_additional_clipping_ratio(
+                clipping_ratio = _estimate_additional_clipping_ratio(
                     brightness_metrics.luma_histogram, candidate
                 )
-                if added <= config.max_additional_clipping_ratio:
-                    quantized = candidate
+                if clipping_ratio <= config.max_additional_clipping_ratio:
+                    contrast = candidate
                     break
                 step_count -= 1
             else:
-                quantized = 0.0
+                contrast = 0.0
 
     return ContrastSuggestion(
-        contrast=quantized, luma_std=std, luma_percentile_span=span
+        contrast=contrast, luma_std=std, luma_percentile_span=span
     )

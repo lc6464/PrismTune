@@ -3,6 +3,7 @@
 import warnings
 from contextlib import closing
 from io import BytesIO
+from typing import NamedTuple
 
 import imagecodecs
 import numpy as np
@@ -120,7 +121,7 @@ def _unpremultiply_alpha(pixels: np.ndarray, bit_depth: int) -> np.ndarray:
     return result
 
 
-def _decode_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None]:
+def _decode_source_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None]:
     """读取方向校正后的整数像素、原始位深和嵌入的 ICC Profile"""
     # libheif 在解码时应用主图的容器变换，保留 10/12 位样本的原始数值
     if pillow_heif.is_supported(data):
@@ -200,10 +201,47 @@ def _convert_to_working_srgb(
         raise ImageDecodeError("无法按嵌入的 ICC Profile 将图像转换为 sRGB") from error
 
 
-def _prepare_srgb_integer_pixels(
-    data: bytes,
-) -> tuple[np.ndarray, np.ndarray | None, int, int, int]:
-    """校验并解码静态图像为 sRGB 整数像素、可选透明通道、有效上限与原始位深"""
+class DecodedPixels(NamedTuple):
+    """方向校正和色彩转换后的整数像素及归一化所需的取值上限"""
+
+    pixels: np.ndarray
+    """二维灰度数组或三通道 sRGB 编码数组"""
+    alpha: np.ndarray | None
+    """与颜色通道分离的透明度数组"""
+    color_max: int
+    """色彩转换后的颜色通道上限"""
+    alpha_max: int
+    """解码后的透明通道上限"""
+    bit_depth: int
+    """原图每通道位深"""
+
+    def to_float32_srgb(self) -> np.ndarray:
+        """将整数像素归一化为 float32 sRGB 图像，透明区域合成到白底"""
+        pixels = self.pixels
+        # 灰度图通过广播共享三个通道的输入，归一化时再分配输出数组
+        if pixels.ndim == 2:
+            pixels = np.broadcast_to(pixels[..., None], (*pixels.shape, 3))
+
+        # 按颜色通道的实际取值范围归一化，输出连续的 sRGB 数组
+        rgb = np.divide(pixels, np.float32(self.color_max), dtype=np.float32, order="C")
+        if self.alpha is not None:
+            # 复用透明度缓冲区计算白底贡献，完全不透明的像素保留原值
+            opacity = np.divide(
+                self.alpha, np.float32(self.alpha_max), dtype=np.float32
+            )
+            rgb *= opacity[..., None]
+            np.subtract(1, opacity, out=opacity)
+            rgb += opacity[..., None]
+        return rgb
+
+
+def decode_integer_pixels(data: bytes) -> DecodedPixels:
+    """解码静态图像，返回方向校正和色彩转换后的整数像素及原始位深
+
+    颜色与透明度分开保存，供预览逐通道缩放或按原始尺寸转换为浮点图像。
+    文件损坏或不符合导入要求时抛出 ImageDecodeError。
+    """
+    # 在读取文件头和分配像素数组前检查输入数据
     if not isinstance(data, bytes):
         raise TypeError("data 必须是 bytes")
     if not data:
@@ -217,9 +255,12 @@ def _prepare_srgb_integer_pixels(
         # 将 Pillow 的超大图像警告作为解码错误处理
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            pixels, bit_depth, profile = _decode_pixels(data)
+            pixels, bit_depth, profile = _decode_source_pixels(data)
+
             # 低位深 PNG 和调色板由解码器展开到 8 位，HEIF 的有效位数可能小于 16
-            maximum = 255 if pixels.dtype == np.uint8 else (1 << bit_depth) - 1
+            sample_max = 255 if pixels.dtype == np.uint8 else (1 << bit_depth) - 1
+
+            # 分离灰度或 RGB 图像的透明通道，将单通道灰度统一为二维数组
             alpha = None
             if pixels.ndim == 3 and pixels.shape[2] in (2, 4):
                 alpha = pixels[..., -1]
@@ -227,37 +268,25 @@ def _prepare_srgb_integer_pixels(
             if pixels.ndim == 3 and pixels.shape[2] == 1:
                 pixels = pixels[..., 0]
 
-            color_max = maximum
+            # ICC 转换只处理颜色通道，透明度仍按解码时的上限归一化
+            color_max = sample_max
             if profile is not None:
-                pixels = _convert_to_working_srgb(pixels, profile, maximum)
+                pixels = _convert_to_working_srgb(pixels, profile, sample_max)
                 color_max = np.iinfo(pixels.dtype).max
-            return pixels, alpha, color_max, maximum, bit_depth
+
+            return DecodedPixels(
+                pixels=pixels,
+                alpha=alpha,
+                color_max=color_max,
+                alpha_max=sample_max,
+                bit_depth=bit_depth,
+            )
     except ImageDecodeError:
         raise
     except (Image.DecompressionBombWarning, Image.DecompressionBombError) as error:
         raise ImageDecodeError("图像像素数超过解码安全上限") from error
     except (OSError, SyntaxError, ValueError, EOFError, RuntimeError) as error:
         raise ImageDecodeError("无法解码图像数据") from error
-
-
-def _integer_to_float32_rgb(
-    pixels: np.ndarray,
-    alpha: np.ndarray | None,
-    color_max: int,
-    alpha_max: int,
-) -> np.ndarray:
-    """将 sRGB 整数像素与可选透明通道归一化为 float32 RGB 数组"""
-    if pixels.ndim == 2:
-        pixels = np.broadcast_to(pixels[..., None], (*pixels.shape, 3))
-
-    rgb = np.divide(pixels, np.float32(color_max), dtype=np.float32, order="C")
-    if alpha is not None:
-        # 复用透明度缓冲区计算白底贡献，完全不透明的像素保留原值
-        opacity = np.divide(alpha, np.float32(alpha_max), dtype=np.float32)
-        rgb *= opacity[..., None]
-        np.subtract(1, opacity, out=opacity)
-        rgb += opacity[..., None]
-    return rgb
 
 
 def decode_image(data: bytes) -> tuple[np.ndarray, int]:
@@ -267,8 +296,8 @@ def decode_image(data: bytes) -> tuple[np.ndarray, int]:
     方向校正后的像素按有效位深归一化为范围 [0, 1] 的 (H, W, 3) float32 数组。
     文件损坏或不符合导入要求时抛出 ImageDecodeError。
     """
-    pixels, alpha, color_max, alpha_max, bit_depth = _prepare_srgb_integer_pixels(data)
-    return _integer_to_float32_rgb(pixels, alpha, color_max, alpha_max), bit_depth
+    decoded = decode_integer_pixels(data)
+    return decoded.to_float32_srgb(), decoded.bit_depth
 
 
 def _validate_quality(quality: object) -> int:

@@ -15,14 +15,10 @@ from ..metrics import (
     compute_noise_metrics,
     compute_sharpness_metrics,
 )
-from ..pipeline import _apply_pipeline_stages
+from ..pipeline import apply_adjustments_in_place
 from ..preview import prepare_preview_source
 from .contrast import ContrastSuggestion, ContrastSuggestionConfig, suggest_contrast
-from .denoising import (
-    DenoisingSuggestion,
-    DenoisingSuggestionConfig,
-    suggest_denoising,
-)
+from .denoising import DenoisingSuggestion, DenoisingSuggestionConfig, suggest_denoising
 from .sharpening import (
     SharpeningSuggestion,
     SharpeningSuggestionConfig,
@@ -69,7 +65,7 @@ class SuggestionPipelineConfig(BaseModel):
         default_factory=SharpeningSuggestionConfig,
         description="锐化建议配置",
     )
-    # 任一 RGB 通道新增越界即计入对应裁剪像素，天然覆盖单通道溢出
+    # 任一 RGB 通道新增越界即计入对应裁剪像素
     max_added_highlight_clipping_ratio: float = Field(
         default=0.02,
         ge=0.0,
@@ -99,7 +95,9 @@ class SuggestionPipelineResult(BaseModel):
         allow_inf_nan=False,
     )
 
-    parameters: ImageParameters = Field(description="通过组合安全性校验后的最终建议参数")
+    parameters: ImageParameters = Field(
+        description="通过组合安全性校验后的最终建议参数"
+    )
     denoising: DenoisingSuggestion = Field(description="降噪阶段的初始建议诊断")
     tone: ToneSuggestion = Field(description="曝光与 Gamma 阶段的初始建议诊断")
     contrast: ContrastSuggestion = Field(description="对比度阶段的初始建议诊断")
@@ -114,7 +112,8 @@ def _measure_clipping_ratios(
     source: np.ndarray, unclipped: np.ndarray
 ) -> tuple[float, float]:
     """统计排除源图已有端点后，任一 RGB 通道新增高光与暗部裁剪的像素占比"""
-    # 源图已校验位于 [0, 1]，严格比较 < 1.0 和 > 0.0 才排除原有纯白与纯黑端点
+    # 分别排除源图中已达到对应端点的通道，只统计调节后高于 1 或低于 0 的通道
+    # 任一通道新增越界即计入该像素，高光与暗部分别计数
     new_high = (unclipped > 1.0) & (source < 1.0)
     new_low = (unclipped < 0.0) & (source > 0.0)
     added_highlight = float(np.mean(np.any(new_high, axis=-1)))
@@ -147,7 +146,7 @@ def _step_toward_neutral_tone(
     """将曝光与 Gamma 按量化步进向中性值（0.0, 1.0）收缩
 
     常规步进：曝光每次收缩 0.05 EV，Gamma 每次收缩当前偏离量的 25%（至少 0.05）。
-    粗步进用于大尺寸预览终检兜底，每次收缩约 50% 偏离量，限制最终复核渲染次数。
+    粗步进用于预览尺寸下的复核，每次收缩约 50% 偏离量，限制最终复核渲染次数。
     """
     if exposure == 0.0:
         next_exposure = 0.0
@@ -162,9 +161,7 @@ def _step_toward_neutral_tone(
             else round(exposure - math.copysign(step, exposure), 2)
         )
     elif abs(exposure) >= _PARAMETER_STEP:
-        next_exposure = round(
-            exposure - math.copysign(_PARAMETER_STEP, exposure), 2
-        )
+        next_exposure = round(exposure - math.copysign(_PARAMETER_STEP, exposure), 2)
     else:
         next_exposure = 0.0
 
@@ -214,7 +211,7 @@ def _guard_at_analysis_scale(
     # 缓存对比度后的未裁剪中间图，避免回退锐化时重复执行降噪、曝光、Gamma 与对比度
     after_contrast = after_tone.copy()
     if contrast != 0.0:
-        after_contrast = _apply_pipeline_stages(
+        after_contrast = apply_adjustments_in_place(
             after_contrast, ImageParameters(contrast=contrast)
         )
 
@@ -222,7 +219,7 @@ def _guard_at_analysis_scale(
         base: np.ndarray, sharpening_value: float
     ) -> tuple[float, float]:
         np.copyto(work_buffer, base)
-        result = _apply_pipeline_stages(
+        result = apply_adjustments_in_place(
             work_buffer, ImageParameters(sharpening=sharpening_value)
         )
         validate_rgb_array(result)
@@ -239,7 +236,7 @@ def _guard_at_analysis_scale(
         reduced_clipping = False
         while sharpening > 0.0:
             np.copyto(work_buffer, after_contrast)
-            post_sharpening = _apply_pipeline_stages(
+            post_sharpening = apply_adjustments_in_place(
                 work_buffer, ImageParameters(sharpening=sharpening)
             )
             validate_rgb_array(post_sharpening)
@@ -270,13 +267,12 @@ def _guard_at_analysis_scale(
         ratios = evaluate_from_base(after_contrast, sharpening)
 
     # 锐化退至 0 后若仍存在新增裁剪，再依次回调正向对比度与色调
-
     if not _within_clipping_limits(ratios, config) and contrast > 0.0:
         while contrast > 0.0 and not _within_clipping_limits(ratios, config):
             contrast = _step_down_strength(contrast)
             np.copyto(after_contrast, after_tone)
             if contrast != 0.0:
-                after_contrast = _apply_pipeline_stages(
+                after_contrast = apply_adjustments_in_place(
                     after_contrast, ImageParameters(contrast=contrast)
                 )
             ratios = evaluate_from_base(after_contrast, sharpening)
@@ -290,7 +286,7 @@ def _guard_at_analysis_scale(
         ):
             exposure, gamma = _step_toward_neutral_tone(exposure, gamma)
             np.copyto(work_buffer, denoised)
-            result = _apply_pipeline_stages(
+            result = apply_adjustments_in_place(
                 work_buffer,
                 ImageParameters(
                     exposure=exposure,
@@ -320,8 +316,8 @@ def _guard_at_preview_scale(
 ) -> tuple[ImageParameters, list[str]]:
     """在原始预览分辨率做最终锐化增益与裁剪复核，捕获分析缩图漏检的细小异常
 
-    仅保留最多一份降噪底图（未启用降噪时直接读取只读源图）与一份复用工作图，
-    且超限时采用粗步进保守回退，控制小内存服务器的峰值占用与最坏耗时。
+    启用降噪时只生成一份降噪底图，关闭时直接读取预览源图。
+    各次复核共用一份工作图，超限时采用较大的回退步长，减少预览尺寸下的渲染次数。
     """
     adjustments: list[str] = []
     if parameters == ImageParameters():
@@ -335,7 +331,7 @@ def _guard_at_preview_scale(
 
     # 降噪不参与回退，在预览尺度最多执行一次
     if denoising > 0.0:
-        denoised_preview = _apply_pipeline_stages(
+        denoised_preview = apply_adjustments_in_place(
             preview_source.copy(), ImageParameters(denoising=denoising)
         )
     else:
@@ -350,7 +346,7 @@ def _guard_at_preview_scale(
         sharpening_value: float,
     ) -> tuple[float, float]:
         np.copyto(work_buffer, denoised_preview)
-        result = _apply_pipeline_stages(
+        result = apply_adjustments_in_place(
             work_buffer,
             ImageParameters(
                 exposure=exposure_value,
@@ -366,7 +362,7 @@ def _guard_at_preview_scale(
     ratios: tuple[float, float] | None = None
     if sharpening > 0.0:
         np.copyto(work_buffer, denoised_preview)
-        pre_sharpening = _apply_pipeline_stages(
+        pre_sharpening = apply_adjustments_in_place(
             work_buffer,
             ImageParameters(exposure=exposure, gamma=gamma, contrast=contrast),
         )
@@ -378,7 +374,7 @@ def _guard_at_preview_scale(
         reduced_clipping = False
         while sharpening > 0.0:
             np.copyto(work_buffer, denoised_preview)
-            post_sharpening = _apply_pipeline_stages(
+            post_sharpening = apply_adjustments_in_place(
                 work_buffer,
                 ImageParameters(
                     exposure=exposure,
@@ -449,11 +445,11 @@ def suggest_parameters(
 ) -> SuggestionPipelineResult:
     """基于不可变预览源图按固定顺序生成确定性增强参数建议
 
-    执行顺序对齐项目规划：降噪建议 -> 曝光与 Gamma 建议 -> 对比度建议 -> 锐化建议 -> 组合安全性校验。
-    噪声与清晰度受图像尺度影响，优先复用调用方已计算的预览分辨率 original_metrics；
-    候选搜索与初检在最长边不超过 analysis_max_size（默认 512）的分析副本上完成，
-    最后在原始预览尺度执行最终锐化增益与裁剪复核，防止缩图漏检细小高光或高频纹理异常。
-    不修改调用方传入的 preview_source，相同输入与配置始终返回完全一致的建议结果。
+    依次生成降噪、曝光与 Gamma、对比度和锐化建议，再对组合结果进行安全性校验。
+    preview_source 始终只读，相同的输入和配置可重复生成相同的建议。
+    original_metrics 应来自同一份预览源图，优先复用其中受图像尺度影响的噪声与清晰度指标。
+    候选搜索与初检使用分析副本，最长边由 analysis_max_size 限制，默认为 512 像素。
+    缩图可能掩盖细小高光或高频纹理，因此缩图后还需在原预览尺寸下复核新增裁剪比例和锐化增益。
     """
     # 标量与配置模型优先校验，覆盖通过 model_copy 修改的非法字段
     if config is None:
@@ -493,7 +489,7 @@ def suggest_parameters(
 
     # 在分析副本上只执行一次降噪，供后续色调搜索与分析尺度安全回退共用
     if denoising.denoising > 0.0:
-        denoised = _apply_pipeline_stages(
+        denoised = apply_adjustments_in_place(
             analysis_source.copy(), ImageParameters(denoising=denoising.denoising)
         )
     else:
@@ -502,10 +498,11 @@ def suggest_parameters(
     tone = suggest_exposure_gamma(denoised, config.tone)
 
     # 在分析副本上应用前序建议，使对比度评价反映曝光与 Gamma 调节后的亮度分布
-    after_tone = _apply_pipeline_stages(
+    after_tone = apply_adjustments_in_place(
         denoised.copy(),
         ImageParameters(exposure=tone.exposure, gamma=tone.gamma),
     )
+    # 亮度和对比度指标使用裁剪后的副本，保留原始越界值供组合校验
     tone_clipped = np.clip(after_tone, 0.0, 1.0)
     luma_after_tone = srgb_to_luma(tone_clipped, validate=False)
     del tone_clipped
@@ -516,8 +513,10 @@ def suggest_parameters(
         contrast_after_tone, brightness_after_tone, config.contrast
     )
 
+    # 以原始预览的清晰度与噪声估计锐化强度，避免缩图改变细节尺度
     sharpening = suggest_sharpening(base_sharpness, base_noise, config.sharpening)
 
+    # 组合各阶段的初始建议，再按新增裁剪和锐化增益回退参数
     candidate = ImageParameters(
         exposure=tone.exposure,
         gamma=tone.gamma,

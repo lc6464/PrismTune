@@ -1,4 +1,4 @@
-"""基于清晰度与噪声耦合约束的全局锐化建议"""
+"""根据清晰度和噪声估计生成全局锐化建议"""
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -7,10 +7,11 @@ from ..metrics.noise import NoiseMetrics
 from ..metrics.sharpness import SharpnessMetrics
 from ._quantize import quantize_in_bounds
 
+# 自动锐化建议的强度步长
 _SHARPENING_STEP = 0.05
-# 纯色或几乎无结构的平坦图像不存在可锐化边缘，低于该双阈值时跳过自动锐化
-_MIN_FLAT_GRADIENT_THRESHOLD = 1e-4
-_MIN_FLAT_LAPLACIAN_THRESHOLD = 1e-6
+# 判定图像近乎平坦时允许的最大平均梯度幅值和 Laplacian 方差
+_FLAT_MAX_MEAN_GRADIENT = 1e-4
+_FLAT_MAX_LAPLACIAN_VARIANCE = 1e-6
 
 
 class SharpeningSuggestionConfig(BaseModel):
@@ -68,9 +69,7 @@ class SharpeningSuggestionConfig(BaseModel):
         ImageParameters(sharpening=self.max_sharpening)
         ImageParameters(sharpening=self.max_sharpening_when_unreliable_noise)
         if self.high_gradient_threshold <= self.low_gradient_threshold:
-            raise ValueError(
-                "high_gradient_threshold 必须大于 low_gradient_threshold"
-            )
+            raise ValueError("high_gradient_threshold 必须大于 low_gradient_threshold")
         if (
             self.high_laplacian_variance_threshold
             <= self.low_laplacian_variance_threshold
@@ -91,15 +90,9 @@ class SharpeningSuggestion(BaseModel):
         allow_inf_nan=False,
     )
 
-    sharpening: float = Field(
-        ge=0.0, le=1.0, description="建议锐化强度，按 0.05 量化"
-    )
-    luma_gradient_magnitude_mean: float = Field(
-        ge=0.0, description="输入平均梯度幅值"
-    )
-    luma_laplacian_variance: float = Field(
-        ge=0.0, description="输入 Laplacian 方差"
-    )
+    sharpening: float = Field(ge=0.0, le=1.0, description="建议锐化强度，按 0.05 量化")
+    luma_gradient_magnitude_mean: float = Field(ge=0.0, description="输入平均梯度幅值")
+    luma_laplacian_variance: float = Field(ge=0.0, description="输入 Laplacian 方差")
     noise_damping_factor: float = Field(
         ge=0.0,
         le=1.0,
@@ -120,10 +113,11 @@ def suggest_sharpening(
 ) -> SharpeningSuggestion:
     """结合梯度均值、Laplacian 方差与可选噪声指标生成量化的全局锐化建议
 
-    同时参考平均梯度幅值与 Laplacian 方差判断画面柔和程度，避免单阶跃模糊场景下
-    仅凭平均梯度误判清晰度。传入可靠的高噪声指标时按比例抑制锐化，避免放大噪声；
-    噪声估计不可靠时将锐化限制在更保守的上限内。
+    结合平均梯度幅值与 Laplacian 方差判断画面柔和程度，减少单阶跃边缘模糊时的误判。
+    提供可靠的噪声估计时，随噪声标准差增大按比例减弱锐化，避免放大噪声。
+    估计不可靠时限制锐化上限，省略噪声指标时仅依据清晰度计算强度。
     """
+    # 校验清晰度指标、可选的噪声指标和锐化建议配置
     if not isinstance(sharpness, SharpnessMetrics):
         raise TypeError("sharpness 必须是 SharpnessMetrics")
     sharpness = SharpnessMetrics.model_validate(sharpness.model_dump())
@@ -140,56 +134,60 @@ def suggest_sharpening(
             raise TypeError("config 必须是 SharpeningSuggestionConfig 或 None")
         config = SharpeningSuggestionConfig.model_validate(config.model_dump())
 
-    grad = sharpness.luma_gradient_magnitude_mean
-    lap_var = sharpness.luma_laplacian_variance
-    # 纯色或近似无结构的平坦图像不存在有效边缘，不建议无意义锐化
+    mean_gradient = sharpness.luma_gradient_magnitude_mean
+    laplacian_variance = sharpness.luma_laplacian_variance
+
+    # 近乎平坦的图像缺少可增强的边缘，保持锐化关闭
     if (
-        grad <= _MIN_FLAT_GRADIENT_THRESHOLD
-        and lap_var <= _MIN_FLAT_LAPLACIAN_THRESHOLD
+        mean_gradient <= _FLAT_MAX_MEAN_GRADIENT
+        and laplacian_variance <= _FLAT_MAX_LAPLACIAN_VARIANCE
     ):
         return SharpeningSuggestion(
             sharpening=0.0,
-            luma_gradient_magnitude_mean=grad,
-            luma_laplacian_variance=lap_var,
+            luma_gradient_magnitude_mean=mean_gradient,
+            luma_laplacian_variance=laplacian_variance,
             noise_damping_factor=1.0,
         )
 
+    # 两项指标均达到清晰阈值时保持原有细节
     if (
-        grad >= config.high_gradient_threshold
-        and lap_var >= config.high_laplacian_variance_threshold
+        mean_gradient >= config.high_gradient_threshold
+        and laplacian_variance >= config.high_laplacian_variance_threshold
     ):
         return SharpeningSuggestion(
             sharpening=0.0,
-            luma_gradient_magnitude_mean=grad,
-            luma_laplacian_variance=lap_var,
+            luma_gradient_magnitude_mean=mean_gradient,
+            luma_laplacian_variance=laplacian_variance,
             noise_damping_factor=1.0,
         )
 
-    grad_softness = min(
+    # 将两项指标分别映射到 [0, 1]，数值越大表示画面越柔和
+    # 两项等权决定基础锐化强度
+    gradient_softness = min(
         1.0,
         max(
             0.0,
-            (config.high_gradient_threshold - grad)
+            (config.high_gradient_threshold - mean_gradient)
             / (config.high_gradient_threshold - config.low_gradient_threshold),
         ),
     )
-    lap_softness = min(
+    laplacian_softness = min(
         1.0,
         max(
             0.0,
-            (config.high_laplacian_variance_threshold - lap_var)
+            (config.high_laplacian_variance_threshold - laplacian_variance)
             / (
                 config.high_laplacian_variance_threshold
                 - config.low_laplacian_variance_threshold
             ),
         ),
     )
-    softness = 0.5 * (grad_softness + lap_softness)
-    base_amount = softness * config.max_sharpening
+    softness = 0.5 * (gradient_softness + laplacian_softness)
+    strength = softness * config.max_sharpening
 
-    # 按噪声可靠性与强度对锐化幅度施加耦合约束
+    # 估计可靠时随噪声增强逐步减弱锐化，估计不可用时限制锐化上限
     damping = 1.0
-    ceiling = config.max_sharpening
+    strength_limit = config.max_sharpening
     if noise is not None:
         if noise.is_reliable and noise.estimated_luma_noise_std is not None:
             damping = max(
@@ -197,14 +195,16 @@ def suggest_sharpening(
                 1.0
                 - (noise.estimated_luma_noise_std / config.noise_suppression_threshold),
             )
-            base_amount *= damping
+            strength *= damping
         else:
-            ceiling = min(ceiling, config.max_sharpening_when_unreliable_noise)
+            strength_limit = min(
+                strength_limit, config.max_sharpening_when_unreliable_noise
+            )
 
-    quantized = quantize_in_bounds(base_amount, _SHARPENING_STEP, (0.0, ceiling))
+    sharpening = quantize_in_bounds(strength, _SHARPENING_STEP, (0.0, strength_limit))
     return SharpeningSuggestion(
-        sharpening=quantized,
-        luma_gradient_magnitude_mean=grad,
-        luma_laplacian_variance=lap_var,
+        sharpening=sharpening,
+        luma_gradient_magnitude_mean=mean_gradient,
+        luma_laplacian_variance=laplacian_variance,
         noise_damping_factor=damping,
     )

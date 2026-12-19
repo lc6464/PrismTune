@@ -89,27 +89,27 @@ def _laplacian_interior(luma: np.ndarray) -> np.ndarray:
     )
 
 
-def _estimate_sigma_and_tail_ratio(samples: np.ndarray) -> tuple[float, float]:
-    """在独占的 float64 样本缓冲上原地计算噪声标准差与残差尾部比例"""
-    # 合并 MAD 估计与尾部检验：单次转换 float64、单次中位数，并原地计算绝对偏差
-    # AMD Ryzen 7 7735H（WSL2）1280x852 预览下，可显著降低耗时与峰值内存分配
-    samples64 = samples.astype(np.float64, copy=True)
-    median = float(np.median(samples64))
-    np.subtract(samples64, median, out=samples64)
-    np.abs(samples64, out=samples64)
-    mad = float(np.median(samples64))
+def _estimate_noise_std_and_tail_ratio(samples: np.ndarray) -> tuple[float, float]:
+    """从平坦区域的 Laplacian 残差估计灰度噪声标准差和尾部样本比例"""
+    # 将残差复制到独立的 float64 数组，计算残差中位数后原地转为绝对偏差
+    # MAD 和尾部检验共用这组偏差，省去重复的类型转换和中位数计算
+    residuals = samples.astype(np.float64, copy=True)
+    median = float(np.median(residuals))
+    np.subtract(residuals, median, out=residuals)
+    np.abs(residuals, out=residuals)
+    mad = float(np.median(residuals))
 
     # 将 MAD 换算为残差标准差，再按 Laplacian 噪声增益还原灰度噪声标准差
-    residual_sigma = MAD_TO_GAUSSIAN_SIGMA * mad
-    estimated_sigma = residual_sigma / LAPLACIAN_NOISE_GAIN
+    residual_std = MAD_TO_GAUSSIAN_SIGMA * mad
+    noise_std = residual_std / LAPLACIAN_NOISE_GAIN
 
     # 确定尾部阈值，以数值容差作为阈值下限并统计超限样本比例
-    threshold = max(
-        ROBUST_TAIL_SIGMA * residual_sigma,
+    tail_threshold = max(
+        ROBUST_TAIL_SIGMA * residual_std,
         RESIDUAL_NUMERICAL_TOLERANCE,
     )
-    tail_ratio = float(np.count_nonzero(samples64 > threshold) / samples64.size)
-    return estimated_sigma, tail_ratio
+    tail_ratio = float(np.count_nonzero(residuals > tail_threshold) / residuals.size)
+    return noise_std, tail_ratio
 
 
 def compute_noise_metrics(luma: np.ndarray, *, validate: bool = True) -> NoiseMetrics:
@@ -125,7 +125,7 @@ def compute_noise_metrics(luma: np.ndarray, *, validate: bool = True) -> NoiseMe
         validate_luma_image(luma)
     height, width = luma.shape
 
-    # 检查最小尺寸
+    # 四邻域残差至少需要一个具有完整邻域的中心像素
     if height < 3 or width < 3:
         return NoiseMetrics(
             estimated_luma_noise_std=None,
@@ -133,10 +133,11 @@ def compute_noise_metrics(luma: np.ndarray, *, validate: bool = True) -> NoiseMe
             is_reliable=False,
         )
 
-    # 寻找候选平坦区域并提取残差，提取后立即释放二维中间数组
+    # 寻找候选平坦区域并提取残差
     flat_mask = _flat_mask(luma)
     residual = _laplacian_interior(luma)
     samples = residual[flat_mask]
+    # 布尔索引已复制选中的样本，在分配 float64 数组前释放掩码和残差图
     del flat_mask, residual
 
     # 计算候选区域覆盖比例，以全图像素数为分母
@@ -154,12 +155,13 @@ def compute_noise_metrics(luma: np.ndarray, *, validate: bool = True) -> NoiseMe
             is_reliable=False,
         )
 
-    # 估计噪声标准差，并检查残差尾部样本比例
-    estimated_sigma, tail_ratio = _estimate_sigma_and_tail_ratio(samples)
+    # 估计灰度噪声标准差，用残差尾部比例判断估计是否可靠
+    # 纹理或边缘可能产生大量异常残差，尾部比例超限时仅保留平坦区域占比
+    noise_std, tail_ratio = _estimate_noise_std_and_tail_ratio(samples)
     is_reliable = tail_ratio <= MAX_RESIDUAL_TAIL_RATIO
 
     return NoiseMetrics(
-        estimated_luma_noise_std=estimated_sigma if is_reliable else None,
+        estimated_luma_noise_std=noise_std if is_reliable else None,
         flat_region_ratio=flat_region_ratio,
         is_reliable=is_reliable,
     )

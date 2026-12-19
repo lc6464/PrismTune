@@ -16,9 +16,9 @@ from prismtune.image.suggestions import (
     SuggestionPipelineConfig,
     SuggestionPipelineResult,
     ToneSuggestionConfig,
-    suggest_parameters,
 )
 from prismtune.image.suggestions import pipeline as suggestion_pipeline
+from prismtune.image.suggestions import suggest_parameters
 from prismtune.models.parameters import ImageParameters
 
 
@@ -34,7 +34,9 @@ def _independent_added_clipping(
     source: np.ndarray, unclipped: np.ndarray
 ) -> tuple[float, float]:
     """用独立 NumPy 逻辑统计排除源图端点后的新增高光与暗部裁剪像素占比"""
-    added_highlight = float(np.mean(np.any((unclipped > 1.0) & (source < 1.0), axis=-1)))
+    added_highlight = float(
+        np.mean(np.any((unclipped > 1.0) & (source < 1.0), axis=-1))
+    )
     added_shadow = float(np.mean(np.any((unclipped < 0.0) & (source > 0.0), axis=-1)))
     return added_highlight, added_shadow
 
@@ -59,10 +61,10 @@ class SuggestionPipelineTests(unittest.TestCase):
         dark_res = suggest_parameters(dark, config=config)
         bright_res = suggest_parameters(bright, config=config)
 
-        dark_unclipped = image_pipeline._apply_pipeline_stages(
+        dark_unclipped = image_pipeline.apply_adjustments_in_place(
             dark.copy(), dark_res.parameters
         )
-        bright_unclipped = image_pipeline._apply_pipeline_stages(
+        bright_unclipped = image_pipeline.apply_adjustments_in_place(
             bright.copy(), bright_res.parameters
         )
         dark_hl, dark_sh = _independent_added_clipping(dark, dark_unclipped)
@@ -166,14 +168,12 @@ class SuggestionPipelineTests(unittest.TestCase):
         config = SuggestionPipelineConfig()
         result = suggest_parameters(source, config=config)
 
-        unclipped = image_pipeline._apply_pipeline_stages(
+        unclipped = image_pipeline.apply_adjustments_in_place(
             source.copy(), result.parameters
         )
         added_highlight, added_shadow = _independent_added_clipping(source, unclipped)
 
-        self.assertLessEqual(
-            added_highlight, config.max_added_highlight_clipping_ratio
-        )
+        self.assertLessEqual(added_highlight, config.max_added_highlight_clipping_ratio)
         self.assertLessEqual(added_shadow, config.max_added_shadow_clipping_ratio)
         self.assertTrue(len(result.safety_adjustments) > 0)
 
@@ -220,9 +220,7 @@ class SuggestionPipelineTests(unittest.TestCase):
         config = SuggestionPipelineConfig()
         result = suggest_parameters(source, config=config)
 
-        self.assertIn(
-            "preview_sharpening_edge_gain_reduced", result.safety_adjustments
-        )
+        self.assertIn("preview_sharpening_edge_gain_reduced", result.safety_adjustments)
         self.assertLess(result.parameters.sharpening, result.sharpening.sharpening)
 
         pre_params = result.parameters.model_copy(update={"sharpening": 0.0})
@@ -235,13 +233,11 @@ class SuggestionPipelineTests(unittest.TestCase):
         gain = (post_lap + 1e-4) / (pre_lap + 1e-4)
         self.assertLessEqual(gain, config.max_sharpening_laplacian_gain)
 
-        unclipped = image_pipeline._apply_pipeline_stages(
+        unclipped = image_pipeline.apply_adjustments_in_place(
             source.copy(), result.parameters
         )
         added_highlight, added_shadow = _independent_added_clipping(source, unclipped)
-        self.assertLessEqual(
-            added_highlight, config.max_added_highlight_clipping_ratio
-        )
+        self.assertLessEqual(added_highlight, config.max_added_highlight_clipping_ratio)
         self.assertLessEqual(added_shadow, config.max_added_shadow_clipping_ratio)
 
     def test_clipping_fallback_rechecks_non_monotonic_sharpening_gain(self) -> None:
@@ -251,7 +247,8 @@ class SuggestionPipelineTests(unittest.TestCase):
             r_bg, g_bg, b_bg = 0.15, 0.34, 0.10
             r_dot, b_dot = 0.62, 1.0
             wave = (
-                0.004 * np.sin(np.arange(width, dtype=np.float32) * (2.0 * np.pi / 64.0))
+                0.004
+                * np.sin(np.arange(width, dtype=np.float32) * (2.0 * np.pi / 64.0))
             )[None, :]
             image = np.empty((height, width, 3), dtype=np.float32)
             image[:, :, 0] = r_bg + wave
@@ -294,7 +291,7 @@ class SuggestionPipelineTests(unittest.TestCase):
                 ).luma_laplacian_variance
 
                 # 先验证非单调前置条件：0.50 裁剪超限但增益合格，0.25 裁剪合格但增益超限
-                at_050 = image_pipeline._apply_pipeline_stages(
+                at_050 = image_pipeline.apply_adjustments_in_place(
                     source.copy(), ImageParameters(sharpening=0.50)
                 )
                 hi_050, lo_050 = _independent_added_clipping(source, at_050)
@@ -309,7 +306,7 @@ class SuggestionPipelineTests(unittest.TestCase):
                 )
                 self.assertLessEqual(gain_050, config.max_sharpening_laplacian_gain)
 
-                at_025 = image_pipeline._apply_pipeline_stages(
+                at_025 = image_pipeline.apply_adjustments_in_place(
                     source.copy(), ImageParameters(sharpening=0.25)
                 )
                 hi_025, lo_025 = _independent_added_clipping(source, at_025)
@@ -329,7 +326,7 @@ class SuggestionPipelineTests(unittest.TestCase):
                 self.assertIn(gain_tag, result.safety_adjustments)
                 self.assertLess(result.parameters.sharpening, 0.25)
 
-                unclipped = image_pipeline._apply_pipeline_stages(
+                unclipped = image_pipeline.apply_adjustments_in_place(
                     source.copy(), result.parameters
                 )
                 added_highlight, added_shadow = _independent_added_clipping(
@@ -368,13 +365,11 @@ class SuggestionPipelineTests(unittest.TestCase):
         self.assertIn("tone_clipping_reduced", result.safety_adjustments)
         self.assertLess(result.parameters.exposure, result.tone.exposure)
 
-        unclipped = image_pipeline._apply_pipeline_stages(
+        unclipped = image_pipeline.apply_adjustments_in_place(
             source.copy(), result.parameters
         )
         added_highlight, added_shadow = _independent_added_clipping(source, unclipped)
-        self.assertLessEqual(
-            added_highlight, config.max_added_highlight_clipping_ratio
-        )
+        self.assertLessEqual(added_highlight, config.max_added_highlight_clipping_ratio)
         self.assertLessEqual(added_shadow, config.max_added_shadow_clipping_ratio)
 
     def test_denoising_is_reused_during_safety_fallback(self) -> None:
@@ -406,13 +401,11 @@ class SuggestionPipelineTests(unittest.TestCase):
         self.assertGreater(result.parameters.denoising, 0.0)
         self.assertLessEqual(bilateral.call_count, 2)
 
-        unclipped = image_pipeline._apply_pipeline_stages(
+        unclipped = image_pipeline.apply_adjustments_in_place(
             noisy.copy(), result.parameters
         )
         added_highlight, added_shadow = _independent_added_clipping(noisy, unclipped)
-        self.assertLessEqual(
-            added_highlight, config.max_added_highlight_clipping_ratio
-        )
+        self.assertLessEqual(added_highlight, config.max_added_highlight_clipping_ratio)
         self.assertLessEqual(added_shadow, config.max_added_shadow_clipping_ratio)
 
     def test_determinism_readonly_source_and_original_metrics_reuse(self) -> None:

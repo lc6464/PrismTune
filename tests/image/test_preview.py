@@ -393,7 +393,7 @@ class PreviewEndToEndTests(unittest.TestCase):
                 np.testing.assert_array_equal(actual, expected)
 
     def test_prepare_preview_from_bytes_validates_limits_before_decoding(self) -> None:
-        with patch("prismtune.image.preview._prepare_srgb_integer_pixels") as decode_int:
+        with patch("prismtune.image.preview.decode_integer_pixels") as decode_int:
             for options in ({"max_width": 0}, {"max_height": True}):
                 with self.subTest(options=options):
                     with self.assertRaises((TypeError, ValueError)):

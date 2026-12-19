@@ -17,17 +17,20 @@ from .algorithms import (
 )
 from .core import validate_image, validate_rgb_array
 
-# 降噪和锐化的初始映射，后续根据图像实验校准
+# 降噪和锐化的强度映射采用初始值，后续根据图像实验校准
+# 双边滤波的邻域半径和空间标准差，单位为像素
 _DENOISE_RADIUS = 2
 _DENOISE_SIGMA_SPACE = 2.0
+# 降噪强度按比例映射到颜色标准差，为极小的正强度保留下限
 _DENOISE_SIGMA_COLOR_SCALE = 0.2
 _DENOISE_SIGMA_COLOR_FLOOR = 0.001
+# USM 使用固定的高斯模糊尺度，锐化强度决定细节叠加倍率
 _SHARPEN_SIGMA = 1.0
 _SHARPEN_AMOUNT_SCALE = 2.0
 
 
-def _stage_strengths(parameters: ImageParameters) -> tuple[float, float]:
-    """将公开降噪与锐化强度映射为底层算法参数"""
+def _map_detail_strengths(parameters: ImageParameters) -> tuple[float, float]:
+    """将降噪与锐化强度映射为双边滤波的颜色标准差和 USM 细节倍率"""
     denoise_sigma_color = max(
         _DENOISE_SIGMA_COLOR_FLOOR,
         _DENOISE_SIGMA_COLOR_SCALE * parameters.denoising,
@@ -36,13 +39,28 @@ def _stage_strengths(parameters: ImageParameters) -> tuple[float, float]:
     return denoise_sigma_color, sharpen_amount
 
 
-def _apply_pipeline_stages(
+def apply_adjustments_in_place(
     working_image: np.ndarray,
     parameters: ImageParameters,
 ) -> np.ndarray:
-    """按固定顺序在工作图上原地执行所有已启用的处理阶段，保留中间越界值"""
-    denoise_sigma_color, sharpen_amount = _stage_strengths(parameters)
+    """在工作图上原地应用调节参数，返回裁剪前的结果
 
+    调用方提供已校验的参数和可写的 (H, W, 3) float32 sRGB 编码数组。
+    启用的调节按与 render_image 相同的顺序执行，结果写回 working_image。
+    分阶段处理时允许传入越界中间值，便于建议管线评估最终裁剪比例。
+    """
+    denoise_sigma_color, sharpen_amount = _map_detail_strengths(parameters)
+    return _run_pipeline(working_image, parameters, denoise_sigma_color, sharpen_amount)
+
+
+def _run_pipeline(
+    working_image: np.ndarray,
+    parameters: ImageParameters,
+    denoise_sigma_color: float,
+    sharpen_amount: float,
+) -> np.ndarray:
+    """使用已映射的滤波参数，按固定顺序将各项调节写回工作图"""
+    # 在色调变换放大暗部噪声前执行双边滤波
     if parameters.denoising > 0.0:
         working_image = bilateral_filter(
             working_image,
@@ -53,6 +71,7 @@ def _apply_pipeline_stages(
             validate=False,
         )
 
+    # 先调整曝光，再通过 Gamma 改变中间调
     if parameters.exposure != 0.0:
         working_image = adjust_exposure(
             working_image,
@@ -69,6 +88,7 @@ def _apply_pipeline_stages(
             validate=False,
         )
 
+    # 对比度作用于色调变换后的通道值，保留越界值供后续处理
     if parameters.contrast != 0.0:
         working_image = adjust_contrast(
             working_image,
@@ -77,6 +97,7 @@ def _apply_pipeline_stages(
             validate=False,
         )
 
+    # 从调节后的画面提取细节并锐化
     if parameters.sharpening > 0.0:
         working_image = unsharp_mask(
             working_image,
@@ -96,7 +117,7 @@ def render_image(
     输入为范围 [0, 1] 的 (H, W, 3) float32 sRGB 编码图像。
     validate_input 默认校验源图，关闭时由调用方保证源图符合上述约定。
     每次从源图重新处理，返回独立数组，所有阶段关闭时返回原图副本。
-    降噪强度映射到颜色尺度，锐化强度映射到细节倍率；0 表示关闭。
+    降噪强度映射到颜色尺度，锐化强度映射到细节倍率。两项强度均以 0 表示关闭。
     中间越界值保留至全部调节结束，再校验有限性并统一裁剪。
     """
     # 校验统一参数快照，model_copy 的更新也在此处重新校验
@@ -105,7 +126,7 @@ def render_image(
     parameters = ImageParameters.model_validate(parameters.model_dump())
 
     # 在图像扫描与分配前完成强度映射及各启用阶段的参数校验
-    denoise_sigma_color, sharpen_amount = _stage_strengths(parameters)
+    denoise_sigma_color, sharpen_amount = _map_detail_strengths(parameters)
     if parameters.denoising > 0.0:
         validate_bilateral_parameters(
             _DENOISE_RADIUS, _DENOISE_SIGMA_SPACE, denoise_sigma_color
@@ -118,14 +139,18 @@ def render_image(
         validate_contrast_parameters(parameters.contrast)
     if parameters.sharpening > 0.0:
         validate_unsharp_parameters(_SHARPEN_SIGMA, sharpen_amount)
+
+    # 已校验的预览源图可跳过整图扫描
     if validate_input:
         validate_image(source)
 
     # 原图只读，后续各阶段写回本次渲染独有的工作图
     working_image = source.copy()
-    working_image = _apply_pipeline_stages(working_image, parameters)
+    working_image = _run_pipeline(
+        working_image, parameters, denoise_sigma_color, sharpen_amount
+    )
 
-    # 中间结果允许超出 [0, 1]；先检查有限性和布局，再统一裁剪
+    # 检查最终结果的有限性和布局，再统一裁剪
     validate_rgb_array(working_image)
     np.clip(working_image, 0.0, 1.0, out=working_image)
     return working_image

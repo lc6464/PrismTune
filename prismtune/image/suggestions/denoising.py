@@ -6,6 +6,7 @@ from ...models.parameters import ImageParameters
 from ..metrics.noise import NoiseMetrics
 from ._quantize import quantize_in_bounds
 
+# 自动降噪建议的强度步长
 _DENOISING_STEP = 0.05
 
 
@@ -81,10 +82,10 @@ def suggest_denoising(
 ) -> DenoisingSuggestion:
     """根据确定性噪声指标生成量化的降噪强度建议
 
-    当噪声估计不可靠（is_reliable 为 False 或估计值为 None）时，
-    严格跳过降噪建议并返回中性值 0.0，避免误降噪损失细节。
-    有效估计值低于或等于低噪阈值（含有效 0.0）时同样返回 0.0。
+    is_reliable 为 False 或估计值为 None 时跳过降噪，后续分析使用中性强度 0.0，以免误降噪损失细节。
+    可靠估计值低于或等于低噪阈值时建议关闭降噪，保留实际估计值，包括有效的 0.0。
     """
+    # 校验噪声指标和建议配置
     if not isinstance(noise, NoiseMetrics):
         raise TypeError("noise 必须是 NoiseMetrics")
     noise = NoiseMetrics.model_validate(noise.model_dump())
@@ -96,7 +97,7 @@ def suggest_denoising(
             raise TypeError("config 必须是 DenoisingSuggestionConfig 或 None")
         config = DenoisingSuggestionConfig.model_validate(config.model_dump())
 
-    # 噪声估计不可靠时严格跳过，保留中性值 0.0
+    # 用空估计值区分估计不可用与可信的低噪声
     if not noise.is_reliable or noise.estimated_luma_noise_std is None:
         return DenoisingSuggestion(
             denoising=0.0,
@@ -104,25 +105,28 @@ def suggest_denoising(
             estimated_luma_noise_std=None,
         )
 
-    sigma = noise.estimated_luma_noise_std
-    if sigma <= config.low_noise_threshold:
+    # 低噪声图像建议关闭降噪，保留实际估计值
+    noise_std = noise.estimated_luma_noise_std
+    if noise_std <= config.low_noise_threshold:
         return DenoisingSuggestion(
             denoising=0.0,
             is_applied=False,
-            estimated_luma_noise_std=sigma,
+            estimated_luma_noise_std=noise_std,
         )
 
-    # 在 [low_noise_threshold, high_noise_threshold] 区间线性映射到保守上限
-    ratio = min(
+    # 在低噪和高噪阈值之间线性增加强度，达到高噪阈值时取建议上限
+    strength_ratio = min(
         1.0,
-        (sigma - config.low_noise_threshold)
+        (noise_std - config.low_noise_threshold)
         / (config.high_noise_threshold - config.low_noise_threshold),
     )
     denoising = quantize_in_bounds(
-        ratio * config.max_denoising, _DENOISING_STEP, (0.0, config.max_denoising)
+        strength_ratio * config.max_denoising,
+        _DENOISING_STEP,
+        (0.0, config.max_denoising),
     )
     return DenoisingSuggestion(
         denoising=denoising,
         is_applied=denoising > 0.0,
-        estimated_luma_noise_std=sigma,
+        estimated_luma_noise_std=noise_std,
     )

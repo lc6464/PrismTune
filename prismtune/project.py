@@ -36,7 +36,8 @@ class ImageProject:
 
         初始化时同步解码原图、生成只读预览源图，并按中性参数渲染初始预览。
         """
-        # 直接从字节流逐通道生成只读预览源图，避免导入阶段分配全分辨率 float32 数组
+        # 从原始文件逐通道缩图，省去全分辨率三通道浮点数组
+        # 保留只读预览源图，后续调节均从同一份像素数据开始
         preview, (width, height), bit_depth = prepare_preview_from_bytes(data)
         preview.flags.writeable = False
         self._source_preview = preview
