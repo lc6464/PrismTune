@@ -31,8 +31,10 @@ class ParameterHistory(BaseModel):
     limit: int = Field(default=100, ge=1)
 
     @model_validator(mode="after")
-    def validate_cursor(self) -> Self:
-        """历史游标的范围校验"""
+    def validate_bounds(self) -> Self:
+        """校验历史容量与游标范围"""
+        if len(self.entries) > self.limit:
+            raise ValueError("操作记录数量超过历史容量")
         if self.cursor > len(self.entries):
             raise ValueError("历史游标超出操作记录范围")
         return self

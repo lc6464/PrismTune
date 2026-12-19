@@ -50,8 +50,9 @@ class ParameterCommitTests(unittest.TestCase):
         editor = ParameterEditor()
         before = editor.snapshot
         for parameters in ({"sharpening": 1.5}, {"unknown": 1.0}):
-            with self.subTest(parameters=parameters), self.assertRaises(
-                ValidationError
+            with (
+                self.subTest(parameters=parameters),
+                self.assertRaises(ValidationError),
             ):
                 editor.commit(
                     ParameterUpdate(expected_revision=0, parameters=parameters)
@@ -95,9 +96,7 @@ class HistoryTests(unittest.TestCase):
 
         undone = editor.undo(_revision(editor))
         revisions.append(undone.revision)
-        self.assertEqual(
-            undone.current_parameters, ImageParameters(exposure=0.5)
-        )
+        self.assertEqual(undone.current_parameters, ImageParameters(exposure=0.5))
 
         redone = editor.redo(_revision(editor))
         revisions.append(redone.revision)
@@ -146,6 +145,59 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(
             snapshot.current_parameters, ImageParameters(exposure=0.5, gamma=2.0)
         )
+
+
+class SnapshotRecoveryTests(unittest.TestCase):
+    def test_recovered_editor_keeps_baseline_redo_and_suggestions(self) -> None:
+        editor = ParameterEditor(history_limit=2)
+        for exposure in (0.5, 1.0, 1.5):
+            _commit(editor, exposure=exposure)
+        editor.undo(_revision(editor))
+        snapshot = editor.snapshot.model_copy(
+            update={"suggested_parameters": ImageParameters(gamma=1.2)}
+        )
+
+        recovered = ParameterEditor.from_snapshot(snapshot)
+        self.assertEqual(recovered.snapshot, snapshot)
+        redone = recovered.redo(_revision(recovered))
+        self.assertEqual(redone.revision, snapshot.revision + 1)
+        self.assertEqual(redone.current_parameters.exposure, 1.5)
+        self.assertEqual(redone.suggested_parameters, snapshot.suggested_parameters)
+        baseline = recovered.restore(
+            HistoryRestore(
+                expected_revision=redone.revision,
+                target_id=snapshot.history.baseline.id,
+            )
+        )
+        self.assertEqual(baseline.current_parameters.exposure, 0.5)
+
+    def test_recovery_rejects_inconsistent_history_and_invalid_parameters(self) -> None:
+        editor = ParameterEditor()
+        _commit(editor, exposure=0.5)
+        _commit(editor, exposure=1.0)
+        snapshot = editor.undo(_revision(editor))
+        history = snapshot.history
+        current, redo = history.entries
+        invalid = ImageParameters().model_copy(update={"gamma": 0.0})
+        for change in (
+            {"limit": 1},
+            {"cursor": 3},
+            {"cursor": 0},
+            {"entries": (current, current)},
+            {"entries": (current, history.baseline)},
+            {"entries": (current, redo.model_copy(update={"parameters": invalid}))},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ParameterEditor.from_snapshot(
+                    snapshot.model_copy(
+                        update={"history": history.model_copy(update=change)}
+                    )
+                )
+        with self.assertRaises(ValidationError):
+            ParameterEditor.from_snapshot(
+                snapshot.model_copy(update={"suggested_parameters": invalid})
+            )
+
 
 class SnapshotSerializationTests(unittest.TestCase):
     def test_snapshot_json_roundtrip(self) -> None:

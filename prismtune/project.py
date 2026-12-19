@@ -16,6 +16,7 @@ from .image.pipeline import render_image
 from .image.preview import prepare_preview_from_bytes
 from .models.parameters import ImageParameters
 from .models.project import PreviewSnapshot, ProjectSnapshot, SourceImageInfo
+from .models.snapshot import ParameterSnapshot
 
 # 单个项目的预览缓存容量，包含当前预览
 _PREVIEW_CACHE_LIMIT = 10
@@ -31,11 +32,21 @@ class _PreviewResult(NamedTuple):
 class ImageProject:
     """单图项目，管理原始文件、参数编辑与预览缓存"""
 
-    def __init__(self, data: bytes) -> None:
-        """从图像文件的完整字节数据创建项目
+    def __init__(
+        self, data: bytes, *, parameter_snapshot: ParameterSnapshot | None = None
+    ) -> None:
+        """从原始图像文件和可选的参数快照创建项目
 
-        初始化时同步解码原图、生成只读预览源图，并按中性参数渲染初始预览。
+        初始化时同步解码原图、生成只读预览源图，并按当前参数渲染初始预览。
         """
+        # 解码前先恢复编辑状态，每次打开都分配独立的运行时项目标识
+        self.editor = (
+            ParameterEditor.from_snapshot(parameter_snapshot)
+            if parameter_snapshot is not None
+            else ParameterEditor()
+        )
+        self._project_id = uuid4()
+
         # 从原始文件逐通道缩图，省去全分辨率三通道浮点数组
         # 保留只读预览源图，后续调节均从同一份像素数据开始
         preview, (width, height), bit_depth = prepare_preview_from_bytes(data)
@@ -51,15 +62,16 @@ class ImageProject:
             bit_depth=bit_depth,
         )
 
-        # 每次打开文件都分配新的项目标识，独立记录本次编辑历史
-        self._project_id = uuid4()
-        self.editor = ParameterEditor()
-
-        # 中性参数下的预览指标可直接用作原图指标
-        # 单独保留原图指标，便于初始预览被淘汰后继续比较调节效果
+        # 仅渲染当前历史位置，中性参数下可直接复用首帧指标
         parameters = self.editor.snapshot.current_parameters
         initial = self._render_preview(parameters)
-        self._original_metrics = initial.snapshot.metrics
+        if parameters == ImageParameters():
+            self._original_metrics = initial.snapshot.metrics
+        else:
+            # 非中性首帧已包含调节效果，原图指标从同一尺度的只读源图计算
+            self._original_metrics = compute_image_metrics(
+                self.source_preview, validate_input=False
+            )
 
         # 项目内的预览源图和编码设置固定，按参数即可复用历史预览
         self._preview_cache: OrderedDict[ImageParameters, _PreviewResult] = (

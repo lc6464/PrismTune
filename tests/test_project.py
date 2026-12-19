@@ -51,8 +51,37 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first.project_id, reopened.snapshot.project_id)
         assert first.preview is not None
         assert reopened.snapshot.preview is not None
-        self.assertEqual(first.preview.preview_key, reopened.snapshot.preview.preview_key)
-        self.assertIsNone(reopened.get_preview_bytes(first.project_id, first.preview.preview_key))
+        self.assertEqual(
+            first.preview.preview_key, reopened.snapshot.preview.preview_key
+        )
+        self.assertIsNone(
+            reopened.get_preview_bytes(first.project_id, first.preview.preview_key)
+        )
+
+    async def test_recovery_renders_only_current_parameters_and_keeps_original_metrics(
+        self,
+    ) -> None:
+        project = ImageProject(self.data)
+        original = project.snapshot
+        adjusted = project.editor.commit(
+            ParameterUpdate(expected_revision=0, parameters={"exposure": -1.0})
+        )
+        preview = await project.ensure_preview()
+
+        with patch.object(
+            project_module, "render_image", wraps=project_module.render_image
+        ) as render:
+            recovered = ImageProject(self.data, parameter_snapshot=adjusted)
+            state = recovered.snapshot
+            self.assertEqual(await recovered.ensure_preview(), preview)
+            render.assert_called_once()
+
+        self.assertNotEqual(state.project_id, original.project_id)
+        self.assertEqual(state.parameters, adjusted)
+        self.assertEqual(state.original_metrics, original.original_metrics)
+        self.assertEqual(state.preview, preview)
+        recovered.editor.undo(RevisionRequest(expected_revision=adjusted.revision))
+        self.assertEqual(await recovered.ensure_preview(), original.preview)
 
     def test_parameter_change_invalidates_preview_and_preserves_source(self) -> None:
         project = ImageProject(self.data)
@@ -65,7 +94,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current.original_metrics, initial.original_metrics)
         self.assertIsNone(current.preview)
         assert initial.preview is not None
-        self.assertIsNone(project.get_preview_bytes(initial.project_id, initial.preview.preview_key))
+        self.assertIsNone(
+            project.get_preview_bytes(initial.project_id, initial.preview.preview_key)
+        )
 
     async def test_undo_and_redo_reuse_preview_and_metrics(self) -> None:
         project = ImageProject(self.data)
@@ -78,7 +109,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         assert adjusted is not None
         self.assertNotEqual(adjusted.preview_key, initial.preview.preview_key)
         self.assertNotEqual(adjusted.metrics, initial.original_metrics)
-        self.assertIsNone(project.get_preview_bytes(initial.project_id, initial.preview.preview_key))
+        self.assertIsNone(
+            project.get_preview_bytes(initial.project_id, initial.preview.preview_key)
+        )
 
         # 两组参数均已缓存，历史操作触发重新渲染时直接判定测试失败
         with patch("prismtune.project.render_image", side_effect=AssertionError):
@@ -94,21 +127,28 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         for revision in range(9):
             project.editor.commit(
                 ParameterUpdate(
-                    expected_revision=revision, parameters={"gamma": 1.1 + revision / 10}
+                    expected_revision=revision,
+                    parameters={"gamma": 1.1 + revision / 10},
                 )
             )
             await project.ensure_preview()
 
         # 再次使用中性参数，使第一个 Gamma 调整成为最久未使用项
-        project.editor.commit(ParameterUpdate(expected_revision=9, parameters={"gamma": 1.0}))
+        project.editor.commit(
+            ParameterUpdate(expected_revision=9, parameters={"gamma": 1.0})
+        )
         self.assertEqual(await project.ensure_preview(), initial)
 
         # 新增一组参数后，中性预览应仍可复用，首次调整的预览应已淘汰
-        project.editor.commit(ParameterUpdate(expected_revision=10, parameters={"gamma": 2.0}))
+        project.editor.commit(
+            ParameterUpdate(expected_revision=10, parameters={"gamma": 2.0})
+        )
         await project.ensure_preview()
         project.editor.undo(RevisionRequest(expected_revision=11))
         self.assertEqual(project.snapshot.preview, initial)
-        project.editor.commit(ParameterUpdate(expected_revision=12, parameters={"gamma": 1.1}))
+        project.editor.commit(
+            ParameterUpdate(expected_revision=12, parameters={"gamma": 1.1})
+        )
         self.assertIsNone(project.snapshot.preview)
 
     async def test_late_render_cannot_replace_restored_preview(self) -> None:

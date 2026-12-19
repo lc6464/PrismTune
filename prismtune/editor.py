@@ -1,5 +1,7 @@
 """项目参数状态与同步提交逻辑"""
 
+from typing import Self
+
 from .history import ParameterHistory
 from .models.parameters import ImageParameters
 from .models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
@@ -24,6 +26,26 @@ class ParameterEditor:
         self._snapshot = ParameterSnapshot(
             history=ParameterHistory(limit=history_limit)
         )
+
+    @classmethod
+    def from_snapshot(cls, snapshot: ParameterSnapshot) -> Self:
+        """从参数快照恢复编辑器，保留版本、历史位置与重做分支"""
+        # 重新校验嵌套字段，覆盖 model_copy 更新时跳过校验的参数
+        snapshot = ParameterSnapshot.model_validate(snapshot.model_dump())
+        history = snapshot.history
+
+        # 历史跳转使用稳定标识，载入时一并检查基线和重做分支
+        ids = {history.baseline.id}
+        for entry in history.entries:
+            if entry.id in ids:
+                raise ValueError("历史记录标识重复")
+            ids.add(entry.id)
+        if snapshot.current_parameters != history.current.parameters:
+            raise ValueError("当前参数与历史游标对应的参数不一致")
+
+        editor = cls()
+        editor._snapshot = snapshot
+        return editor
 
     @property
     def snapshot(self) -> ParameterSnapshot:
