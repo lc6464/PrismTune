@@ -37,13 +37,13 @@
 
 导入成功返回 `204`，服务端通过 WebSocket 向所有已连接客户端发送 `project.state`。导入失败保留原项目。
 
-| 状态码 | 条件                           |
-| ------ | ------------------------------ |
-| 403    | 客户端地址不符合本机限制       |
-| 409    | 已有导入正在进行               |
-| 413    | 文件超过大小限制               |
-| 415    | 请求的 Content-Type 不符合要求 |
-| 422    | 无法解码或图像不符合导入要求   |
+| 状态码 | 条件 |
+| ------ | ---- |
+| 403 | 客户端地址不符合本机限制 |
+| 409 | 已有导入、导出或导出附件发送正在进行 |
+| 413 | 文件超过大小限制 |
+| 415 | 请求的 Content-Type 不符合要求 |
+| 422 | 无法解码或图像不符合导入要求 |
 
 以上错误的响应体为 `{"detail":"错误说明"}`。
 
@@ -57,6 +57,59 @@
 | `preview.preview_key` 的值 | 当前编辑结果预览               | `preview.metrics`  |
 
 成功返回 `200` 和 `image/webp`。项目已切换、结果预览尚未就绪或参数摘要已过期时返回 `404`，项目标识格式无效时返回 `422`。
+
+### `GET /api/export/capabilities`
+
+返回当前运行环境实际支持的输出格式和 PNG 位深，响应体例如：
+
+```json
+{
+  "formats": ["HEIF", "JPEG", "PNG", "WEBP"],
+  "png_bit_depths": [8, 16]
+}
+```
+
+仅当运行环境实际通过 HEVC 编码探测时，`formats` 才包含 `"HEIF"`。
+
+### `POST /api/projects/{project_id}/export`
+
+按当前活动项目及客户端已确认的 `revision`，从不可变原始文件重新解码、执行统一渲染管线并导出原始分辨率图像。请求体为严格 JSON，禁止额外字段：
+
+```json
+{
+  "revision": 0,
+  "format": "PNG",
+  "png_bit_depth": 16
+}
+```
+
+- `format` 支持 `PNG`、`JPEG`（别名 `JPG`）、`WEBP`、`HEIC`（别名 `HEIF`），大小写不敏感；
+- `png_bit_depth` 仅在 `PNG` 格式下允许传入 `8` 或 `16`，省略时默认 `8`；
+- `quality`（1–100 整数）适用于 `JPEG`、`WEBP`、`HEIC`，`PNG` 不接受 `quality`；
+- `lossless`（布尔值）仅适用于 `WEBP`。
+
+`revision` 和 `format` 必填且不能为 `null`。当前实现将 `quality`、`lossless`、`png_bit_depth` 的显式 `null` 视为省略，包括不适用该选项的格式；上述格式限制针对非 `null` 值。默认质量为 JPEG 92、WebP 80、HEIC 85，WebP 默认使用有损编码。
+
+未知格式返回可安全编码的中文错误说明，不回显原始格式字符串。
+
+当前沿用与图像导入一致的本机访问限制（仅允许 `127.0.0.1` 或 `::1`）。单进程内同时仅允许一个高内存导入或导出任务执行。导出占用名额直至应用发送完响应或发送失败。若请求取消时工作线程仍在运行，名额在线程结束后释放。
+
+成功返回 `200` 与对应二进制图像（`Content-Type` 为 `image/png`、`image/jpeg`、`image/webp` 或 `image/heic`），并附带 `Content-Disposition: attachment; filename="prismtune-<project_prefix>-r<revision>.<ext>"` 与 `Cache-Control: no-store`。
+
+| 状态码 | 条件 |
+| ------ | ---- |
+| 403 | 客户端地址不符合本机限制 |
+| 404 | 无活动项目或 `project_id` 与当前活动项目不匹配 |
+| 409 | `revision` 与服务端当前版本不一致，或已有导入/导出任务正在进行 |
+| 422 | 请求体字段非法、包含未知字段、格式与编码参数组合不合法，或 HEIC 编码器在整图及网格重试后仍拒绝当前尺寸 |
+| 503 | 请求导出 HEIC/HEIF，但当前运行环境缺少 HEVC 编码器 |
+| 500 | 服务端内部解码、渲染或编码失败 |
+
+业务错误返回 `{"detail":"错误说明"}`。路径或请求体未通过 FastAPI 校验时，`422` 的 `detail` 为校验错误数组，例如 `{"detail":[{"type":"int_type","loc":["body","revision"],"msg":"Input should be a valid integer","input":true}]}`。客户端可根据 `loc` 提示出错字段。
+
+若原始输入无法序列化为 JSON（例如指数过大的数字），校验错误仍返回 `422`，数组项保留 `type`、`loc` 和 `msg`，省略 `input`。
+
+HEIC 整图编码被 x265 拒绝时，会保持原始尺寸重试网格编码；仍失败时提示实际尺寸，不自动缩小或更换格式。能力探测只确认编码器可用，不保证当前环境接受所有宽高组合。
 
 ## WebSocket
 

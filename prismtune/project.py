@@ -10,8 +10,8 @@ from uuid import UUID, uuid4
 
 import numpy as np
 
-from .editor import ParameterEditor
-from .image.io import encode_image
+from .editor import ParameterEditor, RevisionConflictError
+from .image.io import _ExportEncodingSpec, decode_image, encode_image
 from .image.metrics import compute_image_metrics
 from .image.pipeline import render_image
 from .image.preview import prepare_preview_from_bytes
@@ -36,6 +36,52 @@ class _PreviewResult(NamedTuple):
 
     snapshot: PreviewSnapshot
     data: bytes
+
+
+class ExportOptionsError(ValueError):
+    """输出格式或编码选项不符合导出要求"""
+
+
+class ExportResult(NamedTuple):
+    """原始分辨率导出的文件字节与输出元数据"""
+
+    data: bytes
+    media_type: str
+    filename: str
+    format: str
+    bit_depth: int
+    revision: int
+    width: int
+    height: int
+
+
+def _render_export_bytes(
+    source_bytes: bytes,
+    parameters: ImageParameters,
+    spec: _ExportEncodingSpec,
+    filename: str,
+    revision: int,
+) -> ExportResult:
+    """在工作线程中从不可变原始字节重新解码、按固定管线渲染并编码导出文件"""
+    # 导出任务独占解码后的全分辨率数组，原地执行渲染并尽早释放浮点缓冲
+    source, _ = decode_image(source_bytes)
+    rendered = render_image(
+        source, parameters, validate_input=False, in_place=True
+    )
+    del source
+    height, width, _ = rendered.shape
+    data = spec._encode(rendered, validate_input=False)
+    del rendered
+    return ExportResult(
+        data=data,
+        media_type=spec.media_type,
+        filename=filename,
+        format=spec.output_format,
+        bit_depth=spec.bit_depth,
+        revision=revision,
+        width=width,
+        height=height,
+    )
 
 
 class ImageProject:
@@ -74,7 +120,8 @@ class ImageProject:
 
         # 原图对比、参数重置与建议计算共用同一份原图预览和指标
         original = self._render_preview(_NEUTRAL_PARAMETERS)
-        assert original is not None  # 初始化阶段同步生成预览，始终完成渲染
+        if original is None:
+            raise RuntimeError("初始化项目时未生成原图预览")
         self._original_preview = original
 
         # 项目内的预览源图和编码设置固定，按参数即可复用历史预览
@@ -84,7 +131,8 @@ class ImageProject:
         parameters = self.editor.snapshot.current_parameters
         if parameters != _NEUTRAL_PARAMETERS:
             initial = self._render_preview(parameters)
-            assert initial is not None
+            if initial is None:
+                raise RuntimeError("恢复项目时未生成当前参数预览")
             self._preview_cache[parameters] = initial
         self._failed_preview_revision: int | None = None
 
@@ -252,3 +300,57 @@ class ImageProject:
         if preview is None or preview.snapshot.preview_key != preview_key:
             return None
         return preview.data
+
+    async def export_image(
+        self,
+        project_id: UUID,
+        expected_revision: int,
+        *,
+        format: str = "PNG",
+        quality: int | None = None,
+        lossless: bool | None = None,
+        png_bit_depth: int | None = None,
+    ) -> ExportResult | None:
+        """按客户端已确认的项目标识与版本从不可变原始文件导出全分辨率图像
+
+        在同一事件循环执行段内完成项目标识、版本与编码参数校验，冻结原始字节与当前参数快照，
+        随后在工作线程中执行解码、渲染与编码。项目标识不匹配时返回 None，版本过期时抛出
+        RevisionConflictError；已开始导出的任务按开始时的快照完成，不受后续编辑影响。
+        """
+        if project_id != self._project_id:
+            return None
+        if isinstance(expected_revision, bool) or not isinstance(
+            expected_revision, int
+        ):
+            raise TypeError("expected_revision 必须是整数")
+        if expected_revision < 0:
+            raise ValueError("expected_revision 不能为负数")
+
+        state = self.editor.snapshot
+        if state.revision != expected_revision:
+            raise RevisionConflictError(expected_revision, state.revision)
+
+        # 只将解析选项时的错误归为请求错误，后续渲染中的异常属于内部故障。
+        try:
+            spec = _ExportEncodingSpec(
+                format,
+                quality=quality,
+                lossless=lossless,
+                png_bit_depth=png_bit_depth,
+            )
+        except ValueError as error:
+            raise ExportOptionsError(str(error)) from error
+
+        source_bytes = self._source_bytes
+        parameters = state.current_parameters
+        revision = state.revision
+        filename = f"prismtune-{project_id.hex[:8]}-r{revision}.{spec.extension}"
+
+        return await asyncio.to_thread(
+            _render_export_bytes,
+            source_bytes,
+            parameters,
+            spec,
+            filename,
+            revision,
+        )
