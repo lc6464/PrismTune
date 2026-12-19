@@ -5,15 +5,16 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from functools import partial
 from threading import Event
 from uuid import UUID
 
 from fastapi import WebSocket, WebSocketDisconnect
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from .connection import ClientConnection, can_write_project
-from .editor import ParameterEditor
-from .models.requests import RevisionRequest
+from .editor import ParameterEditor, RevisionConflictError
+from .models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from .models.snapshot import ParameterSnapshot
 from .models.socket import SocketEvent, SocketRequest
 from .project import ImageProject
@@ -23,6 +24,9 @@ type AutosaveScheduler = Callable[[ImageProject, ParameterSnapshot], None]
 
 # 单个客户端发送项目快照的最长等待时间，单位为秒
 _BROADCAST_TIMEOUT = 5
+
+# 将消息载荷中的项目标识解析为 UUID
+_UUID_ADAPTER = TypeAdapter(UUID)
 
 
 class SocketServer:
@@ -50,6 +54,17 @@ class SocketServer:
 
         self.handlers: dict[str, SocketHandler] = {
             "project.get_state": self.handle_project_get_state,
+            "parameters.set": self._edit_handler(
+                ParameterUpdate, ParameterEditor.commit
+            ),
+            "history.undo": self._edit_handler(RevisionRequest, ParameterEditor.undo),
+            "history.redo": self._edit_handler(RevisionRequest, ParameterEditor.redo),
+            "history.restore": self._edit_handler(
+                HistoryRestore, ParameterEditor.restore
+            ),
+            "preview.retry": partial(
+                self.handle_project_operation, RevisionRequest, self.retry_preview
+            ),
         }
 
     async def activate_project(self, project: ImageProject) -> None:
@@ -59,18 +74,10 @@ class SocketServer:
         self.active_project = project
         await asyncio.shield(self._schedule_broadcast())
 
-    def apply_edit[T: RevisionRequest](
-        self,
-        connection: ClientConnection,
-        project_id: UUID,
-        operation: Callable[[ParameterEditor, T], ParameterSnapshot],
-        request: T,
-    ) -> ParameterSnapshot:
-        """在活动项目上同步执行参数或历史操作，返回提交后的快照
-
-        调用方在事件循环中传入编辑器的未绑定方法和对应请求。
-        有效变更触发自动保存、项目状态广播和预览调度。
-        """
+    def _get_writable_project(
+        self, connection: ClientConnection, project_id: UUID
+    ) -> ImageProject:
+        """校验连接权限和项目标识，返回当前可写项目"""
         # 请求发出后可能已断线或换图，重新打开同一文件也会分配新的项目标识
         if connection not in self.connections or not can_write_project(
             connection.websocket
@@ -79,6 +86,21 @@ class SocketServer:
         project = self.active_project
         if project is None or project.project_id != project_id:
             raise LookupError("项目已关闭或切换")
+        return project
+
+    def apply_edit[T: RevisionRequest](
+        self,
+        operation: Callable[[ParameterEditor, T], ParameterSnapshot],
+        connection: ClientConnection,
+        project_id: UUID,
+        request: T,
+    ) -> ParameterSnapshot:
+        """在活动项目上同步执行参数或历史操作，返回提交后的快照
+
+        调用方在事件循环中传入编辑器的未绑定方法和对应请求。
+        有效变更触发自动保存、项目状态广播和预览调度。
+        """
+        project = self._get_writable_project(connection, project_id)
 
         # 在同一事件循环内完成版本校验与提交，编辑器在状态不变时返回原快照
         editor = project.editor
@@ -105,8 +127,21 @@ class SocketServer:
     def schedule_preview(self) -> None:
         """为当前缺失的预览启动渲染，也可在渲染失败后重新调度"""
         project = self.active_project
-        if self._preview_task is None and project is not None and not project.preview_ready:
+        if (
+            self._preview_task is None
+            and project is not None
+            and not project.preview_ready
+        ):
             self._preview_task = asyncio.create_task(self._render_previews())
+
+    def retry_preview(
+        self, connection: ClientConnection, project_id: UUID, request: RevisionRequest
+    ) -> ParameterSnapshot:
+        """重新调度当前预览，返回请求对应的参数快照"""
+        project = self._get_writable_project(connection, project_id)
+        state = project.editor.get_snapshot_at_revision(request.expected_revision)
+        self.schedule_preview()
+        return state
 
     async def _render_previews(self) -> None:
         """依次渲染最新参数，跳过等待期间被后续编辑取代的版本"""
@@ -127,6 +162,7 @@ class SocketServer:
                     if cancel.is_set():
                         continue
                     logging.getLogger(__name__).exception("生成项目预览失败")
+                    self._schedule_broadcast()
                     return
 
                 if (
@@ -192,6 +228,51 @@ class SocketServer:
                 self.connections.discard(connection)
 
         await asyncio.gather(*(notify(connection) for connection in self.connections))
+
+    def _edit_handler[T: RevisionRequest](
+        self,
+        model: type[T],
+        operation: Callable[[ParameterEditor, T], ParameterSnapshot],
+    ) -> SocketHandler:
+        """根据请求模型和编辑器方法构造参数编辑处理器"""
+        edit = partial(self.apply_edit, operation)
+        return partial(self.handle_project_operation, model, edit)
+
+    async def handle_project_operation[T: RevisionRequest](
+        self,
+        model: type[T],
+        operation: Callable[[ClientConnection, UUID, T], ParameterSnapshot],
+        connection: ClientConnection,
+        request: SocketRequest,
+    ) -> None:
+        """解析带版本的项目操作并向请求方确认操作后的版本"""
+        payload = request.payload or {}
+        try:
+            # 仅提取方法声明的字段，参数补丁中的名称与取值由编辑器统一校验
+            project_id = _UUID_ADAPTER.validate_python(payload.get("project_id"))
+            fields = {key: payload[key] for key in model.model_fields if key in payload}
+            command = model.model_validate(fields)
+            state = operation(connection, project_id, command)
+        except ValidationError:
+            await connection.send_failure(
+                request.id, "INVALID_PARAMS", "请求参数不符合要求"
+            )
+        except PermissionError as error:
+            await connection.send_failure(request.id, "FORBIDDEN", str(error))
+        except LookupError as error:
+            await connection.send_failure(request.id, "PROJECT_CHANGED", str(error))
+        except RevisionConflictError as error:
+            await connection.send_failure(
+                request.id,
+                "REVISION_CONFLICT",
+                str(error),
+                {"revision": error.current_revision},
+            )
+        except ValueError as error:
+            await connection.send_failure(request.id, "INVALID_PARAMS", str(error))
+        else:
+            # 预览可能仍在渲染，完整状态通过 project.state 同步
+            await connection.send_response(request.id, {"revision": state.revision})
 
     async def handle_project_get_state(
         self, connection: ClientConnection, request: SocketRequest

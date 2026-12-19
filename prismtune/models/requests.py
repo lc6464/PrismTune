@@ -22,4 +22,5 @@ class ParameterUpdate(RevisionRequest):
 class HistoryRestore(RevisionRequest):
     """恢复指定历史状态的请求"""
 
-    target_id: UUID
+    # WebSocket 消息解码后，历史项标识以 UUID 字符串传入
+    target_id: UUID = Field(strict=False)

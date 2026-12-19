@@ -1,6 +1,7 @@
 """活动项目编辑权限、自动保存与交互预览调度测试"""
 
 import asyncio
+import json
 import unittest
 from contextlib import asynccontextmanager
 from io import BytesIO
@@ -15,6 +16,7 @@ from prismtune import project as project_module
 from prismtune.connection import ClientConnection
 from prismtune.editor import ParameterEditor, RevisionConflictError
 from prismtune.models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
+from prismtune.models.socket import SocketRequest
 from prismtune.project import ImageProject
 from prismtune.socket import SocketServer
 
@@ -50,16 +52,16 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         apply = self.server.apply_edit
         target = self.connection, self.project.project_id
-        changed = apply(*target, ParameterEditor.commit, self.update)
+        changed = apply(ParameterEditor.commit, *target, self.update)
         undone = apply(
-            *target, ParameterEditor.undo, RevisionRequest(expected_revision=1)
+            ParameterEditor.undo, *target, RevisionRequest(expected_revision=1)
         )
         redone = apply(
-            *target, ParameterEditor.redo, RevisionRequest(expected_revision=2)
+            ParameterEditor.redo, *target, RevisionRequest(expected_revision=2)
         )
         restored = apply(
-            *target,
             ParameterEditor.restore,
+            *target,
             HistoryRestore(expected_revision=3, target_id=changed.history.baseline.id),
         )
 
@@ -78,15 +80,15 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         target = self.connection, self.project.project_id
         initial = self.project.editor.snapshot
         self.assertIs(
-            apply(*target, ParameterEditor.undo, RevisionRequest(expected_revision=0)),
+            apply(ParameterEditor.undo, *target, RevisionRequest(expected_revision=0)),
             initial,
         )
         with self.assertRaises(RevisionConflictError):
-            apply(*target, ParameterEditor.redo, RevisionRequest(expected_revision=1))
+            apply(ParameterEditor.redo, *target, RevisionRequest(expected_revision=1))
         with self.assertRaises(ValueError):
             apply(
-                *target,
                 ParameterEditor.commit,
+                *target,
                 ParameterUpdate(expected_revision=0, parameters={"gamma": 0}),
             )
         self.schedule_autosave.assert_not_called()
@@ -95,22 +97,22 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
     def test_stale_project_remote_and_disconnected_clients_cannot_edit(self) -> None:
         apply = self.server.apply_edit
         with self.assertRaises(LookupError):
-            apply(self.connection, uuid4(), ParameterEditor.commit, self.update)
+            apply(ParameterEditor.commit, self.connection, uuid4(), self.update)
         self.connection.websocket.scope["client"] = ("192.168.1.2", 12345)
         with self.assertRaises(PermissionError):
             apply(
+                ParameterEditor.commit,
                 self.connection,
                 self.project.project_id,
-                ParameterEditor.commit,
                 self.update,
             )
         self.connection.websocket.scope["client"] = ("::1", 12345)
         self.server.connections.remove(self.connection)
         with self.assertRaises(PermissionError):
             apply(
+                ParameterEditor.commit,
                 self.connection,
                 self.project.project_id,
-                ParameterEditor.commit,
                 self.update,
             )
         self.schedule_autosave.assert_not_called()
@@ -120,9 +122,9 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         self.schedule_autosave.side_effect = RuntimeError
         with self.assertLogs("prismtune.socket", level="ERROR"):
             result = self.server.apply_edit(
+                ParameterEditor.commit,
                 self.connection,
                 self.project.project_id,
-                ParameterEditor.commit,
                 self.update,
             )
         self.assertIs(result, self.project.editor.snapshot)
@@ -132,14 +134,97 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
 
     def edit_gamma(self, gamma: float) -> None:
         self.server.apply_edit(
+            ParameterEditor.commit,
             self.connection,
             self.project.project_id,
-            ParameterEditor.commit,
             ParameterUpdate(
                 expected_revision=self.project.editor.snapshot.revision,
                 parameters={"gamma": gamma},
             ),
         )
+
+    async def request(self, method: str, revision: int, **fields) -> dict:
+        """按实际方法表分派请求并读取关联的响应"""
+        request = SocketRequest(
+            type="request",
+            id="edit",
+            method=method,
+            payload={
+                "project_id": str(self.project.project_id),
+                "expected_revision": revision,
+                **fields,
+            },
+        )
+        await self.server.handlers[method](self.connection, request)
+        response = self.connection.websocket.send_json.call_args.args[0]
+        self.assertEqual(response["type"], "response")
+        self.assertEqual(response["request_id"], request.id)
+        return response
+
+    async def test_edit_and_history_requests_over_websocket(self) -> None:
+        baseline = str(self.project.editor.snapshot.history.baseline.id)
+        operations = [
+            ("parameters.set", {"parameters": {"gamma": 1.2, "exposure": 1}}),
+            ("history.undo", {}),
+            ("history.redo", {}),
+            ("history.restore", {"target_id": baseline}),
+            ("history.undo", {}),
+        ]
+        messages = []
+        for revision, (method, fields) in enumerate(operations):
+            request = {
+                "type": "request",
+                "id": str(revision),
+                "method": method,
+                "payload": {
+                    "project_id": str(self.project.project_id),
+                    "expected_revision": revision,
+                    **fields,
+                },
+            }
+            messages.append({"type": "websocket.receive", "text": json.dumps(request)})
+
+        receive = AsyncMock(
+            side_effect=[
+                {"type": "websocket.connect"},
+                *messages,
+                {"type": "websocket.disconnect"},
+            ]
+        )
+        send = AsyncMock()
+        websocket = WebSocket(self.connection.websocket.scope, receive, send)
+        await self.server.handle_connection(websocket)
+        await self.wait_for_updates()
+        frames = [json.loads(call.args[0]["text"]) for call in send.call_args_list[1:]]
+        responses = [frame for frame in frames if frame["type"] == "response"]
+        self.assertEqual(
+            [r["request_id"] for r in responses], ["0", "1", "2", "3", "4"]
+        )
+        self.assertTrue(all(r["success"] for r in responses))
+        self.assertEqual([r["payload"]["revision"] for r in responses], [1, 2, 3, 4, 4])
+        self.assertEqual(self.schedule_autosave.call_count, 4)
+        history = self.project.editor.snapshot.history
+        self.assertEqual(history.cursor, 0)
+        self.assertEqual(history.entries[0].parameters.exposure, 1)
+        self.assertEqual(history.entries[0].parameters.gamma, 1.2)
+
+    async def test_invalid_or_stale_requests_preserve_project_state(self) -> None:
+        for parameters in ({}, {"gamma": True}, {"gamma": 5}, {"unknown": 1}):
+            result = await self.request("parameters.set", 0, parameters=parameters)
+            self.assertEqual(result["code"], "INVALID_PARAMS")
+        for target in ("invalid", str(uuid4())):
+            result = await self.request("history.restore", 0, target_id=target)
+            self.assertEqual(result["code"], "INVALID_PARAMS")
+        result = await self.request("history.undo", 0, project_id=str(uuid4()))
+        self.assertEqual(result["code"], "PROJECT_CHANGED")
+        result = await self.request("history.undo", 1)
+        self.assertEqual(result["code"], "REVISION_CONFLICT")
+        self.assertEqual(result["payload"], {"revision": 0})
+        self.connection.websocket.scope["client"] = ("192.168.1.2", 12345)
+        result = await self.request("preview.retry", 0)
+        self.assertEqual(result["code"], "FORBIDDEN")
+        self.assertEqual(self.project.editor.snapshot.revision, 0)
+        self.schedule_autosave.assert_not_called()
 
     def last_project(self) -> dict:
         """获取最近一次推送的项目快照"""
@@ -204,9 +289,9 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(project_module, "encode_image") as encode:
             async with self.pause_first_stage("compute_image_metrics"):
                 self.server.apply_edit(
+                    ParameterEditor.undo,
                     self.connection,
                     self.project.project_id,
-                    ParameterEditor.undo,
                     RevisionRequest(expected_revision=1),
                 )
                 await self.server._broadcast_task
@@ -238,9 +323,26 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
             await self.wait_for_updates()
         render.assert_called_once()
         self.assertFalse(self.project.preview_ready)
-        self.server.schedule_preview()
+        self.assertTrue(self.last_project()["preview_failed"])
+        result = await self.request("preview.retry", 0)
+        self.assertEqual(result["code"], "REVISION_CONFLICT")
+        result = await self.request("preview.retry", 1, project_id=str(uuid4()))
+        self.assertEqual(result["code"], "PROJECT_CHANGED")
+
+        # 重试只向发起者确认受理，渲染结束时广播一次结果
+        state = self.project.editor.snapshot
+        send = self.connection.websocket.send_json
+        send.reset_mock()
+        result = await self.request("preview.retry", 1)
+        self.assertEqual(result["payload"], {"revision": 1})
         await self.wait_for_updates()
+        self.assertEqual(
+            [call.args[0]["type"] for call in send.call_args_list],
+            ["response", "event"],
+        )
+        self.assertIs(self.project.editor.snapshot, state)
         self.assertTrue(self.project.preview_ready)
+        self.assertFalse(self.last_project()["preview_failed"])
         self.schedule_autosave.assert_called_once()
 
     async def test_slow_broadcast_preserves_order_without_blocking_render(self) -> None:

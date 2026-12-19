@@ -42,3 +42,5 @@ class ProjectSnapshot(BaseModel):
     parameters: ParameterSnapshot
     # 当前参数对应的预览尚未就绪时为 None
     preview: PreviewSnapshot | None
+    # 当前版本渲染失败时允许客户端重新请求生成预览
+    preview_failed: bool = False

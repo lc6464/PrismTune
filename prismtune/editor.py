@@ -61,7 +61,7 @@ class ParameterEditor:
         # 提交须在同一事件循环内同步完成，不能跨线程修改编辑器状态
         # frozen 仅冻结字段赋值，补丁字典仍可修改，提交时必须重新校验
         update = ParameterUpdate.model_validate(update.model_dump())
-        previous = self._get_snapshot_for_update(update.expected_revision)
+        previous = self.get_snapshot_at_revision(update.expected_revision)
 
         # model_copy(update=...) 不校验更新值，不能用于参数提交
         candidate = ImageParameters.model_validate(
@@ -72,21 +72,21 @@ class ParameterEditor:
 
     def undo(self, request: RevisionRequest) -> ParameterSnapshot:
         """撤销一项参数操作，返回当前状态快照"""
-        previous = self._get_snapshot_for_update(request.expected_revision)
+        previous = self.get_snapshot_at_revision(request.expected_revision)
         return self._commit_history(previous.history.undo())
 
     def redo(self, request: RevisionRequest) -> ParameterSnapshot:
         """重做一项参数操作，返回当前状态快照"""
-        previous = self._get_snapshot_for_update(request.expected_revision)
+        previous = self.get_snapshot_at_revision(request.expected_revision)
         return self._commit_history(previous.history.redo())
 
     def restore(self, request: HistoryRestore) -> ParameterSnapshot:
         """直接恢复指定历史项的参数与位置"""
-        previous = self._get_snapshot_for_update(request.expected_revision)
+        previous = self.get_snapshot_at_revision(request.expected_revision)
         return self._commit_history(previous.history.restore(request.target_id))
 
-    def _get_snapshot_for_update(self, expected_revision: int) -> ParameterSnapshot:
-        """获取用于状态修改的当前快照，版本冲突时抛出异常"""
+    def get_snapshot_at_revision(self, expected_revision: int) -> ParameterSnapshot:
+        """获取当前快照，版本与预期不符时抛出版本冲突异常"""
         previous = self._snapshot
         if expected_revision != previous.revision:
             raise RevisionConflictError(expected_revision, previous.revision)

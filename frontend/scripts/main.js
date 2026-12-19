@@ -56,7 +56,7 @@ fileInput.addEventListener("change", async () => {
 
 /**
  * 根据项目快照更新原图信息和预览
- * @param {{project_id: string, source_image: {width: number, height: number, bit_depth: number}, preview: {preview_key: string, metrics: import("./analysis.js").ImageMetrics} | null} | null} project - 当前项目
+ * @param {{project_id: string, source_image: {width: number, height: number, bit_depth: number}, preview: {preview_key: string, metrics: import("./analysis.js").ImageMetrics} | null, preview_failed: boolean} | null} project - 当前项目
  */
 async function showProject(project) {
 	projectStatus.textContent = project ? "已打开项目" : "未打开项目";
@@ -78,8 +78,12 @@ async function showProject(project) {
 	bitDepthNotice.textContent = `原始位深 ${bitDepth} 位`;
 	previewFooter.textContent = `原图 ${width} × ${height} px`;
 	if (!project.preview) {
-		previewStage.textContent = "正在生成预览";
-		previewSize.textContent = "等待预览";
+		if (project.preview_failed) {
+			previewStage.textContent = "预览生成失败";
+			previewSize.textContent = "预览生成失败";
+		} else {
+			showPreviewLoading("正在生成预览");
+		}
 		return;
 	}
 
@@ -94,8 +98,7 @@ async function showProject(project) {
 	currentImage = image;
 	image.alt = "当前项目预览";
 	image.src = url;
-	previewStage.textContent = "正在载入预览";
-	previewSize.textContent = "正在载入预览";
+	showPreviewLoading("正在载入预览");
 	try {
 		await image.decode();
 	} catch {
@@ -113,6 +116,14 @@ async function showProject(project) {
 		showAnalysis(project.preview.metrics);
 		previewSize.textContent = `预览 ${image.naturalWidth} × ${image.naturalHeight} px`;
 	}
+}
+
+/** 以不定进度条展示预览生成和载入状态 */
+function showPreviewLoading(message) {
+	const progress = document.createElement("progress");
+	progress.setAttribute("aria-label", message);
+	previewStage.replaceChildren(progress);
+	previewSize.textContent = message;
 }
 
 const connection = new SocketConnection();

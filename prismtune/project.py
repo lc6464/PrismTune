@@ -82,6 +82,7 @@ class ImageProject:
             OrderedDict()
         )
         self._preview_cache[parameters] = initial
+        self._failed_preview_revision: int | None = None
 
     @property
     def project_id(self) -> UUID:
@@ -144,6 +145,11 @@ class ImageProject:
         """当前参数对应的预览是否已缓存"""
         return self.editor.snapshot.current_parameters in self._preview_cache
 
+    @property
+    def preview_failed(self) -> bool:
+        """当前版本的预览生成是否失败"""
+        return self._failed_preview_revision == self.editor.snapshot.revision
+
     async def ensure_preview(
         self, cancel: Event | None = None
     ) -> PreviewSnapshot | None:
@@ -160,7 +166,14 @@ class ImageProject:
         # 从同一份快照取得渲染参数和用于核对结果的版本号
         state = self.editor.snapshot
         parameters = state.current_parameters
-        result = await asyncio.to_thread(self._render_preview, parameters, cancel)
+        # 重试时清除失败状态，过期任务的异常只属于发起渲染的版本
+        self._failed_preview_revision = None
+        try:
+            result = await asyncio.to_thread(self._render_preview, parameters, cancel)
+        except Exception:
+            if cancel is None or not cancel.is_set():
+                self._failed_preview_revision = state.revision
+            raise
 
         # WebP 编码期间仍可能换图或编辑，回到事件循环后再决定是否写入缓存
         if (
@@ -187,6 +200,7 @@ class ImageProject:
             original_metrics=self._original_metrics,
             parameters=self.editor.snapshot,
             preview=preview.snapshot if preview is not None else None,
+            preview_failed=self.preview_failed,
         )
 
     def get_preview_bytes(self, project_id: UUID, preview_key: str) -> bytes | None:

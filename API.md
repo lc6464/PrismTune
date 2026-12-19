@@ -71,8 +71,48 @@
 | `original_metrics` | 中性参数下的预览指标 |
 | `parameters` | `revision`、`current_parameters`、`suggested_parameters` 和 `history` |
 | `preview` | 当前预览的 `preview_key` 和 `metrics`，尚未就绪时为 `null` |
+| `preview_failed` | 当前版本的预览是否生成失败 |
 
 两组指标均包含 `brightness`、`contrast`、`noise` 和 `sharpness`。`brightness.luma_histogram` 为 256 个灰度区间的像素计数。
+
+#### 参数编辑、历史操作与预览重试
+
+以下方法仅允许本机客户端调用。`payload` 均需包含当前快照中的 `project_id` 和 `expected_revision`，后者取自 `parameters.revision`。
+
+| 方法 | 其他参数 | 行为 |
+| ---- | -------- | ---- |
+| `parameters.set` | `parameters`，非空参数补丁 | 一次提交一个或多个调节值 |
+| `history.undo` | 无 | 撤销一步 |
+| `history.redo` | 无 | 重做一步 |
+| `history.restore` | `target_id`，历史项 UUID | 跳转到基线或指定记录 |
+| `preview.retry` | 无 | 重新生成缺失的预览，复用正在执行的任务或已缓存的结果 |
+
+成功返回 `{"revision": 28}`，表示操作后的版本。有效编辑递增版本，状态未变化或重试预览时版本保持原值。
+
+`parameters.history` 中的 `cursor` 为已应用的操作数。值为 0 时指向 `baseline`，其余位置指向 `entries[cursor - 1]`。跳转使用对应项的 `id`。
+
+`parameters.set` 请求示例：
+
+```json
+{
+  "type": "request",
+  "id": "edit-1",
+  "method": "parameters.set",
+  "payload": {
+    "project_id": "08e61c59-3ec1-47ca-93d0-dfdf93399c1f",
+    "expected_revision": 27,
+    "parameters": {"exposure": 0.35, "gamma": 1.1}
+  }
+}
+```
+
+| 参数 | 范围（含端点） | 中性值 |
+| ---- | -------------- | ------ |
+| `exposure` | −3 至 3 EV | 0 |
+| `gamma` | 0.25 至 4 | 1 |
+| `contrast` | −1 至 1 | 0 |
+| `denoising` | 0 至 1 | 0 |
+| `sharpening` | 0 至 1 | 0 |
 
 ### 成功响应
 
@@ -107,10 +147,15 @@
 | code             | 条件                                   |
 | ---------------- | -------------------------------------- |
 | `INVALID_PARAMS` | 必要参数缺失、类型或取值不符合方法要求 |
+| `FORBIDDEN` | 客户端无项目写入权限 |
+| `PROJECT_CHANGED` | 无活动项目或项目标识已变化 |
+| `REVISION_CONFLICT` | 预期版本与当前版本不一致，`payload.revision` 为当前版本 |
 
 ### 项目状态事件
 
-每次连接建立或成功导入图片后，服务端主动发送 `project.state`，`payload` 与 `project.get_state` 的返回结构相同：
+连接建立、项目切换、有效编辑及预览生成成功或失败时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
+
+同一版本可收到多次更新。`preview` 为 `null` 时等待预览，若 `preview_failed` 为 `true` 则可调用 `preview.retry`。重试开始时仅向请求方返回响应，渲染结束后广播结果。预览就绪后使用快照中的 `preview_key` 获取图像。
 
 ```json
 {
