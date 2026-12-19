@@ -1,3 +1,6 @@
+// 控制请求等待响应的上限，单位为毫秒，预览渲染独立于请求完成
+const REQUEST_TIMEOUT = 10000;
+
 /**
  * 控制面传输连接的状态
  * @typedef {"closed" | "connecting" | "open" | "disconnected"} SocketStatus
@@ -10,13 +13,13 @@
  */
 
 /**
- * 服务端消息事件，data 为解析后的 JSON 值
+ * 服务端主动事件和无法关联到请求的协议错误
  * @event SocketConnection#message
  * @type {MessageEvent}
  */
 
 /**
- * WebSocket 控制面连接，负责消息接收、退避重连和主动关闭
+ * WebSocket 控制面连接，负责请求响应、事件分发和退避重连
  *
  * 构造后通过 connect() 启动，通过 close() 停止，关闭后可使用同一实例重新连接
  * @fires SocketConnection#statuschange
@@ -36,6 +39,10 @@ export class SocketConnection extends EventTarget {
 
 	#retryDelay = 1000;
 	#active = false;
+	#requestId = 0;
+
+	/** @type {Map<string, PromiseWithResolvers<object>>} */
+	#pending = new Map();
 
 
 	constructor() {
@@ -62,6 +69,35 @@ export class SocketConnection extends EventTarget {
 		this.#active = true;
 		this.#retryDelay = 1000;
 		this.#openSocket();
+	}
+
+	/**
+	 * 发送请求并等待对应的响应载荷
+	 * @param {string} method - 服务端方法名
+	 * @param {object | null} payload - 请求参数
+	 * @returns {Promise<any>}
+	 */
+	async request(method, payload = null) {
+		const socket = this.#socket;
+		if (socket?.readyState !== WebSocket.OPEN) {
+			throw new Error("服务尚未连接");
+		}
+
+		const id = String(++this.#requestId);
+		const pending = Promise.withResolvers();
+		this.#pending.set(id, pending);
+		const timer = setTimeout(() => {
+			// 超时后提交结果未知，重连时重新取得完整状态
+			pending.reject(new Error("请求超时，正在重新连接"));
+			socket.close(4001, "Request timeout");
+		}, REQUEST_TIMEOUT);
+		try {
+			socket.send(JSON.stringify({ type: "request", id, method, payload }));
+			return await pending.promise;
+		} finally {
+			clearTimeout(timer);
+			this.#pending.delete(id);
+		}
 	}
 
 	/** 停止自动重连并关闭物理连接，重复调用保持关闭状态 */
@@ -97,14 +133,26 @@ export class SocketConnection extends EventTarget {
 			if (this.#socket !== socket) {
 				return;
 			}
-			// 将解析后的 JSON 值通过消息事件交给业务层
+			let message;
 			try {
-				const message = JSON.parse(event.data);
-				this.dispatchEvent(new MessageEvent("message", { data: message }));
+				message = JSON.parse(event.data);
 			} catch {
 				// 浏览器关闭接口使用应用自定义错误码表示消息格式异常
 				socket.close(4002, "Invalid JSON");
+				return;
 			}
+
+			// 业务失败和协议错误保留原始消息，供调用方按类型和错误码处理
+			if (message.type === "response" || (message.type === "error" && message.request_id !== null)) {
+				const pending = this.#pending.get(message.request_id);
+				if (message.success) {
+					pending?.resolve(message.payload);
+				} else {
+					pending?.reject(new Error(message.message, { cause: message }));
+				}
+				return;
+			}
+			this.dispatchEvent(new MessageEvent("message", { data: message }));
 		});
 
 		socket.addEventListener("close", () => {
@@ -139,6 +187,11 @@ export class SocketConnection extends EventTarget {
 		}
 
 		this.#status = status;
+		if (status === "closed" || status === "disconnected") {
+			for (const pending of this.#pending.values()) {
+				pending.reject(new Error("服务连接已断开"));
+			}
+		}
 		this.dispatchEvent(new CustomEvent("statuschange", { detail: status }));
 	}
 }

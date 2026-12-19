@@ -12,6 +12,7 @@
 	<link rel="modulepreload" href="scripts/analysis.js" />
 	<link rel="modulepreload" href="scripts/images.js" />
 	<link rel="modulepreload" href="scripts/panels.js" />
+	<link rel="modulepreload" href="scripts/project.js" />
 	<link rel="modulepreload" href="scripts/socket.js" />
 	<script type="module" src="scripts/main.js"></script>
 </head>
@@ -40,7 +41,8 @@
 					<div class="file-actions">
 						<button type="button" disabled title="项目创建尚未接入">新建项目</button>
 						<button type="button" disabled title="项目读取尚未接入">打开项目</button>
-						<input type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif,.hif" hidden />
+						<input type="file"
+							accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif,.hif" hidden />
 						<button type="button" id="import-image" disabled>导入图片</button>
 						<button type="button" disabled title="图像导出尚未接入">导出图像</button>
 					</div>
@@ -67,8 +69,8 @@
 						<button type="button" disabled>对比</button>
 					</div>
 					<div role="group" aria-label="预览操作">
-						<button type="button" disabled>撤销</button>
-						<button type="button" disabled>重做</button>
+						<button type="button" id="undo" disabled>撤销</button>
+						<button type="button" id="redo" disabled>重做</button>
 						<button type="button" disabled>适应窗口</button>
 					</div>
 				</header>

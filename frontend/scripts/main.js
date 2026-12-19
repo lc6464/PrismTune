@@ -1,6 +1,7 @@
 import { showAnalysis } from "./analysis.js";
 import { importImage, previewUrl } from "./images.js";
 import { initializePanels } from "./panels.js";
+import { ProjectClient } from "./project.js";
 import { SocketConnection } from "./socket.js";
 
 initializePanels();
@@ -16,6 +17,10 @@ const previewStage = document.querySelector(".preview-stage");
 const previewFooter = document.querySelector(".preview>footer");
 const importHint = previewFooter.textContent;
 const previewSize = document.querySelector("#preview-size");
+const undoButton = document.querySelector("#undo");
+const redoButton = document.querySelector("#redo");
+const connection = new SocketConnection();
+const client = new ProjectClient(connection);
 
 let synchronized = false;
 let importing = false;
@@ -56,7 +61,7 @@ fileInput.addEventListener("change", async () => {
 
 /**
  * 根据项目快照更新原图信息和预览
- * @param {{project_id: string, source_image: {width: number, height: number, bit_depth: number}, preview: {preview_key: string, metrics: import("./analysis.js").ImageMetrics} | null, preview_failed: boolean} | null} project - 当前项目
+ * @param {import("./project.js").ProjectSnapshot | null} project - 当前项目
  */
 async function showProject(project) {
 	projectStatus.textContent = project ? "已打开项目" : "未打开项目";
@@ -79,7 +84,7 @@ async function showProject(project) {
 	previewFooter.textContent = `原图 ${width} × ${height} px`;
 	if (!project.preview) {
 		if (project.preview_failed) {
-			previewStage.textContent = "预览生成失败";
+			previewStage.replaceChildren(retryButton);
 			previewSize.textContent = "预览生成失败";
 		} else {
 			showPreviewLoading("正在生成预览");
@@ -126,10 +131,50 @@ function showPreviewLoading(message) {
 	previewSize.textContent = message;
 }
 
-const connection = new SocketConnection();
+const retryButton = document.createElement("button");
+retryButton.type = "button";
+retryButton.textContent = "重新生成预览";
+retryButton.addEventListener("click", async () => {
+	const project = client.snapshot;
+	showPreviewLoading("正在生成预览");
+	try {
+		await client.retryPreview();
+	} catch (error) {
+		// 新快照可能已替换失败的预览
+		if (client.snapshot === project) {
+			previewStage.replaceChildren(retryButton);
+			previewSize.textContent = error.message;
+		}
+	}
+});
+
+/** 根据历史游标和连接状态更新预览操作 */
+function updatePreviewActions() {
+	const history = client.snapshot?.parameters.history;
+	undoButton.disabled = !history || history.cursor === 0;
+	redoButton.disabled = !history || history.cursor === history.entries.length;
+	retryButton.disabled = !synchronized;
+}
+
+/** 展示当前项目的历史操作错误 */
+async function navigateHistory(operation) {
+	const projectId = client.snapshot?.project_id;
+	try {
+		await operation;
+	} catch (error) {
+		if (client.snapshot?.project_id === projectId) {
+			projectStatus.textContent = error.message;
+		}
+	}
+}
+
+undoButton.addEventListener("click", () => navigateHistory(client.undo()));
+redoButton.addEventListener("click", () => navigateHistory(client.redo()));
+
 connection.addEventListener("statuschange", event => {
 	synchronized = false;
 	updateImportButton();
+	updatePreviewActions();
 	const status = /** @type {CustomEvent<import("./socket.js").SocketStatus>} */ (event).detail;
 	const labels = {
 		closed: "连接已关闭",
@@ -140,16 +185,13 @@ connection.addEventListener("statuschange", event => {
 	serviceStatus.textContent = labels[status];
 	serviceStatus.dataset.state = (status === "disconnected" || status === "closed") ? "offline" : "pending";
 });
-connection.addEventListener("message", event => {
-	const message = /** @type {MessageEvent} */ (event).data;
-	// 收到服务端权威快照后，将界面标记为同步就绪
-	if (message.type === "event" && message.event === "project.state") {
-		synchronized = true;
-		updateImportButton();
-		showProject(message.payload.project);
-		serviceStatus.textContent = "服务已连接";
-		serviceStatus.dataset.state = "online";
-	}
+client.addEventListener("change", () => {
+	synchronized = true;
+	updateImportButton();
+	updatePreviewActions();
+	showProject(client.snapshot);
+	serviceStatus.textContent = "服务已连接";
+	serviceStatus.dataset.state = "online";
 });
 
 connection.connect();

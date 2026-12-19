@@ -1,0 +1,151 @@
+/**
+ * @typedef {{exposure: number, gamma: number, contrast: number, denoising: number, sharpening: number}} ImageParameters
+ * @typedef {{id: string, parameters: ImageParameters}} HistoryEntry
+ * @typedef {{baseline: HistoryEntry, entries: HistoryEntry[], cursor: number, limit: number}} ParameterHistory
+ * @typedef {{revision: number, current_parameters: ImageParameters, suggested_parameters: ImageParameters | null, history: ParameterHistory}} ParameterSnapshot
+ */
+
+/**
+ * 当前项目的服务端快照
+ * @typedef {object} ProjectSnapshot
+ * @property {string} project_id
+ * @property {{width: number, height: number, bit_depth: number, sha256: string}} source_image
+ * @property {import("./analysis.js").ImageMetrics} original_metrics
+ * @property {ParameterSnapshot} parameters
+ * @property {{preview_key: string, metrics: import("./analysis.js").ImageMetrics} | null} preview
+ * @property {boolean} preview_failed
+ */
+
+/**
+ * 同步活动项目快照，按提交顺序执行带版本的项目操作
+ * @fires ProjectClient#change 每次收到完整快照时触发
+ */
+export class ProjectClient extends EventTarget {
+	#connection;
+
+	/** @type {ProjectSnapshot | null} */
+	#snapshot = null;
+
+	// 每次换图或重连后重新建立提交上下文
+	/** @type {{id: string, revision: number, pending: Promise<void>} | null} */
+	#session = null;
+
+	/** @param {import("./socket.js").SocketConnection} connection - 项目使用的控制连接 */
+	constructor(connection) {
+		super();
+		this.#connection = connection;
+		connection.addEventListener("statuschange", () => {
+			this.#session = null;
+			this.#snapshot = null;
+		});
+		connection.addEventListener("message", event => {
+			const message = /** @type {MessageEvent} */ (event).data;
+			if (message.type === "event" && message.event === "project.state") {
+				this.#update(message.payload.project);
+			}
+		});
+	}
+
+	/** 最近一次同步的完整项目快照 */
+	get snapshot() {
+		return this.#snapshot;
+	}
+
+	/**
+	 * 应用服务端快照，同一版本的预览变化也会触发更新
+	 * @param {ProjectSnapshot | null} project - 当前活动项目
+	 */
+	#update(project) {
+		if (!project) {
+			this.#session = null;
+		} else if (this.#session?.id !== project.project_id) {
+			this.#session = {
+				id: project.project_id,
+				revision: project.parameters.revision,
+				pending: Promise.resolve(),
+			};
+		} else {
+			// 已确认的编辑可能仍在等待对应的广播
+			this.#session.revision = Math.max(this.#session.revision, project.parameters.revision);
+		}
+		this.#snapshot = project;
+		this.dispatchEvent(new Event("change"));
+	}
+
+	/**
+	 * 依次发送项目操作，前一次提交失败时放弃依赖它的后续操作
+	 * @param {string} method - 项目操作方法名
+	 * @param {object} fields - 操作所需的附加参数
+	 */
+	async #submit(method, fields = {}) {
+		const session = this.#session;
+		if (!session) {
+			throw new Error("当前没有已同步的项目");
+		}
+
+		// 串行等待响应，换图和断线会使旧操作失效
+		const operation = session.pending.then(() => this.#send(session, method, fields));
+		session.pending = operation;
+		try {
+			await operation;
+		} finally {
+			if (session.pending === operation) {
+				session.pending = Promise.resolve();
+			}
+		}
+	}
+
+	/** 用最近确认的版本提交操作，冲突时重新同步完整快照 */
+	async #send(session, method, fields) {
+		if (session !== this.#session) {
+			throw new Error("项目已切换或连接已断开");
+		}
+		try {
+			const result = await this.#connection.request(method, {
+				project_id: session.id,
+				expected_revision: session.revision,
+				...fields,
+			});
+			session.revision = Math.max(session.revision, result.revision);
+		} catch (error) {
+			if (session === this.#session && ["PROJECT_CHANGED", "REVISION_CONFLICT"].includes(error.cause?.code)) {
+				const state = await this.#connection.request("project.get_state");
+				if (session === this.#session) {
+					this.#update(state.project);
+				}
+			}
+			throw error;
+		}
+	}
+
+	/**
+	 * 一次提交一组调节值
+	 * @param {Partial<ImageParameters>} parameters - 需要修改的参数
+	 */
+	setParameters(parameters) {
+		return this.#submit("parameters.set", { parameters: { ...parameters } });
+	}
+
+	/** 撤销一步 */
+	undo() {
+		return this.#submit("history.undo");
+	}
+
+	/** 重做一步 */
+	redo() {
+		return this.#submit("history.redo");
+	}
+
+	/**
+	 * 恢复指定历史项或基线
+	 * @param {string} targetId - 历史项或基线的 UUID
+	 */
+	restore(targetId) {
+		return this.#submit("history.restore", { target_id: targetId });
+	}
+
+	/** 请求重新生成当前预览 */
+	retryPreview() {
+		return this.#submit("preview.retry");
+	}
+}
