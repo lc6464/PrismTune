@@ -10,12 +10,17 @@ import imagecodecs
 import numpy as np
 import pillow_heif
 from PIL import Image, ImageCms, features
+from PIL.JpegImagePlugin import get_sampling
 
+from prismtune.image.core import validate_image
 from prismtune.image.io import (
     MAX_IMAGE_DIMENSION,
     MAX_IMAGE_PIXELS,
     OUTPUT_FORMATS,
+    EncoderUnavailableError,
+    _ExportEncodingSpec,
     ImageDecodeError,
+    ImageEncodingSizeError,
     _check_image_dimensions,
     decode_image,
     encode_image,
@@ -644,7 +649,7 @@ class EncodeImageTests(unittest.TestCase):
             [[[0.0, 0.5, 1.0], [0.1, 0.2, 0.3]]],
             dtype=np.float32,
         )
-        expected = np.rint(image * np.float32(255.0)).astype(np.uint8)
+        expected = np.rint(image.astype(np.float64) * 255).astype(np.uint8)
 
         encoded = encode_image(image, format="PNG")
         with Image.open(BytesIO(encoded)) as decoded:
@@ -655,7 +660,7 @@ class EncodeImageTests(unittest.TestCase):
     @unittest.skipUnless(WEBP_AVAILABLE, "Pillow build has no WebP support")
     def test_lossless_webp_preserves_quantized_rgb8(self) -> None:
         image = _float_image()
-        expected = np.rint(image * np.float32(255.0)).astype(np.uint8)
+        expected = np.rint(image.astype(np.float64) * 255).astype(np.uint8)
 
         encoded = encode_image(image, format="WEBP", quality=80, lossless=True)
         with Image.open(BytesIO(encoded)) as decoded:
@@ -666,7 +671,7 @@ class EncodeImageTests(unittest.TestCase):
     @unittest.skipUnless(WEBP_AVAILABLE, "Pillow build has no WebP support")
     def test_lossy_webp_is_decodable_with_reasonable_error(self) -> None:
         image = _float_image(16, 16)
-        expected = np.rint(image * np.float32(255.0)).astype(np.uint8)
+        expected = np.rint(image.astype(np.float64) * 255).astype(np.uint8)
 
         encoded = encode_image(image, format="WEBP", quality=90, lossless=False)
         with Image.open(BytesIO(encoded)) as decoded:
@@ -680,7 +685,7 @@ class EncodeImageTests(unittest.TestCase):
 
     def test_jpeg_has_reasonable_lossy_error(self) -> None:
         image = _float_image(16, 16)
-        expected = np.rint(image * np.float32(255.0)).astype(np.uint8)
+        expected = np.rint(image.astype(np.float64) * 255).astype(np.uint8)
 
         encoded = encode_image(image, format="JPEG", quality=92)
         with Image.open(BytesIO(encoded)) as decoded:
@@ -730,6 +735,23 @@ class EncodeImageTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             encode_image(image, format="WEBP", lossless=1)
 
+    def test_validate_input_requires_bool_before_scans_or_allocations(self) -> None:
+        for value in (0, 1, None, "false", [], np.bool_(True)):
+            with self.subTest(value=value):
+                with patch("prismtune.image.io.validate_image", side_effect=AssertionError("非法标量触发像素扫描")) as validate:
+                    with patch("prismtune.image.io._quantize_rgb_strips", side_effect=AssertionError("非法标量触发量化")) as quantize:
+                        with self.assertRaises(TypeError):
+                            encode_image(None, validate_input=value)
+                validate.assert_not_called()
+                quantize.assert_not_called()
+        image = _float_image()
+        with patch("prismtune.image.io.validate_image", wraps=validate_image) as validate:
+            checked = encode_image(image, validate_input=True)
+            validate.assert_called_once_with(image)
+        with patch("prismtune.image.io.validate_image", side_effect=AssertionError):
+            trusted = encode_image(image, validate_input=False)
+        self.assertEqual(checked, trusted)
+
     def test_reuses_image_core_validation(self) -> None:
         valid = _float_image()
         invalid = (
@@ -759,7 +781,7 @@ class EncodeImageTests(unittest.TestCase):
         base = _float_image(4, 10)
         image = base[:, ::2, :]
         self.assertFalse(image.flags.c_contiguous)
-        expected = np.rint(image * np.float32(255.0)).astype(np.uint8)
+        expected = np.rint(image.astype(np.float64) * 255).astype(np.uint8)
 
         encoded = encode_image(image, format="PNG")
         with Image.open(BytesIO(encoded)) as decoded:
@@ -822,7 +844,7 @@ class EncodeImageTests(unittest.TestCase):
     @unittest.skipUnless(WEBP_AVAILABLE, "Pillow build has no WebP support")
     def test_lossless_webp_quality_changes_effort_not_decoded_pixels(self) -> None:
         image = _float_image(16, 16)
-        expected = np.rint(image * np.float32(255.0)).astype(np.uint8)
+        expected = np.rint(image.astype(np.float64) * 255).astype(np.uint8)
 
         for quality in (1, 50, 100):
             with self.subTest(quality=quality):
@@ -842,6 +864,208 @@ class EncodeImageTests(unittest.TestCase):
         with Image.open(BytesIO(encoded)) as decoded:
             self.assertNotIn("icc_profile", decoded.info)
             self.assertFalse(decoded.getexif())
+
+    def test_encoding_spec_rejects_invalid_construction(self) -> None:
+        for name, options, error in (
+            ("BMP", {}, ValueError),
+            ("PNG", {"png_bit_depth": 12}, ValueError),
+            ("JPEG", {"quality": True}, TypeError),
+            ("WEBP", {"lossless": 1}, TypeError),
+            ("PNG", {"media_type": "image/jpeg"}, TypeError),
+        ):
+            with self.subTest(format=name, options=options), self.assertRaises(error):
+                _ExportEncodingSpec(name, **options)
+
+    def test_high_entropy_jpeg_uses_full_chroma_sampling(self) -> None:
+        # 随机颜色使压缩后的数据量足以触发优化编码的缓冲区问题。
+        pixels = np.random.default_rng(71).integers(0, 256, (512, 512, 3), dtype=np.uint8)
+        image = pixels.astype(np.float32) / 255
+        for quality in (None, 100):
+            with self.subTest(quality=quality):
+                data = encode_image(image, "JPEG", quality=quality)
+                with Image.open(BytesIO(data)) as decoded:
+                    decoded.load()
+                    self.assertEqual(decoded.format, "JPEG")
+                    self.assertEqual(decoded.size, (512, 512))
+                    self.assertEqual(get_sampling(decoded), 0)
+
+    @unittest.skipUnless("HEIF" in OUTPUT_FORMATS, "当前环境缺少 HEVC 编码器")
+    def test_heic_preserves_extreme_aspect_ratios(self) -> None:
+        for width, height in ((8192, 16), (MAX_IMAGE_DIMENSION, 1), (1, MAX_IMAGE_DIMENSION)):
+            with self.subTest(width=width, height=height):
+                image = np.zeros((height, width, 3), dtype=np.float32)
+                image[: max(1, height // 2), : max(1, width // 2)] = 1
+                data = encode_image(image, "HEIC")
+                with Image.open(BytesIO(data)) as decoded:
+                    self.assertEqual(decoded.format, "HEIF")
+                    self.assertEqual(decoded.size, (width, height))
+                    self.assertGreater(min(decoded.getpixel((0, 0))), 127)
+                    self.assertLess(max(decoded.getpixel((width - 1, height - 1))), 128)
+
+    def test_heic_retry_distinguishes_size_rejection_from_internal_failure(self) -> None:
+        rejection = RuntimeError("x265 encoder could not be opened with the given parameters")
+        for failure, expected in (
+            (rejection, ImageEncodingSizeError),
+            (RuntimeError("模拟内部编码故障"), RuntimeError),
+        ):
+            with self.subTest(failure=str(failure)), patch(
+                "prismtune.image.io.OUTPUT_FORMATS", OUTPUT_FORMATS | {"HEIF"}
+            ), patch.object(Image.Image, "save", side_effect=[rejection, failure]) as save:
+                with self.assertRaises(expected) as caught:
+                    encode_image(_float_image(), "HEIC")
+                self.assertIs(type(caught.exception), expected)
+                self.assertIs(caught.exception.__cause__, failure)
+                self.assertEqual(save.call_count, 2)
+                self.assertEqual(save.call_args.kwargs["tile_size"], 256)
+                self.assertEqual(save.call_args.kwargs["chroma"], "444")
+
+    def test_heic_does_not_retry_unrelated_encoder_failure(self) -> None:
+        failure = OSError("模拟编码器写入失败")
+        with patch(
+            "prismtune.image.io.OUTPUT_FORMATS", OUTPUT_FORMATS | {"HEIF"}
+        ), patch.object(Image.Image, "save", side_effect=failure) as save:
+            with self.assertRaises(RuntimeError) as caught:
+                encode_image(_float_image(), "HEIC")
+            self.assertIs(caught.exception.__cause__, failure)
+            save.assert_called_once()
+
+    def test_rgb8_rounds_once_on_both_sides_of_half_integers(self) -> None:
+        # 取每个半整数附近最接近的 float32，按输入的实际数值独立舍入。
+        levels = ((np.arange(255) + 0.5) / 255).astype(np.float32)
+        image = np.stack(
+            [np.nextafter(levels, 0), levels, np.nextafter(levels, 1)], axis=-1
+        )[None, ...]
+        image.flags.writeable = False
+        expected = np.array(
+            [round(float(value) * 255) for value in image.flat], dtype=np.uint8
+        ).reshape(image.shape)
+        for fmt, options in (("PNG", {}), ("WEBP", {"lossless": True})):
+            with self.subTest(format=fmt):
+                encoded = encode_image(image, fmt, **options)
+                with Image.open(BytesIO(encoded)) as decoded:
+                    np.testing.assert_array_equal(np.asarray(decoded), expected)
+
+    def test_png16_rounds_once_at_half_integer_boundaries(self) -> None:
+        # 前两项在精确乘积的半整数两侧，若先按单精度相乘，两项均会变成半整数。
+        values = np.array([0.5810101628303528, 0.500030517578125, 0.5], dtype=np.float32)
+        expected = [round(float(value) * 65535) for value in values]
+        encoded = encode_image(values.reshape(1, 1, 3), "PNG", png_bit_depth=16)
+        np.testing.assert_array_equal(imagecodecs.png_decode(encoded)[0, 0], expected)
+
+    def test_png16_preserves_distinct_rgb_and_lsb_values(self) -> None:
+        # 构造三通道互不相同且包含相邻最低有效位的 16 位样本
+        samples = np.array(
+            [
+                [[0, 1, 255], [256, 257, 32768], [32769, 65534, 65535]],
+                [[1, 256, 32769], [255, 257, 65535], [32768, 0, 65534]],
+            ],
+            dtype=np.uint16,
+        )
+        image = samples.astype(np.float32) / np.float32(65535.0)
+        before = image.copy()
+        image.flags.writeable = False
+
+        encoded = encode_image(image, format="PNG", png_bit_depth=16)
+
+        # 独立核对 PNG 文件签名、IHDR 16 位深与 RGB 真彩色类型（color type = 2）
+        self.assertTrue(encoded.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(encoded[12:16], b"IHDR")
+        self.assertEqual(encoded[24], 16)
+        self.assertEqual(encoded[25], 2)
+
+        decoded_raw = imagecodecs.png_decode(encoded)
+        self.assertEqual(decoded_raw.dtype, np.uint16)
+        np.testing.assert_array_equal(decoded_raw, samples)
+        np.testing.assert_array_equal(image, before)
+
+    def test_png16_roundtrip_with_neutral_and_non_neutral_render(self) -> None:
+        samples = np.array(
+            [
+                [[0, 257, 32768], [32769, 40000, 65535]],
+                [[1, 255, 256], [16384, 49152, 65534]],
+            ],
+            dtype=np.uint16,
+        )
+        source_png16 = bytes(imagecodecs.png_encode(samples, level=6))
+
+        decoded, bit_depth = decode_image(source_png16)
+        self.assertEqual(bit_depth, 16)
+
+        neutral = render_image(decoded, ImageParameters())
+        neutral_png16 = encode_image(neutral, format="PNG", png_bit_depth=16)
+        self.assertEqual(neutral_png16[24], 16)
+        np.testing.assert_array_equal(imagecodecs.png_decode(neutral_png16), samples)
+
+        # 默认 PNG 仍保持 8 位向后兼容
+        default_png8 = encode_image(neutral, format="PNG")
+        self.assertEqual(default_png8[24], 8)
+        self.assertEqual(imagecodecs.png_decode(default_png8).dtype, np.uint8)
+
+        # 非中性渲染后按 65535 就近舍入到 16 位
+        adjusted = render_image(
+            decoded, ImageParameters(exposure=0.35, contrast=0.25)
+        )
+        adjusted_png16 = encode_image(adjusted, format="PNG", png_bit_depth=16)
+        expected = np.rint(adjusted.astype(np.float64) * 65535).astype(np.uint16)
+        self.assertEqual(adjusted_png16[24], 16)
+        np.testing.assert_array_equal(imagecodecs.png_decode(adjusted_png16), expected)
+
+    def test_png_bit_depth_validation_rejects_invalid_values_before_image_scan(
+        self,
+    ) -> None:
+        image = _float_image()
+        type_cases = (True, False, "16", 16.0)
+        for bad_depth in type_cases:
+            with self.subTest(png_bit_depth=bad_depth):
+                with patch("prismtune.image.io.validate_image") as validate:
+                    with self.assertRaises(TypeError):
+                        encode_image(image, format="PNG", png_bit_depth=bad_depth)
+                validate.assert_not_called()
+
+        value_cases = (
+            ("PNG", 0),
+            ("PNG", 12),
+            ("PNG", 32),
+            ("JPEG", 8),
+            ("JPEG", 16),
+            ("WEBP", 16),
+        )
+        for fmt, bad_depth in value_cases:
+            with self.subTest(format=fmt, png_bit_depth=bad_depth):
+                with patch("prismtune.image.io.validate_image") as validate:
+                    with self.assertRaises(ValueError):
+                        encode_image(image, format=fmt, png_bit_depth=bad_depth)
+                validate.assert_not_called()
+
+        if "HEIF" in OUTPUT_FORMATS:
+            with patch("prismtune.image.io.validate_image") as validate:
+                with self.assertRaises(ValueError):
+                    encode_image(image, format="HEIC", png_bit_depth=16)
+            validate.assert_not_called()
+
+    def test_heic_unavailable_raises_encoder_unavailable_error(self) -> None:
+        image = _float_image()
+        without_heif = OUTPUT_FORMATS - {"HEIF"}
+        with patch("prismtune.image.io.OUTPUT_FORMATS", without_heif):
+            with patch("prismtune.image.io.validate_image") as validate:
+                with self.assertRaises(EncoderUnavailableError):
+                    encode_image(image, format="HEIC")
+        validate.assert_not_called()
+
+    def test_strip_quantization_with_partial_last_strip_matches_full_array(
+        self,
+    ) -> None:
+        # 图像高度跨越多个行带，并保留一个不满行带的尾部。
+        rng = np.random.default_rng(2026)
+        image = rng.random((300, 17, 3), dtype=np.float32)
+
+        expected_u8 = np.rint(image.astype(np.float64) * 255).astype(np.uint8)
+        encoded_u8 = encode_image(image, format="PNG", png_bit_depth=8)
+        np.testing.assert_array_equal(imagecodecs.png_decode(encoded_u8), expected_u8)
+
+        expected_u16 = np.rint(image.astype(np.float64) * 65535).astype(np.uint16)
+        encoded_u16 = encode_image(image, format="PNG", png_bit_depth=16)
+        np.testing.assert_array_equal(imagecodecs.png_decode(encoded_u16), expected_u16)
 
 
 class ImageSizeLimitTests(unittest.TestCase):

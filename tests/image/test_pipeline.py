@@ -12,7 +12,7 @@ from prismtune.image.algorithms import (
     bilateral_filter,
     unsharp_mask,
 )
-from prismtune.image.pipeline import render_image
+from prismtune.image.pipeline import apply_adjustments_in_place, render_image
 from prismtune.models.parameters import ImageParameters
 
 STAGES = (
@@ -224,6 +224,30 @@ class PipelineStrengthTests(unittest.TestCase):
 
 
 class PipelineOutputRangeTests(unittest.TestCase):
+    def test_contrast_clipping_in_simulation_and_rendering(self) -> None:
+        # 黑白端点裁剪后与输入相同，加入中间色值才能识别跳过对比度的情况。
+        source = np.array([[[0.0, 0.5, 1.0], [0.25, 0.75, 0.875]]], dtype=np.float32)
+        source.flags.writeable = False
+        params = ImageParameters(contrast=1.0)
+
+        # 相对中灰的偏差放大到 1.5 倍，建议模拟需要保留两端的越界值。
+        work = source.copy()
+        simulated = apply_adjustments_in_place(work, params)
+        self.assertIs(simulated, work)
+        np.testing.assert_array_equal(
+            simulated, [[[-0.25, 0.5, 1.25], [0.125, 0.875, 1.0625]]]
+        )
+
+        expected = [[[0.0, 0.5, 1.0], [0.125, 0.875, 1.0]]]
+        rendered = render_image(source, params)
+        self.assertFalse(np.shares_memory(rendered, source))
+        np.testing.assert_array_equal(rendered, expected)
+
+        writable = source.copy()
+        result = render_image(writable, params, in_place=True)
+        self.assertIs(result, writable)
+        np.testing.assert_array_equal(result, expected)
+
     def test_unsharp_overshoot_is_clipped_to_unit_range(self) -> None:
         source = _step_edge()
         params = ImageParameters(sharpening=1.0)

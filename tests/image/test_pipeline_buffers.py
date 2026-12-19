@@ -149,6 +149,35 @@ class PipelineBufferTests(unittest.TestCase):
                 self.assertIs(operation(image), image)
                 np.testing.assert_array_equal(image, reference)
 
+    def test_render_image_in_place_rejects_invalid_type_and_readonly_source(
+        self,
+    ) -> None:
+        source = np.full((6, 8, 3), 0.4, dtype=np.float32)
+        params = ImageParameters(exposure=0.25, contrast=0.2)
+
+        for bad_in_place in (1, 0, "true", None):
+            with self.subTest(in_place=bad_in_place):
+                with patch("prismtune.image.pipeline.validate_image") as validate:
+                    with self.assertRaises(TypeError):
+                        pipeline.render_image(source, params, in_place=bad_in_place)
+                validate.assert_not_called()
+
+        readonly = source.copy()
+        readonly.flags.writeable = False
+        before = readonly.copy()
+        with patch.object(pipeline, "validate_image", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "in_place=True"):
+                pipeline.render_image(readonly, params, in_place=True)
+            with self.assertRaises(TypeError):
+                pipeline.render_image(None, params, in_place=True)
+        np.testing.assert_array_equal(readonly, before)
+
+        writable = source.copy()
+        expected = pipeline.render_image(source, params)
+        actual = pipeline.render_image(writable, params, in_place=True)
+        self.assertIs(actual, writable)
+        np.testing.assert_array_equal(actual, expected)
+
 
 OPERATIONS = (
     (bilateral_filter, {"radius": 1}, "bilateral", "validate_bilateral_parameters"),
