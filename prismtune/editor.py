@@ -3,7 +3,7 @@
 from typing import Self
 
 from .history import ParameterHistory
-from .models.parameters import ImageParameters
+from .models.parameters import ImageParameters, SuggestedParameters
 from .models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from .models.snapshot import ParameterSnapshot
 
@@ -50,6 +50,13 @@ class ParameterEditor:
     @property
     def snapshot(self) -> ParameterSnapshot:
         """当前参数状态的只读快照"""
+        return self._snapshot
+
+    def set_suggestions(self, suggestions: SuggestedParameters) -> ParameterSnapshot:
+        """将原图建议合入最新快照，保留编辑版本和历史位置"""
+        self._snapshot = self._snapshot.model_copy(
+            update={"suggested_parameters": suggestions}
+        )
         return self._snapshot
 
     def commit(self, update: ParameterUpdate) -> ParameterSnapshot:

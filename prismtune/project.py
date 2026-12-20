@@ -15,8 +15,14 @@ from .image.io import encode_image
 from .image.metrics import compute_image_metrics
 from .image.pipeline import render_image
 from .image.preview import prepare_preview_from_bytes
-from .models.parameters import ImageParameters
-from .models.project import PreviewSnapshot, ProjectSnapshot, SourceImageInfo
+from .image.suggestions.pipeline import suggest_parameters
+from .models.parameters import ImageParameters, SuggestedParameters
+from .models.project import (
+    PreviewSnapshot,
+    ProjectSnapshot,
+    SourceImageInfo,
+    SuggestionStatus,
+)
 from .models.snapshot import ParameterSnapshot
 
 # 单个项目的预览缓存容量，包含当前预览
@@ -47,6 +53,7 @@ class ImageProject:
             else ParameterEditor()
         )
         self._project_id = uuid4()
+        self.suggestion_status: SuggestionStatus = "idle"
 
         # 从原始文件逐通道缩图，省去全分辨率三通道浮点数组
         # 保留只读预览源图，后续调节均从同一份像素数据开始
@@ -98,6 +105,20 @@ class ImageProject:
     def source_preview(self) -> np.ndarray:
         """交互渲染共用的只读预览源图"""
         return self._source_preview
+
+    def compute_suggestions(self) -> SuggestedParameters:
+        """基于只读预览源图和同尺度原图指标计算调节建议"""
+        result = suggest_parameters(
+            self.source_preview,
+            original_metrics=self._original_metrics,
+            validate_input=False,
+        )
+
+        # 取组合安全回退后的最终值，仅用初始降噪诊断判断该项是否可用
+        values = result.parameters.model_dump()
+        if not result.initial_denoising.is_available:
+            values["denoising"] = None
+        return SuggestedParameters.model_validate(values)
 
     def _render_preview(
         self, parameters: ImageParameters, cancel: Event | None = None
@@ -199,6 +220,7 @@ class ImageProject:
             source_image=self._source_image,
             original_metrics=self._original_metrics,
             parameters=self.editor.snapshot,
+            suggestion_status=self.suggestion_status,
             preview=preview.snapshot if preview is not None else None,
             preview_failed=self.preview_failed,
         )

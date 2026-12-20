@@ -1,6 +1,14 @@
 """图像处理参数的定义与校验"""
 
+from typing import Annotated
+
 from pydantic import BaseModel, ConfigDict, Field
+
+# 手动调节和建议快照共用取值边界
+Exposure = Annotated[float, Field(ge=-3.0, le=3.0)]
+Gamma = Annotated[float, Field(ge=0.25, le=4.0)]
+Contrast = Annotated[float, Field(ge=-1.0, le=1.0)]
+Strength = Annotated[float, Field(ge=0.0, le=1.0)]
 
 
 class ImageParameters(BaseModel):
@@ -14,24 +22,16 @@ class ImageParameters(BaseModel):
         validate_default=True,
     )
 
-    exposure: float = Field(
-        default=0.0, ge=-3.0, le=3.0, description="曝光补偿（EV），增大时提亮"
-    )
-    gamma: float = Field(
+    exposure: Exposure = Field(default=0.0, description="曝光补偿，增大时提亮")
+    gamma: Gamma = Field(
         default=1.0,
-        ge=0.25,
-        le=4.0,
         description="编码域 Gamma 调节，指数为 1/gamma，增大时提亮",
     )
-    contrast: float = Field(
-        default=0.0, ge=-1.0, le=1.0, description="对比度调节，0 为中性，正值增强对比度"
+    contrast: Contrast = Field(
+        default=0.0, description="对比度调节，0 为中性，正值增强对比度"
     )
-    denoising: float = Field(
-        default=0.0, ge=0.0, le=1.0, description="降噪强度，0 为关闭"
-    )
-    sharpening: float = Field(
-        default=0.0, ge=0.0, le=1.0, description="锐化强度，0 为关闭"
-    )
+    denoising: Strength = Field(default=0.0, description="降噪强度，0 为关闭")
+    sharpening: Strength = Field(default=0.0, description="锐化强度，0 为关闭")
 
     @classmethod
     def definitions(cls) -> dict[str, dict[str, float]]:
@@ -46,3 +46,16 @@ class ImageParameters(BaseModel):
             }
             for name, field in cls.model_json_schema()["properties"].items()
         }
+
+
+class SuggestedParameters(BaseModel):
+    """基于原图生成并通过组合安全校验的各项调节建议"""
+
+    model_config = ImageParameters.model_config
+
+    exposure: Exposure
+    gamma: Gamma
+    contrast: Contrast
+    # 噪声无法可靠估计时保留当前降噪强度，零值则表示建议关闭降噪
+    denoising: Strength | None
+    sharpening: Strength

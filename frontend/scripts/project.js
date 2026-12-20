@@ -2,7 +2,8 @@
  * @typedef {{exposure: number, gamma: number, contrast: number, denoising: number, sharpening: number}} ImageParameters
  * @typedef {{id: string, parameters: ImageParameters}} HistoryEntry
  * @typedef {{baseline: HistoryEntry, entries: HistoryEntry[], cursor: number, limit: number}} ParameterHistory
- * @typedef {{revision: number, current_parameters: ImageParameters, suggested_parameters: ImageParameters | null, history: ParameterHistory}} ParameterSnapshot
+ * @typedef {Omit<ImageParameters, "denoising"> & {denoising: number | null}} SuggestedParameters
+ * @typedef {{revision: number, current_parameters: ImageParameters, suggested_parameters: SuggestedParameters | null, history: ParameterHistory}} ParameterSnapshot
  */
 
 /**
@@ -12,6 +13,7 @@
  * @property {{width: number, height: number, bit_depth: number, sha256: string}} source_image
  * @property {import("./analysis.js").ImageMetrics} original_metrics
  * @property {ParameterSnapshot} parameters
+ * @property {"idle" | "computing" | "failed"} suggestion_status
  * @property {{preview_key: string, metrics: import("./analysis.js").ImageMetrics} | null} preview
  * @property {boolean} preview_failed
  */

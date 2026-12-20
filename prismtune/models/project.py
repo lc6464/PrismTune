@@ -1,11 +1,14 @@
 """活动项目的图像信息与状态快照"""
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..image.metrics import ImageMetrics
 from .snapshot import ParameterSnapshot
+
+type SuggestionStatus = Literal["idle", "computing", "failed"]
 
 
 class SourceImageInfo(BaseModel):
@@ -40,6 +43,7 @@ class ProjectSnapshot(BaseModel):
     # 原图与调节后的图像使用相同的预览分辨率计算指标
     original_metrics: ImageMetrics
     parameters: ParameterSnapshot
+    suggestion_status: SuggestionStatus
     # 当前参数对应的预览尚未就绪时为 None
     preview: PreviewSnapshot | None
     # 当前版本渲染失败时允许客户端重新请求生成预览

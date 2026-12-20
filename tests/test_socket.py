@@ -15,10 +15,96 @@ from PIL import Image
 from prismtune import project as project_module
 from prismtune.connection import ClientConnection
 from prismtune.editor import ParameterEditor, RevisionConflictError
+from prismtune.models.parameters import ImageParameters, SuggestedParameters
 from prismtune.models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from prismtune.models.socket import SocketRequest
 from prismtune.project import ImageProject
 from prismtune.socket import SocketServer
+
+
+class SuggestionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        with BytesIO() as data:
+            Image.new("RGB", (32, 32)).save(data, "PNG")
+            self.project = ImageProject(data.getvalue())
+        self.save = Mock()
+        self.server = SocketServer(schedule_autosave=self.save)
+        self.server.broadcast_project_state = AsyncMock()
+        self.values = SuggestedParameters(**ImageParameters(gamma=1.4).model_dump())
+
+    @asynccontextmanager
+    async def pause_computation(self):
+        entered, release = Event(), Event()
+
+        def compute():
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return self.values
+
+        with patch.object(
+            self.project, "compute_suggestions", side_effect=compute
+        ) as mock:
+            await self.server.activate_project(self.project)
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                yield mock
+            finally:
+                release.set()
+                await self.server._suggestion_task
+                if task := self.server._broadcast_task:
+                    await task
+
+    async def test_result_preserves_edits_and_cached_preview(self) -> None:
+        async with self.pause_computation() as compute:
+            self.assertEqual(self.project.snapshot.suggestion_status, "computing")
+            self.server.schedule_suggestions()
+            self.project.editor.commit(
+                ParameterUpdate(expected_revision=0, parameters={"gamma": 1.2})
+            )
+            preview = await self.project.ensure_preview()
+            edited = self.project.editor.snapshot
+        compute.assert_called_once()
+        current = self.project.editor.snapshot
+        self.assertEqual(current.revision, 1)
+        self.assertIs(current.history, edited.history)
+        self.assertEqual(current.current_parameters.gamma, 1.2)
+        self.assertEqual(current.suggested_parameters, self.values)
+        self.assertIs(self.project.snapshot.preview, preview)
+        self.save.assert_called_once_with(self.project, current)
+        self.assertEqual(self.server.broadcast_project_state.await_count, 2)
+
+    async def test_reopen_discards_old_result_and_reuses_restored_suggestions(
+        self,
+    ) -> None:
+        replacement = ImageProject(self.project.source_bytes)
+        with patch.object(replacement, "compute_suggestions", return_value=self.values):
+            async with self.pause_computation():
+                await self.server.activate_project(replacement)
+        self.assertIsNone(self.project.editor.snapshot.suggested_parameters)
+        self.assertEqual(self.project.suggestion_status, "idle")
+        self.save.assert_called_once_with(replacement, replacement.editor.snapshot)
+        restored = ImageProject(
+            replacement.source_bytes, parameter_snapshot=replacement.editor.snapshot
+        )
+        await self.server.activate_project(restored)
+        self.assertIsNone(self.server._suggestion_task)
+        self.assertEqual(restored.editor.snapshot.suggested_parameters, self.values)
+
+    async def test_failure_allows_retry(self) -> None:
+        with (
+            patch.object(self.project, "compute_suggestions", side_effect=RuntimeError),
+            self.assertLogs("prismtune.socket", level="ERROR"),
+        ):
+            await self.server.activate_project(self.project)
+            if task := self.server._suggestion_task:
+                await task
+        self.assertEqual(self.project.snapshot.suggestion_status, "failed")
+        self.save.assert_not_called()
+        self.server.schedule_suggestions()
+        await self.server._suggestion_task
+        self.assertEqual(self.project.snapshot.suggestion_status, "idle")
+        self.assertIsNotNone(self.project.editor.snapshot.suggested_parameters)
 
 
 class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
@@ -37,6 +123,10 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         self.update = ParameterUpdate(expected_revision=0, parameters={"gamma": 1.2})
 
     async def asyncSetUp(self) -> None:
+        # 编辑与预览测试使用已有建议，避免后台计算干扰广播及保存次数
+        self.project.editor.set_suggestions(
+            SuggestedParameters(**ImageParameters().model_dump())
+        )
         await self.server.activate_project(self.project)
         self.server.connections.add(self.connection)
 
@@ -302,7 +392,9 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.project.snapshot.preview, initial)
 
     async def test_switch_during_encoding_discards_old_result(self) -> None:
-        replacement = ImageProject(self.project.source_bytes)
+        replacement = ImageProject(
+            self.project.source_bytes, parameter_snapshot=self.project.editor.snapshot
+        )
         async with self.pause_first_stage("encode_image"):
             await self.server.activate_project(replacement)
             self.assertEqual(

@@ -3,7 +3,7 @@
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..history import ParameterHistory
-from .parameters import ImageParameters
+from .parameters import ImageParameters, SuggestedParameters
 
 
 class ParameterSnapshot(BaseModel):
@@ -13,5 +13,5 @@ class ParameterSnapshot(BaseModel):
 
     revision: int = Field(default=0, ge=0)
     current_parameters: ImageParameters = Field(default_factory=ImageParameters)
-    suggested_parameters: ImageParameters | None = None
+    suggested_parameters: SuggestedParameters | None = None
     history: ParameterHistory = Field(default_factory=ParameterHistory)

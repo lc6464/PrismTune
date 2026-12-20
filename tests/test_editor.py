@@ -6,7 +6,7 @@ import unittest
 from pydantic import ValidationError
 
 from prismtune.editor import ParameterEditor, RevisionConflictError
-from prismtune.models.parameters import ImageParameters
+from prismtune.models.parameters import ImageParameters, SuggestedParameters
 from prismtune.models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from prismtune.models.snapshot import ParameterSnapshot
 
@@ -153,8 +153,8 @@ class SnapshotRecoveryTests(unittest.TestCase):
         for exposure in (0.5, 1.0, 1.5):
             _commit(editor, exposure=exposure)
         editor.undo(_revision(editor))
-        snapshot = editor.snapshot.model_copy(
-            update={"suggested_parameters": ImageParameters(gamma=1.2)}
+        snapshot = editor.set_suggestions(
+            SuggestedParameters(**ImageParameters(gamma=1.2).model_dump())
         )
 
         recovered = ParameterEditor.from_snapshot(snapshot)
@@ -193,13 +193,25 @@ class SnapshotRecoveryTests(unittest.TestCase):
                         update={"history": history.model_copy(update=change)}
                     )
                 )
+        suggestions = SuggestedParameters(**ImageParameters().model_dump())
+        invalid_suggestions = suggestions.model_copy(update={"gamma": 0.0})
         with self.assertRaises(ValidationError):
             ParameterEditor.from_snapshot(
-                snapshot.model_copy(update={"suggested_parameters": invalid})
+                snapshot.model_copy(
+                    update={"suggested_parameters": invalid_suggestions}
+                )
             )
 
 
 class SnapshotSerializationTests(unittest.TestCase):
+    def test_suggestion_roundtrip_distinguishes_unavailable_and_zero(self) -> None:
+        for strength in (None, 0.0, 0.4):
+            values = ImageParameters().model_dump() | {"denoising": strength}
+            snapshot = ParameterEditor().set_suggestions(SuggestedParameters(**values))
+            restored = ParameterSnapshot.model_validate_json(snapshot.model_dump_json())
+            self.assertEqual(restored.suggested_parameters.denoising, strength)
+            self.assertEqual(ParameterEditor.from_snapshot(restored).snapshot, snapshot)
+
     def test_snapshot_json_roundtrip(self) -> None:
         editor = ParameterEditor()
         _commit(editor, exposure=0.5, sharpening=0.3)

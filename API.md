@@ -84,10 +84,15 @@
 | `source_image` | 原文件 `sha256`、原始位深 `bit_depth` 和方向校正后的 `width`、`height` |
 | `original_metrics` | 中性参数下的预览指标 |
 | `parameters` | `revision`、`current_parameters`、`suggested_parameters` 和 `history` |
+| `suggestion_status` | 原图建议计算状态，`computing` 计算中、`idle` 空闲、`failed` 失败 |
 | `preview` | 当前预览的 `preview_key` 和 `metrics`，尚未就绪时为 `null` |
 | `preview_failed` | 当前版本的预览是否生成失败 |
 
 两组指标均包含 `brightness`、`contrast`、`noise` 和 `sharpness`。`brightness.luma_histogram` 为 256 个灰度区间的像素计数。
+
+导入后后台计算原图建议。`parameters.suggested_parameters` 为 `null` 表示尚无建议快照。有建议时各字段与当前参数对应，其中 `denoising` 为 `null` 表示噪声无法可靠估计，应用时保留当前降噪强度，`0` 表示建议关闭降噪。
+
+建议更新保持编辑版本和历史不变。手动调节、撤销和重做均保留原图建议。
 
 #### 参数编辑、历史操作与预览重试
 
@@ -167,7 +172,7 @@
 
 ### 项目状态事件
 
-连接建立、项目切换、有效编辑及预览生成成功或失败时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
+连接建立、项目切换、有效编辑、建议计算或预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
 
 同一版本可收到多次更新。`preview` 为 `null` 时等待预览，若 `preview_failed` 为 `true` 则可调用 `preview.retry`。重试开始时仅向请求方返回响应，渲染结束后广播结果。预览就绪后使用快照中的 `preview_key` 获取图像。
 

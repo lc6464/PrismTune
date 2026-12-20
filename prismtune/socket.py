@@ -32,7 +32,7 @@ _UUID_ADAPTER = TypeAdapter(UUID)
 class SocketServer:
     """应用内的 WebSocket 连接集合与单一活动项目入口
 
-    连接建立、项目切换、参数编辑和预览就绪时主动发送完整快照。
+    连接建立、项目切换、参数编辑、建议或预览状态变化时主动发送完整快照。
     """
 
     def __init__(
@@ -43,6 +43,7 @@ class SocketServer:
         self.connections: set[ClientConnection] = set()
         self.active_project: ImageProject | None = None
         self._schedule_autosave = schedule_autosave
+        self._suggestion_task: asyncio.Task[None] | None = None
 
         # 每次渲染独享一个取消信号，下一轮直接读取活动项目的最新参数
         self._preview_task: asyncio.Task[None] | None = None
@@ -71,8 +72,50 @@ class SocketServer:
         """切换到已生成首帧的项目并向客户端发布状态"""
         if self._preview_cancel is not None:
             self._preview_cancel.set()
+        # 换图后旧任务的结果会被丢弃，解除原项目的等待状态
+        previous = self.active_project
+        if previous is not None and previous.suggestion_status == "computing":
+            previous.suggestion_status = "idle"
         self.active_project = project
-        await asyncio.shield(self._schedule_broadcast())
+        broadcast = self._schedule_broadcast()
+        if project.editor.snapshot.suggested_parameters is None:
+            self.schedule_suggestions()
+        await asyncio.shield(broadcast)
+
+    def schedule_suggestions(self) -> None:
+        """为活动项目调度原图建议计算，合并计算期间的重复请求"""
+        project = self.active_project
+        if project is None or project.suggestion_status == "computing":
+            return
+        project.suggestion_status = "computing"
+        if self._suggestion_task is None:
+            self._suggestion_task = asyncio.create_task(self._compute_suggestions())
+
+    async def _compute_suggestions(self) -> None:
+        """串行计算原图建议，换图后只处理最新活动项目"""
+        try:
+            while (project := self.active_project) is not None:
+                # 恢复的项目可能已有完整建议
+                if project.suggestion_status != "computing":
+                    return
+                try:
+                    suggestions = await asyncio.to_thread(project.compute_suggestions)
+                except Exception:
+                    if project is not self.active_project:
+                        continue
+                    logging.getLogger(__name__).exception("计算图像调节建议失败")
+                    project.suggestion_status = "failed"
+                else:
+                    # 原图建议与编辑版本无关，计算期间的参数修改仍然有效
+                    if project is not self.active_project:
+                        continue
+                    project.suggestion_status = "idle"
+                    snapshot = project.editor.set_suggestions(suggestions)
+                    self._notify_autosave(project, snapshot)
+                self._schedule_broadcast()
+                return
+        finally:
+            self._suggestion_task = None
 
     def _get_writable_project(
         self, connection: ClientConnection, project_id: UUID
@@ -109,20 +152,22 @@ class SocketServer:
         if current is previous:
             return current
 
-        # 保存任务绑定提交时的项目和快照，磁盘写入由持久化层防抖执行
-        if self._schedule_autosave is not None:
-            try:
-                self._schedule_autosave(project, current)
-            except Exception:
-                # 参数已提交，登记失败时仍需向调用方返回实际状态
-                logging.getLogger(__name__).exception("登记项目自动保存任务失败")
-
+        self._notify_autosave(project, current)
         # 缓存命中时快照已包含预览，未命中时先发布参数与历史
         self._schedule_broadcast()
         if self._preview_cancel is not None:
             self._preview_cancel.set()
         self.schedule_preview()
         return current
+
+    def _notify_autosave(self, project: ImageProject, snapshot: ParameterSnapshot) -> None:
+        """登记编辑或建议更新后的快照，由持久化层防抖写入"""
+        if self._schedule_autosave is not None:
+            try:
+                self._schedule_autosave(project, snapshot)
+            except Exception:
+                # 快照已生效，登记失败时仍需向客户端同步状态
+                logging.getLogger(__name__).exception("登记项目自动保存任务失败")
 
     def schedule_preview(self) -> None:
         """为当前缺失的预览启动渲染，也可在渲染失败后重新调度"""
