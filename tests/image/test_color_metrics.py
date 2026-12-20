@@ -8,6 +8,21 @@ from prismtune.image.metrics import compute_color_metrics
 
 
 class ColorMetricsTests(unittest.TestCase):
+    def test_rgb_histogram_boundaries(self) -> None:
+        # 包含所有分桶边界和相邻浮点数，三个通道分别取渐变、暗部和高光
+        edges = np.linspace(0, 1, 257, dtype=np.float32)
+        red = np.concatenate((edges, np.nextafter(edges, 0), np.nextafter(edges, 1)))
+        image = np.stack((red, red / 256, 1 - red / 256), axis=-1)[None, ::-1]
+        image.flags.writeable = False
+        metrics = compute_color_metrics(image)
+        for index, histogram in enumerate(metrics.rgb_histogram):
+            channel = image[..., index]
+            expected, _ = np.histogram(channel, bins=256, range=(0, 1))
+            np.testing.assert_array_equal(histogram, expected)
+            self.assertEqual(sum(histogram), channel.size)
+            self.assertEqual(metrics.rgb_zero_ratio[index], np.mean(channel == 0))
+            self.assertEqual(metrics.rgb_one_ratio[index], np.mean(channel == 1))
+
     def test_channel_endpoints_and_saturation(self) -> None:
         image = np.array(
             [[[0, 0, 0], [1, 1, 1], [1, 0, 0], [1, 0.75, 0.75]]], dtype=np.float32

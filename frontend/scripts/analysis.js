@@ -1,6 +1,7 @@
 /**
  * @typedef {Object} ColorMetrics 编码 sRGB 通道、HSV 饱和度与 D65 Lab 样本统计
  * @property {number[]} rgb_mean
+ * @property {[number[], number[], number[]]} rgb_histogram
  * @property {number[]} rgb_zero_ratio
  * @property {number[]} rgb_one_ratio
  * @property {number} saturation_mean
@@ -23,13 +24,33 @@
 const placeholder = document.querySelector(".analysis>p");
 const content = document.querySelector(".analysis-content");
 const canvas = content.querySelector("canvas");
+const caption = content.querySelector("figcaption");
 const list = content.querySelector("dl");
 const view = document.querySelector(".analysis select");
 
 /** @type {ImageMetrics | null} */
 let currentMetrics = null;
 
-/** 按当前画布尺寸和最高区间的像素数绘制灰度直方图 */
+/**
+ * 按设备像素列计算柱高，多个区间落在同一列时保留最高峰
+ * @param {number[]} counts - 各区间的像素数
+ * @param {number} peak - 当前直方图所有通道的最大计数
+ */
+function histogramHeights(counts, peak) {
+	const heights = new Uint32Array(canvas.width);
+	const step = canvas.width / counts.length;
+	counts.forEach((count, index) => {
+		const left = Math.floor(index * step);
+		const right = Math.max(left + 1, Math.floor((index + 1) * step));
+		const height = Math.ceil(count / peak * canvas.height);
+		for (let x = left; x < right; x++) {
+			heights[x] = Math.max(heights[x], height);
+		}
+	});
+	return heights;
+}
+
+/** 按所选指标绘制灰度直方图或叠加的 RGB 通道直方图 */
 function drawHistogram() {
 	if (!currentMetrics || !canvas.clientWidth || !canvas.clientHeight) {
 		return;
@@ -39,20 +60,50 @@ function drawHistogram() {
 	canvas.width = Math.round(canvas.clientWidth * window.devicePixelRatio);
 	canvas.height = Math.round(canvas.clientHeight * window.devicePixelRatio);
 	const context = canvas.getContext("2d");
-	context.fillStyle = getComputedStyle(canvas).color;
-	const histogram = currentMetrics.brightness.luma_histogram;
-	const peak = Math.max(...histogram);
-	const step = canvas.width / histogram.length;
-	histogram.forEach((count, index) => {
-		if (!count) {
-			return;
+	const color = view.value === "color";
+	const histograms = color ? currentMetrics.color.rgb_histogram : [currentMetrics.brightness.luma_histogram];
+	const colors = color ? ["#ff0000", "#00ff00", "#0000ff"] : [getComputedStyle(canvas).color];
+	caption.textContent = color ? "RGB 直方图" : "灰度直方图";
+
+	// 填充与轮廓分别叠加三原色，保持轮廓颜色独立于下方的填充
+	const outline = color ? new OffscreenCanvas(canvas.width, canvas.height).getContext("2d") : null;
+	if (outline) {
+		context.globalCompositeOperation = "lighter";
+		context.globalAlpha = 0.5;
+		outline.globalCompositeOperation = "lighter";
+	}
+
+	// 三个通道共用纵轴，保留相同像素数对应的柱高
+	const peak = Math.max(...histograms.map(counts => Math.max(...counts)));
+	histograms.forEach((counts, channel) => {
+		const heights = histogramHeights(counts, peak);
+		context.fillStyle = colors[channel];
+		context.beginPath();
+		outline?.beginPath();
+		heights.forEach((height, x) => {
+			if (!height) {
+				return;
+			}
+			const top = canvas.height - height;
+			context.rect(x, top, 1, height);
+			if (outline) {
+				// 每列描出顶部一个像素，左右任一侧露出的部分沿柱内侧向下延伸
+				const neighbor = Math.min(heights[x - 1] ?? 0, heights[x + 1] ?? 0);
+				outline.rect(x, top, 1, Math.max(1, height - neighbor));
+			}
+		});
+		context.fill();
+		if (outline) {
+			outline.fillStyle = colors[channel];
+			outline.fill();
 		}
-		// 窄面板中多个灰度区间可能落在同一列，保留该列的最高峰
-		const left = Math.floor(index * step);
-		const width = Math.max(1, Math.floor((index + 1) * step) - left);
-		const height = Math.ceil(count / peak * canvas.height);
-		context.fillRect(left, canvas.height - height, width, height);
 	});
+
+	if (outline) {
+		context.globalCompositeOperation = "source-over";
+		context.globalAlpha = 1;
+		context.drawImage(outline.canvas, 0, 0);
+	}
 }
 
 new ResizeObserver(drawHistogram).observe(canvas);
@@ -117,10 +168,11 @@ function colorValues(color) {
 	];
 }
 
-/** 按选中的统计类型更新指标列表 */
-function updateValues() {
+/** 按选中的统计类型更新指标列表与直方图 */
+function updateAnalysis() {
 	list.replaceChildren();
 	if (!currentMetrics) {
+		canvas.width = 0;
 		return;
 	}
 	const values = view.value === "color" ? colorValues(currentMetrics.color) : lumaValues(currentMetrics);
@@ -133,22 +185,18 @@ function updateValues() {
 		item.append(term, description);
 		list.append(item);
 	}
+	drawHistogram();
 }
 
-view.addEventListener("change", updateValues);
+view.addEventListener("change", updateAnalysis);
 
 /**
- * 展示当前预览的灰度直方图与所选指标
+ * 展示当前预览的直方图与所选指标
  * @param {ImageMetrics | null} metrics - 预览尚未载入时传入 null
  */
 export function showAnalysis(metrics) {
 	currentMetrics = metrics;
 	placeholder.hidden = !!metrics;
 	content.hidden = !metrics;
-	updateValues();
-	if (metrics) {
-		drawHistogram();
-	} else {
-		canvas.width = 0;
-	}
+	updateAnalysis();
 }

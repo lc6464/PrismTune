@@ -91,8 +91,9 @@
 				<p>暂无分析结果</p>
 				<div class="analysis-content" hidden>
 					<figure>
-						<figcaption>灰度直方图</figcaption>
-						<canvas role="img" aria-label="灰度从 0 到 1 的像素分布，共 256 个区间"></canvas>
+						<figcaption id="histogram-title"></figcaption>
+						<canvas role="img" aria-labelledby="histogram-title"
+							aria-description="从 0 到 1 的像素分布，共 256 个区间"></canvas>
 						<div aria-hidden="true"><span>0</span><span>0.5</span><span>1</span></div>
 					</figure>
 					<dl></dl>

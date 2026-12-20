@@ -4,6 +4,7 @@ from typing import Annotated
 
 import numpy as np
 from colour import XYZ_to_Lab, sRGB_to_XYZ
+from numba import jit
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..core import validate_image
@@ -13,6 +14,9 @@ _LAB_SAMPLE_LIMIT = 65_536
 
 type _Ratio = Annotated[float, Field(ge=0.0, le=1.0)]
 type _Channels = tuple[_Ratio, _Ratio, _Ratio]
+type _Histogram = Annotated[
+    tuple[Annotated[int, Field(ge=0)], ...], Field(min_length=256, max_length=256)
+]
 
 
 class ColorMetrics(BaseModel):
@@ -23,6 +27,7 @@ class ColorMetrics(BaseModel):
     )
 
     rgb_mean: _Channels
+    rgb_histogram: tuple[_Histogram, _Histogram, _Histogram]
     rgb_zero_ratio: _Channels
     rgb_one_ratio: _Channels
     saturation_mean: _Ratio
@@ -34,6 +39,33 @@ class ColorMetrics(BaseModel):
     neutral_sample_ratio: _Ratio
     # 近中性色样本的 a*、b* 均值，样本不足时保留空值
     neutral_ab_mean: tuple[float, float] | None
+
+
+@jit(nogil=True, cache=True)
+def _channel_statistics(
+    image: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """一次遍历统计编码 sRGB 各通道的均值、直方图和端点占比"""
+    height, width = image.shape[:2]
+    sums = np.zeros(3, dtype=np.float64)
+    histograms = np.zeros((3, 256), dtype=np.int64)
+    zeros = np.zeros(3, dtype=np.int64)
+    ones = np.zeros(3, dtype=np.int64)
+
+    # 首尾区间还包含靠近端点的像素，精确端点单独计数
+    for y in range(height):
+        for x in range(width):
+            for channel in range(3):
+                value = image[y, x, channel]
+                sums[channel] += value
+                # 按 [0, 1] 内 256 个等宽区间分桶，最后一个区间包含 1
+                index = max(0, min(int(value * 256), 255))
+                histograms[channel, index] += 1
+                zeros[channel] += value == 0
+                ones[channel] += value == 1
+
+    size = height * width
+    return sums / size, histograms, zeros / size, ones / size
 
 
 def _sample_lab(image: np.ndarray) -> np.ndarray:
@@ -56,7 +88,7 @@ def _sample_lab(image: np.ndarray) -> np.ndarray:
 
 
 def compute_color_metrics(image: np.ndarray, *, validate: bool = True) -> ColorMetrics:
-    """统计 sRGB 通道均值与端点占比、HSV 饱和度分布和 Lab 样本均值
+    """统计 sRGB 通道分布、HSV 饱和度分布和 Lab 样本均值
 
     输入为形状 (H, W, 3)、范围 [0, 1] 的 float32 编码 sRGB 图像。
     validate 默认校验输入，聚合入口可在校验后跳过此步骤。
@@ -64,12 +96,7 @@ def compute_color_metrics(image: np.ndarray, *, validate: bool = True) -> ColorM
     if validate:
         validate_image(image)
 
-    # 每个通道独立统计端点，分母均为全图像素数
-    channels = np.moveaxis(image, -1, 0)
-    size = image.shape[0] * image.shape[1]
-    means = tuple(float(channel.mean(dtype=np.float64)) for channel in channels)
-    zeros = tuple(np.count_nonzero(channel == 0) / size for channel in channels)
-    ones = tuple(np.count_nonzero(channel == 1) / size for channel in channels)
+    means, histograms, zeros, ones = _channel_statistics(image)
 
     # 过滤极暗、极亮和高彩度样本，单独描述近中性色的偏向
     # 全图均值容易受大面积天空、植被等主体色影响
@@ -84,19 +111,20 @@ def compute_color_metrics(image: np.ndarray, *, validate: bool = True) -> ColorM
 
     # 在 Lab 转换释放临时数组后再计算全图饱和度，降低峰值内存
     # HSV 饱和度为通道极差与最大值之比，纯黑的饱和度取零
-    red, green, blue = channels
+    red, green, blue = np.moveaxis(image, -1, 0)
     peak = np.maximum(np.maximum(red, green), blue)
     saturation = np.minimum(np.minimum(red, green), blue)
     np.subtract(peak, saturation, out=saturation)
     np.divide(saturation, peak, out=saturation, where=peak > 0)
 
     return ColorMetrics(
-        rgb_mean=means,
-        rgb_zero_ratio=zeros,
-        rgb_one_ratio=ones,
+        rgb_mean=tuple(means.tolist()),
+        rgb_histogram=tuple(tuple(channel) for channel in histograms.tolist()),
+        rgb_zero_ratio=tuple(zeros.tolist()),
+        rgb_one_ratio=tuple(ones.tolist()),
         saturation_mean=float(saturation.mean(dtype=np.float64)),
-        low_saturation_ratio=np.count_nonzero(saturation < 0.25) / size,
-        high_saturation_ratio=np.count_nonzero(saturation >= 0.9) / size,
+        low_saturation_ratio=np.count_nonzero(saturation < 0.25) / saturation.size,
+        high_saturation_ratio=np.count_nonzero(saturation >= 0.9) / saturation.size,
         lab_mean=tuple(lab.mean(axis=0).tolist()),
         neutral_sample_ratio=ratio,
         neutral_ab_mean=neutral_ab,
