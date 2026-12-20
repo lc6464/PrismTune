@@ -88,7 +88,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/projects/{project_id}/preview/{preview_key}", tags=["project"])
     async def get_preview(project_id: UUID, preview_key: str) -> Response:
-        """按项目标识和参数摘要读取当前 WebP 预览"""
+        """读取活动项目的原图或当前编辑结果的 WebP 预览"""
         project = socket_server.active_project
         data = project.get_preview_bytes(project_id, preview_key) if project else None
         if data is None:

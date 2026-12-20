@@ -57,6 +57,38 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(
             reopened.get_preview_bytes(first.project_id, first.preview.preview_key)
         )
+        self.assertIsNone(reopened.get_preview_bytes(first.project_id, "original"))
+
+    async def test_original_preview_survives_edits_eviction_and_recovery(self) -> None:
+        project = ImageProject(self.data)
+        initial = project.snapshot
+        assert initial.preview is not None
+        key = initial.preview.preview_key
+        original = project.get_preview_bytes(initial.project_id, key)
+        self.assertIsNotNone(original)
+        self.assertIs(
+            project.get_preview_bytes(project.project_id, "original"), original
+        )
+
+        with patch.object(project_module, "_PREVIEW_CACHE_LIMIT", 1):
+            edited = project.editor.commit(
+                ParameterUpdate(expected_revision=0, parameters={"exposure": -1.0})
+            )
+            self.assertIsNone(project.snapshot.preview)
+            self.assertIs(
+                project.get_preview_bytes(project.project_id, "original"), original
+            )
+            await project.ensure_preview()
+        self.assertIsNone(project.get_preview_bytes(project.project_id, key))
+        self.assertIs(
+            project.get_preview_bytes(project.project_id, "original"), original
+        )
+
+        reopened = ImageProject(self.data, parameter_snapshot=edited)
+        self.assertEqual(
+            reopened.get_preview_bytes(reopened.project_id, "original"), original
+        )
+        self.assertEqual(reopened.editor.snapshot, edited)
 
     async def test_recovery_renders_only_current_parameters_and_keeps_original_metrics(
         self,

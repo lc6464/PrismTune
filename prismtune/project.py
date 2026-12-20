@@ -76,12 +76,18 @@ class ImageProject:
 
         assert initial is not None  # 首帧随项目同步创建，始终完成渲染
 
+        # 原图对比在刷新、重连和历史预览淘汰后仍需可用
+        # 中性首帧直接共享 WebP 字节，恢复非中性项目时从只读源图编码
         if parameters == ImageParameters():
             self._original_metrics = initial.snapshot.metrics
+            self._original_preview_bytes = initial.data
         else:
             # 非中性首帧已包含调节效果，原图指标从同一尺度的只读源图计算
             self._original_metrics = compute_image_metrics(
                 self.source_preview, validate_input=False
+            )
+            self._original_preview_bytes = encode_image(
+                self.source_preview, "WEBP", validate_input=False
             )
 
         # 项目内的预览源图和编码设置固定，按参数即可复用历史预览
@@ -226,13 +232,15 @@ class ImageProject:
         )
 
     def get_preview_bytes(self, project_id: UUID, preview_key: str) -> bytes | None:
-        """按项目标识和参数摘要读取当前 WebP 预览
+        """按项目标识读取原图或当前结果的 WebP 预览
 
-        若项目标识或参数摘要不匹配，或当前预览尚未就绪，则返回 None。
+        original 指向固定的原图预览，参数摘要仅匹配当前编辑结果。
         """
         # 不同项目可能使用相同的调节参数，先排除切换项目前发出的请求
         if project_id != self._project_id:
             return None
+        if preview_key == "original":
+            return self._original_preview_bytes
 
         # 参数修改后，浏览器仍可能请求上一次状态快照中的预览地址
         preview = self._get_cached_preview()
