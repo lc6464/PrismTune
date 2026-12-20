@@ -94,19 +94,22 @@
 
 建议更新保持编辑版本和历史不变。手动调节、撤销和重做均保留原图建议。
 
-#### 参数编辑、历史操作与预览重试
+#### 参数编辑、建议重算、历史操作与预览重试
 
 以下方法仅允许本机客户端调用。`payload` 均需包含当前快照中的 `project_id` 和 `expected_revision`，后者取自 `parameters.revision`。
 
 | 方法 | 其他参数 | 行为 |
 | ---- | -------- | ---- |
 | `parameters.set` | `parameters`，非空参数补丁 | 一次提交一个或多个调节值 |
+| `suggestions.recalculate` | 无 | 基于原图重算建议或重试失败的计算，复用正在执行的任务 |
 | `history.undo` | 无 | 撤销一步 |
 | `history.redo` | 无 | 重做一步 |
 | `history.restore` | `target_id`，历史项 UUID | 跳转到基线或指定记录 |
 | `preview.retry` | 无 | 重新生成缺失的预览，复用正在执行的任务或已缓存的结果 |
 
-成功返回 `{"revision": 28}`，表示操作后的版本。有效编辑递增版本，状态未变化或重试预览时版本保持原值。
+成功返回 `{"revision": 28}`，表示操作后的版本。仅有效编辑递增版本。
+
+建议重算请求成功表示任务已调度，结果由 `project.state` 同步。计算期间和失败时保留上次成功的建议。单项和全部应用均使用 `parameters.set`，跳过值为 `null` 的字段。
 
 `parameters.history` 中的 `cursor` 为已应用的操作数。值为 0 时指向 `baseline`，其余位置指向 `entries[cursor - 1]`。跳转使用对应项的 `id`。
 
@@ -172,7 +175,7 @@
 
 ### 项目状态事件
 
-连接建立、项目切换、有效编辑、建议计算或预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
+连接建立、项目切换、有效编辑、建议计算状态变化或预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
 
 同一版本可收到多次更新。`preview` 为 `null` 时等待预览，若 `preview_failed` 为 `true` 则可调用 `preview.retry`。重试开始时仅向请求方返回响应，渲染结束后广播结果。预览就绪后使用快照中的 `preview_key` 获取图像。
 

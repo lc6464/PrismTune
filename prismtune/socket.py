@@ -66,6 +66,11 @@ class SocketServer:
             "preview.retry": partial(
                 self.handle_project_operation, RevisionRequest, self.retry_preview
             ),
+            "suggestions.recalculate": partial(
+                self.handle_project_operation,
+                RevisionRequest,
+                self.recalculate_suggestions,
+            ),
         }
 
     async def activate_project(self, project: ImageProject) -> None:
@@ -77,19 +82,29 @@ class SocketServer:
         if previous is not None and previous.suggestion_status == "computing":
             previous.suggestion_status = "idle"
         self.active_project = project
-        broadcast = self._schedule_broadcast()
         if project.editor.snapshot.suggested_parameters is None:
             self.schedule_suggestions()
-        await asyncio.shield(broadcast)
+        await asyncio.shield(self._schedule_broadcast())
 
-    def schedule_suggestions(self) -> None:
-        """为活动项目调度原图建议计算，合并计算期间的重复请求"""
+    def recalculate_suggestions(
+        self, connection: ClientConnection, project_id: UUID, request: RevisionRequest
+    ) -> ParameterSnapshot:
+        """请求重算原图建议，计算期间保留上次成功的建议"""
+        project = self._get_writable_project(connection, project_id)
+        state = project.editor.get_snapshot_at_revision(request.expected_revision)
+        if self.schedule_suggestions():
+            self._schedule_broadcast()
+        return state
+
+    def schedule_suggestions(self) -> bool:
+        """调度原图建议计算，返回活动项目是否新进入计算状态"""
         project = self.active_project
         if project is None or project.suggestion_status == "computing":
-            return
+            return False
         project.suggestion_status = "computing"
         if self._suggestion_task is None:
             self._suggestion_task = asyncio.create_task(self._compute_suggestions())
+        return True
 
     async def _compute_suggestions(self) -> None:
         """串行计算原图建议，换图后只处理最新活动项目"""

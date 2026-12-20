@@ -99,13 +99,13 @@
 		<aside id="parameters" aria-label="全局参数">
 			<header>
 				<h2>全局参数</h2>
-				<button type="button" disabled>重算建议</button>
+				<button id="recalculate-suggestions" type="button" disabled>重算建议</button>
 			</header>
 			<div class="panel-content">
 				<template id="parameter-control">
 					<button type="button">重置</button>
 					<input type="range" />
-					<small><span></span><span></span><span></span></small>
+					<small><span></span><button type="button" disabled>暂无建议</button><span></span></small>
 				</template>
 				<fieldset disabled>
 					<legend>亮度</legend>
@@ -126,9 +126,10 @@
 					<div><label>锐化强度<input type="number" name="sharpening" required /></label></div>
 				</fieldset>
 			</div>
+			<p id="suggestion-status" role="status"></p>
 			<p id="parameter-status" role="status">正在加载参数定义</p>
 			<footer>
-				<button type="button" disabled>应用全部建议</button>
+				<button id="apply-suggestions" type="button" disabled>应用全部建议</button>
 				<button id="reset-parameters" type="button" disabled>全部重置</button>
 			</footer>
 		</aside>

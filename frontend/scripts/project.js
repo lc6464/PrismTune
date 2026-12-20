@@ -128,6 +128,11 @@ export class ProjectClient extends EventTarget {
 		return this.#submit("parameters.set", { parameters: { ...parameters } });
 	}
 
+	/** 请求重新计算原图建议 */
+	recalculateSuggestions() {
+		return this.#submit("suggestions.recalculate");
+	}
+
 	/** 撤销一步 */
 	undo() {
 		return this.#submit("history.undo");

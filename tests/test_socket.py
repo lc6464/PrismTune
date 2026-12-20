@@ -316,6 +316,48 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.project.editor.snapshot.revision, 0)
         self.schedule_autosave.assert_not_called()
 
+    async def test_suggestion_request_checks_project_revision_and_permission(
+        self,
+    ) -> None:
+        method = "suggestions.recalculate"
+        result = await self.request(method, 0, project_id=str(uuid4()))
+        self.assertEqual(result["code"], "PROJECT_CHANGED")
+        result = await self.request(method, 1)
+        self.assertEqual(result["code"], "REVISION_CONFLICT")
+        self.connection.websocket.scope["client"] = ("192.168.1.2", 12345)
+        result = await self.request(method, 0)
+        self.assertEqual(result["code"], "FORBIDDEN")
+        self.assertIsNone(self.server._suggestion_task)
+
+    async def test_recalculation_retains_last_result_until_success(self) -> None:
+        method = "suggestions.recalculate"
+        initial = self.project.editor.snapshot
+        updated = SuggestedParameters(**ImageParameters(gamma=1.5).model_dump())
+        with (
+            patch.object(
+                self.project, "compute_suggestions", side_effect=[RuntimeError, updated]
+            ) as compute,
+            self.assertLogs("prismtune.socket", level="ERROR"),
+        ):
+            response = await self.request(method, 0)
+            self.assertEqual(response["payload"], {"revision": 0})
+            await self.request(method, 0)
+            await self.server._suggestion_task
+            await self.wait_for_updates()
+            compute.assert_called_once()
+            self.assertEqual(self.last_project()["suggestion_status"], "failed")
+            self.assertIs(self.project.editor.snapshot, initial)
+            self.schedule_autosave.assert_not_called()
+
+            await self.request(method, 0)
+            await self.server._suggestion_task
+            await self.wait_for_updates()
+        project = self.last_project()
+        self.assertEqual(project["suggestion_status"], "idle")
+        self.assertEqual(project["parameters"]["revision"], 0)
+        self.assertEqual(project["parameters"]["suggested_parameters"]["gamma"], 1.5)
+        self.assertIs(self.project.editor.snapshot.history, initial.history)
+
     def last_project(self) -> dict:
         """获取最近一次推送的项目快照"""
         message = self.connection.websocket.send_json.call_args.args[0]

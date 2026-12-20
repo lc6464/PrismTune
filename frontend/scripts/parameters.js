@@ -1,18 +1,21 @@
 /**
- * 绑定手动调节控件，按项目快照同步已提交的参数
+ * 绑定参数调节控件，按项目快照同步当前值与原图建议
  * @param {import("./project.js").ProjectClient} client - 当前项目客户端
  * @param {import("./socket.js").SocketConnection} connection - 项目使用的控制连接
  */
 export async function initializeParameters(client, connection) {
 	const status = document.querySelector("#parameter-status");
 	const resetAll = document.querySelector("#reset-parameters");
+	const recalculate = document.querySelector("#recalculate-suggestions");
+	const applyAll = document.querySelector("#apply-suggestions");
+	const suggestionStatus = document.querySelector("#suggestion-status");
 	const template = document.querySelector("#parameter-control");
 	const controls = new Map();
 	const inputs = document.querySelectorAll("#parameters input[name]");
 	const defaults = {};
 	let projectId;
 
-	/** 将快照值或中性值同步到数值框和滑块 */
+	/** 同步建议与已提交的参数，保留当前项目的输入草稿 */
 	function synchronize() {
 		const project = client.snapshot;
 		const changed = projectId !== project?.project_id;
@@ -21,25 +24,45 @@ export async function initializeParameters(client, connection) {
 			status.textContent = "";
 		}
 		resetAll.disabled = !project;
+		const computing = project?.suggestion_status === "computing";
+		const failed = project?.suggestion_status === "failed";
+		const suggestions = project?.parameters.suggested_parameters;
+		recalculate.disabled = !project || computing;
+		recalculate.textContent = computing ? "计算中" : failed ? "重试计算" : "重算建议";
+		suggestionStatus.textContent = failed
+			? (suggestions ? "重算失败，已保留上次建议" : "建议计算失败")
+			: "";
+		applyAll.disabled = true;
 		for (const [name, control] of controls) {
 			// 换图和断线时丢弃草稿，预览到达时保留正在输入的值
 			if (changed) {
 				control.editing = false;
 			}
 			control.fieldset.disabled = !project;
+			const value = project?.parameters.current_parameters[name] ?? defaults[name];
 			if (!control.editing) {
-				const value = project?.parameters.current_parameters[name] ?? defaults[name];
-				control.number.value = control.range.value = String(value);
+				control.number.value = String(value);
+				control.range.value = String(value);
+			}
+
+			// 重算时仍可应用上次成功的建议，零值表示有效的调节目标
+			const target = suggestions?.[name];
+			control.apply.textContent = target != null
+				? `建议 ${target}`
+				: suggestions ? "无法可靠估计" : "暂无建议";
+			control.apply.disabled = target == null || target === value;
+			if (!control.apply.disabled) {
+				applyAll.disabled = false;
 			}
 		}
 	}
 
-	/** 一次提交一个参数补丁，失败时恢复当前项目的有效值 */
-	async function submit(patch) {
+	/** 处理参数操作的失败提示，换图后丢弃旧项目的错误 */
+	async function run(operation) {
 		const id = projectId;
 		status.textContent = "";
 		try {
-			await client.setParameters(patch);
+			await operation;
 		} catch (error) {
 			if (projectId === id) {
 				synchronize();
@@ -79,13 +102,15 @@ export async function initializeParameters(client, connection) {
 		const reset = fragment.querySelector("button");
 		range.setAttribute("aria-label", label.textContent);
 		reset.setAttribute("aria-label", `重置${label.textContent}`);
-		const [lower, center, upper] = fragment.querySelectorAll("span");
+		reset.title = `重置为中性值 ${neutral}`;
+		const apply = fragment.querySelector("small button");
+		apply.title = `应用${label.textContent}建议`;
+		const [lower, upper] = fragment.querySelectorAll("span");
 		lower.textContent = min;
-		center.textContent = `中性 ${neutral}`;
 		upper.textContent = max;
 		label.after(fragment);
 
-		const control = { number, range, fieldset: number.closest("fieldset"), editing: false };
+		const control = { number, range, apply, fieldset: number.closest("fieldset"), editing: false };
 		controls.set(name, control);
 		for (const input of [number, range]) {
 			Object.assign(input, { min, max, step });
@@ -115,12 +140,25 @@ export async function initializeParameters(client, connection) {
 					synchronize();
 					return;
 				}
-				submit({ [name]: input.valueAsNumber });
+				run(client.setParameters({ [name]: input.valueAsNumber }));
 			});
 		}
-		reset.addEventListener("click", () => submit({ [name]: neutral }));
+		reset.addEventListener("click", () => run(client.setParameters({ [name]: neutral })));
+		apply.addEventListener("click", () => {
+			const value = client.snapshot?.parameters.suggested_parameters?.[name];
+			if (value != null) {
+				run(client.setParameters({ [name]: value }));
+			}
+		});
 	}
-	resetAll.addEventListener("click", () => submit(defaults));
+	resetAll.addEventListener("click", () => run(client.setParameters(defaults)));
+	recalculate.addEventListener("click", () => run(client.recalculateSuggestions()));
+	applyAll.addEventListener("click", () => {
+		// 一次提交所有可用建议，撤销时整体恢复
+		const suggestions = client.snapshot.parameters.suggested_parameters;
+		const available = Object.entries(suggestions).filter(([, value]) => value != null);
+		run(client.setParameters(Object.fromEntries(available)));
+	});
 	connection.addEventListener("statuschange", synchronize);
 	client.addEventListener("change", synchronize);
 	synchronize();

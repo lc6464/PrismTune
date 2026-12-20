@@ -360,11 +360,13 @@ input {
 	background: var(--subtle);
 }
 
+#suggestion-status:not(:empty),
 #parameter-status:not(:empty) {
 	margin: 8px 12px;
 	font-size: 12px;
 }
 
+#suggestion-status,
 #parameter-status[data-error] {
 	color: var(--red);
 }
@@ -397,10 +399,25 @@ fieldset input[type="range"] {
 
 fieldset small {
 	grid-column: 1 / -1;
-	display: flex;
-	justify-content: space-between;
+	display: grid;
+	grid-template-columns: 1fr auto 1fr;
+	align-items: center;
 	color: var(--muted);
 	font-size: 11px;
+}
+
+fieldset small span:last-child {
+	text-align: right;
+}
+
+fieldset small button {
+	padding: 2px 8px;
+	color: var(--blue);
+}
+
+fieldset small button:disabled {
+	color: var(--muted);
+	opacity: 1;
 }
 
 #parameters>footer {
