@@ -95,7 +95,21 @@
 | `preview`           | 当前预览的 `preview_key` 和 `metrics`，尚未就绪时为 `null`             |
 | `preview_failed`    | 当前版本的预览是否生成失败                                             |
 
-两组指标均包含 `brightness`、`contrast`、`noise` 和 `sharpness`。`brightness.luma_histogram` 为 256 个灰度区间的像素计数。
+两组指标均包含 `brightness`、`contrast`、`noise`、`sharpness` 和 `color`。`brightness.luma_histogram` 为 256 个灰度区间的像素计数。
+
+`color` 在 WebP 编码前统计，各占比均取值 0～1。
+
+| 字段                                            | 含义                                                           |
+| ----------------------------------------------- | -------------------------------------------------------------- |
+| `rgb_mean`                                      | 编码 sRGB 各通道均值，按 R、G、B 排列                          |
+| `rgb_zero_ratio`、`rgb_one_ratio`               | R、G、B 各通道等于 0、等于 1 的像素占全图的比例                |
+| `saturation_mean`                               | 全图 HSV 饱和度 S 的均值，纯黑取 S = 0                         |
+| `low_saturation_ratio`、`high_saturation_ratio` | 全图 S < 0.25、S ≥ 0.9 的像素占比                              |
+| `lab_mean`                                      | D65 白点下 L*、a*、b* 的样本均值                               |
+| `neutral_sample_ratio`                          | 样本中近中性色的占比，要求 L* 在 [20, 90] 且 Lab 彩度不超过 12 |
+| `neutral_ab_mean`                               | 近中性色的 a*、b* 均值，少于 64 个或占比低于 1% 时为 `null`    |
+
+Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一个像素，同尺寸预览复用相同采样位置。
 
 导入后后台计算原图建议。`parameters.suggested_parameters` 为 `null` 表示尚无建议快照。有建议时各字段与当前参数对应，其中 `denoising` 为 `null` 表示噪声无法可靠估计，应用时保留当前降噪强度，`0` 表示建议关闭降噪。
 

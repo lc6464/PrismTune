@@ -1,4 +1,4 @@
-"""四类指标聚合模型的组成、校验与序列化测试。"""
+"""图像指标聚合模型的组成、校验与序列化测试"""
 
 import unittest
 from contextlib import ExitStack
@@ -8,10 +8,11 @@ import numpy as np
 from pydantic import ValidationError
 
 from prismtune.image.core import srgb_to_luma
-from prismtune.image.metrics import aggregate
 from prismtune.image.metrics import (
     ImageMetrics,
+    aggregate,
     compute_brightness_metrics,
+    compute_color_metrics,
     compute_contrast_metrics,
     compute_image_metrics,
     compute_noise_metrics,
@@ -31,18 +32,31 @@ class ImageMetricsTests(unittest.TestCase):
     def test_aggregate_converts_once_and_skips_nested_validation(self) -> None:
         image = _image()
         with (
-            patch.object(aggregate, "validate_image", wraps=aggregate.validate_image) as validate,
+            patch.object(
+                aggregate, "validate_image", wraps=aggregate.validate_image
+            ) as validate,
             patch.object(aggregate, "srgb_to_luma", wraps=srgb_to_luma) as convert,
             ExitStack() as stack,
         ):
             for module in ("brightness", "contrast", "noise", "sharpness"):
-                stack.enter_context(patch(
-                    f"prismtune.image.metrics.{module}.validate_luma_image",
+                stack.enter_context(
+                    patch(
+                        f"prismtune.image.metrics.{module}.validate_luma_image",
+                        side_effect=AssertionError,
+                    )
+                )
+            stack.enter_context(
+                patch(
+                    "prismtune.image.core.luminance.validate_image",
                     side_effect=AssertionError,
-                ))
-            stack.enter_context(patch(
-                "prismtune.image.core.luminance.validate_image", side_effect=AssertionError
-            ))
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "prismtune.image.metrics.color.validate_image",
+                    side_effect=AssertionError,
+                )
+            )
             compute_image_metrics(image)
         validate.assert_called_once_with(image)
         convert.assert_called_once_with(image, validate=False)
@@ -52,8 +66,10 @@ class ImageMetricsTests(unittest.TestCase):
         before = luma.copy()
         luma.flags.writeable = False
         for operation in (
-            compute_brightness_metrics, compute_contrast_metrics,
-            compute_noise_metrics, compute_sharpness_metrics,
+            compute_brightness_metrics,
+            compute_contrast_metrics,
+            compute_noise_metrics,
+            compute_sharpness_metrics,
         ):
             with self.subTest(operation=operation.__name__):
                 self.assertEqual(operation(luma), operation(before))
@@ -61,12 +77,16 @@ class ImageMetricsTests(unittest.TestCase):
 
     def test_individual_metrics_reject_invalid_luma(self) -> None:
         for operation in (
-            compute_brightness_metrics, compute_contrast_metrics,
-            compute_noise_metrics, compute_sharpness_metrics,
+            compute_brightness_metrics,
+            compute_contrast_metrics,
+            compute_noise_metrics,
+            compute_sharpness_metrics,
         ):
             for luma in (
-                [], np.zeros((2, 3, 3), dtype=np.float32),
-                np.zeros((2, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float32),
+                [],
+                np.zeros((2, 3, 3), dtype=np.float32),
+                np.zeros((2, 3), dtype=np.float64),
+                np.empty((0, 3), dtype=np.float32),
                 np.full((2, 3), np.nan, dtype=np.float32),
                 np.full((2, 3), np.inf, dtype=np.float32),
                 np.full((2, 3), -0.1, dtype=np.float32),
@@ -81,10 +101,17 @@ class ImageMetricsTests(unittest.TestCase):
 
         metrics = compute_image_metrics(image)
 
-        self.assertEqual(metrics.brightness, compute_brightness_metrics(srgb_to_luma(image)))
-        self.assertEqual(metrics.contrast, compute_contrast_metrics(srgb_to_luma(image)))
+        self.assertEqual(
+            metrics.brightness, compute_brightness_metrics(srgb_to_luma(image))
+        )
+        self.assertEqual(metrics.color, compute_color_metrics(image))
+        self.assertEqual(
+            metrics.contrast, compute_contrast_metrics(srgb_to_luma(image))
+        )
         self.assertEqual(metrics.noise, compute_noise_metrics(srgb_to_luma(image)))
-        self.assertEqual(metrics.sharpness, compute_sharpness_metrics(srgb_to_luma(image)))
+        self.assertEqual(
+            metrics.sharpness, compute_sharpness_metrics(srgb_to_luma(image))
+        )
 
     def test_input_is_not_modified_and_readonly_input_is_accepted(self) -> None:
         image = _image()
