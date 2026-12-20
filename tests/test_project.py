@@ -9,6 +9,7 @@ from unittest.mock import patch
 from PIL import Image
 
 import prismtune.project as project_module
+from prismtune.editor import ParameterEditor
 from prismtune.models.project import ProjectSnapshot
 from prismtune.models.requests import ParameterUpdate, RevisionRequest
 from prismtune.project import ImageProject
@@ -70,15 +71,12 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             project.get_preview_bytes(project.project_id, "original"), original
         )
 
-        with patch.object(project_module, "_PREVIEW_CACHE_LIMIT", 1):
-            edited = project.editor.commit(
-                ParameterUpdate(expected_revision=0, parameters={"exposure": -1.0})
-            )
-            self.assertIsNone(project.snapshot.preview)
-            self.assertIs(
-                project.get_preview_bytes(project.project_id, "original"), original
-            )
-            await project.ensure_preview()
+        self.assertFalse(project._preview_cache)
+        edited = project.editor.commit(
+            ParameterUpdate(expected_revision=0, parameters={"exposure": -1.0})
+        )
+        self.assertIsNone(project.snapshot.preview)
+        await project.ensure_preview()
         self.assertIsNone(project.get_preview_bytes(project.project_id, key))
         self.assertIs(
             project.get_preview_bytes(project.project_id, "original"), original
@@ -89,6 +87,21 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             reopened.get_preview_bytes(reopened.project_id, "original"), original
         )
         self.assertEqual(reopened.editor.snapshot, edited)
+
+        # 新建和恢复的项目重置后都应立即返回各自的原图，保留已缓存的调节结果
+        for current in (project, reopened):
+            source = current.get_preview_bytes(current.project_id, "original")
+            current.editor.commit(
+                ParameterUpdate(expected_revision=1, parameters={"exposure": 0.0})
+            )
+            self.assertTrue(current.preview_ready)
+            with patch.object(current, "_render_preview", side_effect=AssertionError):
+                self.assertEqual(await current.ensure_preview(), initial.preview)
+            self.assertIs(current.get_preview_bytes(current.project_id, key), source)
+            self.assertIs(
+                current.snapshot.preview.metrics, current.snapshot.original_metrics
+            )
+            self.assertEqual(len(current._preview_cache), 1)
 
     async def test_recovery_renders_only_current_parameters_and_keeps_original_metrics(
         self,
@@ -153,35 +166,48 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await project.ensure_preview(), adjusted)
 
     async def test_eviction_preserves_recently_reused_preview(self) -> None:
-        project = ImageProject(self.data)
-        initial = project.snapshot.preview
-        # 初始预览与九组 Gamma 调整结果恰好填满缓存
-        for revision in range(9):
+        project = ImageProject(
+            self.data, parameter_snapshot=ParameterEditor(history_limit=2).snapshot
+        )
+        original = project.snapshot.preview
+        # 填满两项后再次使用第一项，下一次插入应淘汰第二项
+        for revision, gamma in enumerate((1.1, 1.2, 1.1, 1.3)):
             project.editor.commit(
-                ParameterUpdate(
-                    expected_revision=revision,
-                    parameters={"gamma": 1.1 + revision / 10},
-                )
+                ParameterUpdate(expected_revision=revision, parameters={"gamma": gamma})
             )
             await project.ensure_preview()
 
-        # 再次使用中性参数，使第一个 Gamma 调整成为最久未使用项
+        self.assertEqual([p.gamma for p in project._preview_cache], [1.1, 1.3])
         project.editor.commit(
-            ParameterUpdate(expected_revision=9, parameters={"gamma": 1.0})
+            ParameterUpdate(expected_revision=4, parameters={"gamma": 1.0})
         )
-        self.assertEqual(await project.ensure_preview(), initial)
+        self.assertIs(project.snapshot.preview, original)
 
-        # 新增一组参数后，中性预览应仍可复用，首次调整的预览应已淘汰
-        project.editor.commit(
-            ParameterUpdate(expected_revision=10, parameters={"gamma": 2.0})
+    async def test_webp_budget_applies_before_insertion(self) -> None:
+        project = ImageProject(
+            self.data, parameter_snapshot=ParameterEditor(history_limit=3).snapshot
         )
-        await project.ensure_preview()
-        project.editor.undo(RevisionRequest(expected_revision=11))
-        self.assertEqual(project.snapshot.preview, initial)
-        project.editor.commit(
-            ParameterUpdate(expected_revision=12, parameters={"gamma": 1.1})
-        )
-        self.assertIsNone(project.snapshot.preview)
+        # 前两项正好用完预算，第三项允许超出预算
+        # 第四次插入时同时触发长度与字节限制，淘汰两项后恰好回到预算
+        # 第四项自身超过预算，第五次插入时仅字节限制就会淘汰全部旧项
+        sizes = (4, 6, 10, 12, 3)
+        expected = [[4], [4, 6], [4, 6, 10], [10, 12], [3]]
+        with (
+            patch.object(project_module, "_PREVIEW_CACHE_BYTE_LIMIT", 10),
+            patch.object(project_module, "encode_image", side_effect=map(bytes, sizes)),
+        ):
+            for revision, lengths in enumerate(expected):
+                project.editor.commit(
+                    ParameterUpdate(
+                        expected_revision=revision,
+                        parameters={"gamma": 1.1 + revision / 10},
+                    )
+                )
+                await project.ensure_preview()
+                self.assertEqual(
+                    [len(entry.data) for entry in project._preview_cache.values()],
+                    lengths,
+                )
 
     async def test_late_render_cannot_replace_restored_preview(self) -> None:
         project = ImageProject(self.data)
@@ -238,7 +264,7 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(snapshot)
         prepare_preview.assert_called_once_with(self.data)
-        self.assertEqual(render.call_count, 2)
+        self.assertEqual(render.call_count, 1)
         self.assertEqual(compute_metrics.call_count, 2)
         self.assertEqual(encode.call_count, 2)
         for mocked in (render, compute_metrics, encode):

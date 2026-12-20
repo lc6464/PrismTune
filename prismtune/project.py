@@ -25,8 +25,10 @@ from .models.project import (
 )
 from .models.snapshot import ParameterSnapshot
 
-# 单个项目的预览缓存容量，包含当前预览
-_PREVIEW_CACHE_LIMIT = 10
+# 中性参数始终对应独立保留的原图预览
+_NEUTRAL_PARAMETERS = ImageParameters()
+# 插入新预览前，历史预览的 WebP 数据最多保留 50 MiB
+_PREVIEW_CACHE_BYTE_LIMIT = 50 * 1024 * 1024
 
 
 class _PreviewResult(NamedTuple):
@@ -44,7 +46,7 @@ class ImageProject:
     ) -> None:
         """从原始图像文件和可选的参数快照创建项目
 
-        初始化时同步解码原图、生成只读预览源图，并按当前参数渲染初始预览。
+        初始化时同步生成只读预览源图和原图预览，恢复非中性参数时另行渲染当前结果。
         """
         # 解码前先恢复编辑状态，每次打开都分配独立的运行时项目标识
         self.editor = (
@@ -70,31 +72,20 @@ class ImageProject:
             bit_depth=bit_depth,
         )
 
-        # 仅渲染当前历史位置，中性参数下可直接复用首帧指标
-        parameters = self.editor.snapshot.current_parameters
-        initial = self._render_preview(parameters)
-
-        assert initial is not None  # 首帧随项目同步创建，始终完成渲染
-
-        # 原图对比在刷新、重连和历史预览淘汰后仍需可用
-        # 中性首帧直接共享 WebP 字节，恢复非中性项目时从只读源图编码
-        if parameters == ImageParameters():
-            self._original_metrics = initial.snapshot.metrics
-            self._original_preview_bytes = initial.data
-        else:
-            # 非中性首帧已包含调节效果，原图指标从同一尺度的只读源图计算
-            self._original_metrics = compute_image_metrics(
-                self.source_preview, validate_input=False
-            )
-            self._original_preview_bytes = encode_image(
-                self.source_preview, "WEBP", validate_input=False
-            )
+        # 原图对比、参数重置与建议计算共用同一份原图预览和指标
+        original = self._render_preview(_NEUTRAL_PARAMETERS)
+        assert original is not None  # 初始化阶段同步生成预览，始终完成渲染
+        self._original_preview = original
 
         # 项目内的预览源图和编码设置固定，按参数即可复用历史预览
         self._preview_cache: OrderedDict[ImageParameters, _PreviewResult] = (
             OrderedDict()
         )
-        self._preview_cache[parameters] = initial
+        parameters = self.editor.snapshot.current_parameters
+        if parameters != _NEUTRAL_PARAMETERS:
+            initial = self._render_preview(parameters)
+            assert initial is not None
+            self._preview_cache[parameters] = initial
         self._failed_preview_revision: int | None = None
 
     @property
@@ -116,7 +107,7 @@ class ImageProject:
         """基于只读预览源图和同尺度原图指标计算调节建议"""
         result = suggest_parameters(
             self.source_preview,
-            original_metrics=self._original_metrics,
+            original_metrics=self._original_preview.snapshot.metrics,
             validate_input=False,
         )
 
@@ -134,12 +125,14 @@ class ImageProject:
         if cancel is not None and cancel.is_set():
             return None
 
-        # 每次从生成后保持只读的标准预览源图重新渲染
-        rendered = render_image(self.source_preview, parameters, validate_input=False)
+        # 中性参数直接统计和编码只读源图，省去渲染管线的工作副本
+        rendered = self.source_preview
+        if parameters != _NEUTRAL_PARAMETERS:
+            rendered = render_image(rendered, parameters, validate_input=False)
         if cancel is not None and cancel.is_set():
             return None
 
-        # 渲染出口已检查有限性并裁剪，指标计算和编码共用该结果
+        # 预览源图和渲染结果均已满足标准图像约束
         # 在量化和有损编码前统计指标，排除编码误差对分析结果的影响
         metrics = compute_image_metrics(rendered, validate_input=False)
         if cancel is not None and cancel.is_set():
@@ -160,8 +153,11 @@ class ImageProject:
         )
 
     def _get_cached_preview(self) -> _PreviewResult | None:
-        """查找当前参数对应的预览，命中时将其移至缓存末尾"""
+        """取得原图或当前调节结果，将命中的历史预览移至缓存末尾"""
         parameters = self.editor.snapshot.current_parameters
+        if parameters == _NEUTRAL_PARAMETERS:
+            return self._original_preview
+
         result = self._preview_cache.get(parameters)
         if result is not None:
             self._preview_cache.move_to_end(parameters)
@@ -170,7 +166,7 @@ class ImageProject:
     @property
     def preview_ready(self) -> bool:
         """当前参数对应的预览是否已缓存"""
-        return self.editor.snapshot.current_parameters in self._preview_cache
+        return self._get_cached_preview() is not None
 
     @property
     def preview_failed(self) -> bool:
@@ -210,11 +206,20 @@ class ImageProject:
         ):
             return None
 
-        # 将最新使用的预览移至末尾，超出容量时淘汰首项
-        self._preview_cache[parameters] = result
-        self._preview_cache.move_to_end(parameters)
-        if len(self._preview_cache) > _PREVIEW_CACHE_LIMIT:
-            self._preview_cache.popitem(last=False)
+        # 同一版本的并发渲染可能已有结果写入，直接复用
+        cached = self._get_cached_preview()
+        if cached is not None:
+            return cached.snapshot
+
+        # 为新结果腾出一个历史槽位，并将已有 WebP 总量降至预算以内
+        # 最新结果始终完整保留，超出预算的部分在下次插入前回收
+        cache = self._preview_cache
+        limit = state.history.limit
+        size = sum(len(entry.data) for entry in cache.values())
+        while len(cache) >= limit or size > _PREVIEW_CACHE_BYTE_LIMIT:
+            _, oldest = cache.popitem(last=False)
+            size -= len(oldest.data)
+        cache[parameters] = result
         return result.snapshot
 
     @property
@@ -224,7 +229,7 @@ class ImageProject:
         return ProjectSnapshot(
             project_id=self._project_id,
             source_image=self._source_image,
-            original_metrics=self._original_metrics,
+            original_metrics=self._original_preview.snapshot.metrics,
             parameters=self.editor.snapshot,
             suggestion_status=self.suggestion_status,
             preview=preview.snapshot if preview is not None else None,
@@ -240,7 +245,7 @@ class ImageProject:
         if project_id != self._project_id:
             return None
         if preview_key == "original":
-            return self._original_preview_bytes
+            return self._original_preview.data
 
         # 参数修改后，浏览器仍可能请求上一次状态快照中的预览地址
         preview = self._get_cached_preview()
