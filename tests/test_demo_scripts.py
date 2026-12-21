@@ -98,17 +98,38 @@ class DemoImageIoTests(unittest.TestCase):
                     demo_image_io, "render_image", wraps=demo_image_io.render_image
                 ) as render,
                 patch.object(
-                    demo_image_io._ExportEncodingSpec,
-                    "__post_init__",
-                    autospec=True,
-                    side_effect=demo_image_io._ExportEncodingSpec.__post_init__,
-                ) as validate_options,
+                    demo_image_io, "ImageEncoder", wraps=demo_image_io.ImageEncoder
+                ) as encoder,
             ):
                 demo_image_io.main([str(source), str(output), "--format", "PNG"])
-            validate_options.assert_called_once()
+            encoder.assert_called_once()
             render.assert_called_once()
             self.assertIs(render.call_args.kwargs["in_place"], True)
             self.assertTrue(output.is_file())
+
+    def test_cli_accepts_lowercase_format_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            source = self._write_input(root)
+            output = root / "out.jpg"
+            demo_image_io.main([str(source), str(output), "--format", "jpg"])
+            with Image.open(output) as image:
+                self.assertEqual(image.format, "JPEG")
+
+    def test_invalid_encoding_options_fail_before_reading_input(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self._write_input(root)
+            output = root / "out.png"
+            with (
+                patch.object(
+                    Path, "open", side_effect=AssertionError("提前读取了原图")
+                ),
+                self.assertRaisesRegex(ValueError, "quality"),
+            ):
+                demo_image_io.main(
+                    [str(source), str(output), "--format", "PNG", "--quality", "80"]
+                )
 
     def test_oversized_input_is_rejected_before_reading(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -119,9 +140,13 @@ class DemoImageIoTests(unittest.TestCase):
                 file.truncate(demo_image_io.MAX_INPUT_BYTES + 1)
 
             # 保留真实的文件描述符，确保大小检查在任何读取和解码之前执行。
-            with source.open("rb") as file, patch.object(
-                file, "read", side_effect=AssertionError("不应读取超限文件")
-            ), patch.object(Path, "open", return_value=file):
+            with (
+                source.open("rb") as file,
+                patch.object(
+                    file, "read", side_effect=AssertionError("不应读取超限文件")
+                ),
+                patch.object(Path, "open", return_value=file),
+            ):
                 with self.assertRaisesRegex(demo_image_io.ImageDecodeError, "超过限制"):
                     demo_image_io.main([str(source), str(output), "--format", "PNG"])
             self.assertFalse(output.exists())
@@ -136,13 +161,26 @@ class DemoImageIoTests(unittest.TestCase):
                 # 文件打开后增长，读取仍受检查时的大小约束，且不能进入解码阶段。
                 with source.open("ab") as writer:
                     writer.write("额外数据".encode())
-                with patch.object(Path, "open", return_value=file), patch.object(
-                    demo_image_io.os, "fstat", return_value=os.stat_result((0,) * 6 + (size, 0, 0, 0))
-                ), patch.object(file, "read", wraps=file.read) as read, patch.object(
-                    demo_image_io, "decode_image", side_effect=AssertionError("不应解码变化的文件")
+                with (
+                    patch.object(Path, "open", return_value=file),
+                    patch.object(
+                        demo_image_io.os,
+                        "fstat",
+                        return_value=os.stat_result((0,) * 6 + (size, 0, 0, 0)),
+                    ),
+                    patch.object(file, "read", wraps=file.read) as read,
+                    patch.object(
+                        demo_image_io,
+                        "decode_image",
+                        side_effect=AssertionError("不应解码变化的文件"),
+                    ),
                 ):
-                    with self.assertRaisesRegex(demo_image_io.ImageDecodeError, "大小发生变化"):
-                        demo_image_io.main([str(source), str(output), "--format", "PNG"])
+                    with self.assertRaisesRegex(
+                        demo_image_io.ImageDecodeError, "大小发生变化"
+                    ):
+                        demo_image_io.main(
+                            [str(source), str(output), "--format", "PNG"]
+                        )
                 read.assert_called_once_with(size + 1)
             self.assertFalse(output.exists())
 
@@ -155,7 +193,7 @@ class DemoImageIoTests(unittest.TestCase):
                 (FileNotFoundError, [str(root / "missing.png"), str(output)]),
                 (ValueError, [str(source), str(source)]),
                 (ValueError, [str(source), str(output), "--gamma", "9"]),
-                (ValueError, [str(source), str(output), "--lossless-webp"]),
+                (ValueError, [str(source), str(output), "--lossless"]),
             )
             for error, argv in cases:
                 with self.subTest(argv=argv[2:]), self.assertRaises(error):
@@ -184,7 +222,7 @@ class DemoImageIoTests(unittest.TestCase):
                     str(out16),
                     "--format",
                     "PNG",
-                    "--png-bit-depth",
+                    "--bit-depth",
                     "16",
                 ]
             )
@@ -213,7 +251,7 @@ class DemoImageIoTests(unittest.TestCase):
                     str(out16),
                     "--format",
                     "PNG",
-                    "--png-bit-depth",
+                    "--bit-depth",
                     "16",
                     "--contrast",
                     "0.4",
@@ -261,7 +299,9 @@ class DemoImageIoTests(unittest.TestCase):
                 return original_render(image, params, **kwargs)
 
             with patch.object(
-                demo_image_io, "render_image", side_effect=render_with_concurrent_creation
+                demo_image_io,
+                "render_image",
+                side_effect=render_with_concurrent_creation,
             ):
                 with self.assertRaises(FileExistsError):
                     demo_image_io.main([str(source), str(output), "--format", "PNG"])

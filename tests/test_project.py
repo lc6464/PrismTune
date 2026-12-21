@@ -21,7 +21,13 @@ from prismtune.image.algorithms import (
     bilateral_filter,
     unsharp_mask,
 )
-from prismtune.image.io import OUTPUT_FORMATS, ImageDecodeError, decode_image, encode_image
+from prismtune.image.io import (
+    OUTPUT_FORMATS,
+    ImageDecodeError,
+    ImageEncoder,
+    decode_image,
+    encode_image,
+)
 from prismtune.models.parameters import ImageParameters
 from prismtune.models.project import ProjectSnapshot
 from prismtune.models.requests import ParameterUpdate, RevisionRequest
@@ -298,7 +304,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         )
         # 加入细小纹理和阶跃，使漏掉降噪或锐化能在预览像素中观察到。
         grid_b[:, width // 2 :] //= 2
-        grid_b ^= np.random.default_rng(73).integers(0, 2048, grid_b.shape, dtype=np.uint16)
+        grid_b ^= np.random.default_rng(73).integers(
+            0, 2048, grid_b.shape, dtype=np.uint16
+        )
         raw_pixels = np.stack([grid_r, grid_g, grid_b], axis=-1)
         source_bytes = bytes(imagecodecs.png_encode(raw_pixels, level=6))
 
@@ -336,8 +344,7 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             exported = await project.export_image(
                 state.project_id,
                 state.parameters.revision,
-                format="PNG",
-                png_bit_depth=16,
+                ImageEncoder("PNG", bit_depth=16),
             )
 
         assert exported is not None
@@ -354,9 +361,12 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             mocked_render.call_args.args[1], state.parameters.current_parameters
         )
+
         # 逐步调用独立算子作为对照，避免预览和导出同时漏掉相同的处理阶段。
         def reference(source: np.ndarray) -> np.ndarray:
-            result = bilateral_filter(source, radius=2, sigma_space=2.0, sigma_color=0.2 * 0.2)
+            result = bilateral_filter(
+                source, radius=2, sigma_space=2.0, sigma_color=0.2 * 0.2
+            )
             result = adjust_exposure(result, exposure=0.25)
             result = adjust_gamma(result, gamma=1.1)
             result = adjust_contrast(result, contrast=0.3)
@@ -365,7 +375,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
 
         expected = reference(raw_pixels.astype(np.float32) / 65535)
         expected_u16 = np.rint(expected.astype(np.float64) * 65535).astype(np.uint16)
-        np.testing.assert_array_equal(imagecodecs.png_decode(exported.data), expected_u16)
+        np.testing.assert_array_equal(
+            imagecodecs.png_decode(exported.data), expected_u16
+        )
 
         # 在有损压缩前逐像素核对，再检查缓存实际交付的 WebP。
         expected_preview = reference(project.source_preview)
@@ -373,10 +385,14 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         encode.assert_called_once()
         np.testing.assert_array_equal(encode.call_args.args[0], expected_preview)
         assert state.preview is not None
-        preview_bytes = project.get_preview_bytes(state.project_id, state.preview.preview_key)
+        preview_bytes = project.get_preview_bytes(
+            state.project_id, state.preview.preview_key
+        )
         self.assertEqual(preview_bytes, encode_image(expected_preview, "WEBP"))
         decoded_preview, _ = decode_image(preview_bytes)
-        self.assertLess(float(np.mean(np.abs(decoded_preview - expected_preview))), 0.02)
+        self.assertLess(
+            float(np.mean(np.abs(decoded_preview - expected_preview))), 0.02
+        )
 
     async def test_export_preserves_exif_orientation_once_and_supports_formats(
         self,
@@ -396,7 +412,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
 
         project = ImageProject(rotated_jpeg)
         state = project.snapshot
-        self.assertEqual((state.source_image.width, state.source_image.height), (200, 1600))
+        self.assertEqual(
+            (state.source_image.width, state.source_image.height), (200, 1600)
+        )
 
         formats: list[tuple[str, dict[str, object], str]] = [
             ("JPEG", {"quality": 90}, "image/jpeg"),
@@ -411,8 +429,7 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
                 result = await project.export_image(
                     state.project_id,
                     state.parameters.revision,
-                    format=fmt,
-                    **kwargs,
+                    ImageEncoder(fmt, **kwargs),
                 )
                 assert result is not None
                 self.assertEqual(result.media_type, expected_mime)
@@ -424,9 +441,10 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
                 if fmt == "PNG":
                     np.testing.assert_array_equal(decoded, expected)
                 else:
-                    # 按四个亮度区间识别象限，避开有损编码的边缘误差。
+                    # 按四个亮度区间识别象限，避开有损编码的边缘误差
                     np.testing.assert_array_equal(
-                        decoded[400::800, 50::100, 0] // 64, np.rot90(quadrants, k=-1) // 64
+                        decoded[400::800, 50::100, 0] // 64,
+                        np.rot90(quadrants, k=-1) // 64,
                     )
 
     async def test_export_freezes_snapshot_and_rejects_stale_revision_or_project(
@@ -436,9 +454,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         initial = project.snapshot
 
         # 项目标识不匹配返回 None，版本过期抛 RevisionConflictError
-        self.assertIsNone(await project.export_image(uuid4(), 0, format="PNG"))
+        self.assertIsNone(await project.export_image(uuid4(), 0, ImageEncoder("PNG")))
         with self.assertRaises(RevisionConflictError):
-            await project.export_image(initial.project_id, 1, format="PNG")
+            await project.export_image(initial.project_id, 1, ImageEncoder("PNG"))
 
         # 导出启动后修改参数，已启动的导出必须继续使用开始时冻结的 revision=0 中性参数
         started = asyncio.Event()
@@ -455,7 +473,7 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             project_module, "_render_export_bytes", side_effect=blocked_render
         ):
             task = asyncio.create_task(
-                project.export_image(initial.project_id, 0, format="PNG")
+                project.export_image(initial.project_id, 0, ImageEncoder("PNG"))
             )
             await asyncio.wait_for(started.wait(), timeout=5.0)
             project.editor.commit(
@@ -484,15 +502,19 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             side_effect=ImageDecodeError("模拟解码失败"),
         ):
             with self.assertRaises(ImageDecodeError):
-                await project.export_image(before_snapshot.project_id, 0, format="PNG")
+                await project.export_image(
+                    before_snapshot.project_id, 0, ImageEncoder("PNG")
+                )
 
         with patch.object(
-            project_module._ExportEncodingSpec,
-            "_encode",
+            project_module.ImageEncoder,
+            "encode",
             side_effect=RuntimeError("模拟编码失败"),
         ):
             with self.assertRaises(RuntimeError):
-                await project.export_image(before_snapshot.project_id, 0, format="PNG")
+                await project.export_image(
+                    before_snapshot.project_id, 0, ImageEncoder("PNG")
+                )
 
         self.assertEqual(project.source_bytes, before_bytes)
         self.assertEqual(project.snapshot, before_snapshot)

@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 import numpy as np
 
 from .editor import ParameterEditor, RevisionConflictError
-from .image.io import _ExportEncodingSpec, decode_image, encode_image
+from .image.io import ImageEncoder, decode_image, encode_image
 from .image.metrics import compute_image_metrics
 from .image.pipeline import render_image
 from .image.preview import prepare_preview_from_bytes
@@ -38,10 +38,6 @@ class _PreviewResult(NamedTuple):
     data: bytes
 
 
-class ExportOptionsError(ValueError):
-    """输出格式或编码选项不符合导出要求"""
-
-
 class ExportResult(NamedTuple):
     """原始分辨率导出的文件字节与输出元数据"""
 
@@ -58,26 +54,26 @@ class ExportResult(NamedTuple):
 def _render_export_bytes(
     source_bytes: bytes,
     parameters: ImageParameters,
-    spec: _ExportEncodingSpec,
+    encoder: ImageEncoder,
     filename: str,
     revision: int,
 ) -> ExportResult:
-    """在工作线程中从不可变原始字节重新解码、按固定管线渲染并编码导出文件"""
-    # 导出任务独占解码后的全分辨率数组，原地执行渲染并尽早释放浮点缓冲
-    source, _ = decode_image(source_bytes)
-    rendered = render_image(
-        source, parameters, validate_input=False, in_place=True
-    )
-    del source
-    height, width, _ = rendered.shape
-    data = spec._encode(rendered, validate_input=False)
-    del rendered
+    """在工作线程中重新解码原始文件，按参数快照渲染全分辨率图像并生成附件"""
+    # 导出任务独占解码数组，复用预览的处理管线并原地渲染
+    # 48 MP 的 float32 RGB 数组约占 549 MiB，原地处理可省去同尺寸的副本
+    image, _ = decode_image(source_bytes)
+    image = render_image(image, parameters, validate_input=False, in_place=True)
+
+    height, width, _ = image.shape
+    # 管线已校验最终图像，量化前跳过重复的整图扫描
+    data = encoder.encode(image, validate_input=False)
+
     return ExportResult(
         data=data,
-        media_type=spec.media_type,
+        media_type=encoder.media_type,
         filename=filename,
-        format=spec.output_format,
-        bit_depth=spec.bit_depth,
+        format=encoder.format,
+        bit_depth=encoder.bit_depth,
         revision=revision,
         width=width,
         height=height,
@@ -305,17 +301,13 @@ class ImageProject:
         self,
         project_id: UUID,
         expected_revision: int,
-        *,
-        format: str = "PNG",
-        quality: int | None = None,
-        lossless: bool | None = None,
-        png_bit_depth: int | None = None,
+        encoder: ImageEncoder,
     ) -> ExportResult | None:
-        """按客户端已确认的项目标识与版本从不可变原始文件导出全分辨率图像
+        """按已确认的项目与参数版本导出原始分辨率图像
 
-        在同一事件循环执行段内完成项目标识、版本与编码参数校验，冻结原始字节与当前参数快照，
-        随后在工作线程中执行解码、渲染与编码。项目标识不匹配时返回 None，版本过期时抛出
-        RevisionConflictError；已开始导出的任务按开始时的快照完成，不受后续编辑影响。
+        项目标识不匹配时返回 None，版本过期时抛出 RevisionConflictError。
+        在事件循环内核对项目和版本，将不可变的原始文件字节、当前参数快照和已配置的编码器交给工作线程。
+        后续编辑不影响本次导出的图像和附件名中的版本号。
         """
         if project_id != self._project_id:
             return None
@@ -330,27 +322,15 @@ class ImageProject:
         if state.revision != expected_revision:
             raise RevisionConflictError(expected_revision, state.revision)
 
-        # 只将解析选项时的错误归为请求错误，后续渲染中的异常属于内部故障。
-        try:
-            spec = _ExportEncodingSpec(
-                format,
-                quality=quality,
-                lossless=lossless,
-                png_bit_depth=png_bit_depth,
-            )
-        except ValueError as error:
-            raise ExportOptionsError(str(error)) from error
-
-        source_bytes = self._source_bytes
-        parameters = state.current_parameters
-        revision = state.revision
-        filename = f"prismtune-{project_id.hex[:8]}-r{revision}.{spec.extension}"
+        filename = (
+            f"prismtune-{project_id.hex[:8]}-r{state.revision}.{encoder.extension}"
+        )
 
         return await asyncio.to_thread(
             _render_export_bytes,
-            source_bytes,
-            parameters,
-            spec,
+            self._source_bytes,
+            state.current_parameters,
+            encoder,
             filename,
-            revision,
+            state.revision,
         )

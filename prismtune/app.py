@@ -18,12 +18,13 @@ from .editor import RevisionConflictError
 from .image import io as image_io
 from .image.io import (
     MAX_INPUT_BYTES,
+    EncoderInitializationError,
     EncoderUnavailableError,
     ImageDecodeError,
-    ImageEncodingSizeError,
+    ImageEncoder,
 )
 from .models.parameters import ImageParameters
-from .project import ExportOptionsError, ExportResult, ImageProject
+from .project import ExportResult, ImageProject
 from .socket import SocketServer
 
 _logger = logging.getLogger(__name__)
@@ -43,6 +44,18 @@ class _ExportRequest(BaseModel):
     lossless: bool | None = None
     png_bit_depth: int | None = None
 
+    def create_encoder(self) -> ImageEncoder:
+        """校验导出选项并创建本次请求使用的编码器"""
+        # 当前 HTTP 契约将 png_bit_depth 限定为 PNG 选项
+        if self.png_bit_depth is not None and self.format.upper() != "PNG":
+            raise ValueError("仅 PNG 格式支持 png_bit_depth 参数")
+        return ImageEncoder(
+            self.format,
+            quality=self.quality,
+            lossless=self.lossless,
+            bit_depth=self.png_bit_depth,
+        )
+
 
 class FrontendFiles(StaticFiles):
     """提供工作区页面及每次使用前需确认版本的静态资源"""
@@ -60,7 +73,9 @@ def create_app() -> FastAPI:
     app = FastAPI(title="PrismTune")
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(request: Request, error: RequestValidationError) -> Response:
+    async def validation_error(
+        request: Request, error: RequestValidationError
+    ) -> Response:
         """保留默认校验响应，原始输入无法序列化时仅返回错误描述和字段位置"""
         try:
             return await request_validation_exception_handler(request, error)
@@ -105,7 +120,7 @@ def create_app() -> FastAPI:
         """返回当前运行环境实际支持的输出格式与 PNG 位深"""
         return {
             "formats": sorted(image_io.OUTPUT_FORMATS),
-            "png_bit_depths": [8, 16],
+            "png_bit_depths": image_io.IMAGE_FORMATS["PNG"].bit_depths,
         }
 
     parameter_definitions = ImageParameters.definitions()
@@ -177,7 +192,7 @@ def create_app() -> FastAPI:
         if project is None or project.project_id != project_id:
             raise HTTPException(404, "当前项目不存在或已切换")
 
-        # 优先提示过期版本，项目入口在冻结快照时还会核对版本。
+        # 优先提示过期版本，项目入口在冻结快照时还会核对版本
         current_revision = project.editor.snapshot.revision
         if current_revision != body.revision:
             raise HTTPException(
@@ -187,28 +202,28 @@ def create_app() -> FastAPI:
 
         if heavy_task_active:
             raise HTTPException(409, "正在处理其他图像导入或导出任务")
+
+        # 在启动工作线程前校验选项，区分请求错误与渲染期间的内部故障
+        try:
+            encoder = body.create_encoder()
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except EncoderUnavailableError as error:
+            raise HTTPException(503, str(error)) from error
+
         heavy_task_active = True
         worker_task: asyncio.Task[ExportResult | None] | None = None
         try:
             # 取消或断连时保留后台线程占位，直至工作线程释放大图缓冲后再允许新请求
             worker_task = asyncio.create_task(
-                project.export_image(
-                    project_id,
-                    body.revision,
-                    format=body.format,
-                    quality=body.quality,
-                    lossless=body.lossless,
-                    png_bit_depth=body.png_bit_depth,
-                )
+                project.export_image(project_id, body.revision, encoder)
             )
             try:
                 result = await asyncio.shield(worker_task)
             except RevisionConflictError as error:
                 raise HTTPException(409, str(error)) from error
-            except (ExportOptionsError, ImageEncodingSizeError) as error:
+            except EncoderInitializationError as error:
                 raise HTTPException(422, str(error)) from error
-            except EncoderUnavailableError as error:
-                raise HTTPException(503, str(error)) from error
             except ImageDecodeError as error:
                 raise HTTPException(500, "原图重新解码失败，无法完成导出") from error
             except Exception as error:
@@ -241,7 +256,9 @@ def create_app() -> FastAPI:
             for start in range(0, len(result.data), _EXPORT_CHUNK_BYTES):
                 yield result.data[start : start + _EXPORT_CHUNK_BYTES]
 
-        return StreamingResponse(chunks(), media_type=result.media_type, headers=headers)
+        return StreamingResponse(
+            chunks(), media_type=result.media_type, headers=headers
+        )
 
     # 业务路由优先匹配，根静态挂载作为最后的路径匹配入口
     app.mount("/", FrontendFiles(directory=FRONTEND_DIR, html=True), name="frontend")

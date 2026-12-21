@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import imagecodecs
 import numpy as np
+from PIL import Image
 
 from prismtune import app as app_module
 from prismtune import project as project_module
@@ -35,7 +36,10 @@ async def _asgi_request(
     ]
     scope = {
         "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3" if disconnect is not None else "2.4"},
+        "asgi": {
+            "version": "3.0",
+            "spec_version": "2.3" if disconnect is not None else "2.4",
+        },
         "http_version": "1.1",
         "method": method.upper(),
         "scheme": "http",
@@ -135,11 +139,15 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headers["content-type"], "image/png")
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertIn("attachment;", headers["content-disposition"])
-        self.assertIn(f"prismtune-{project_id.hex[:8]}-r0.png", headers["content-disposition"])
+        self.assertIn(
+            f"prismtune-{project_id.hex[:8]}-r0.png", headers["content-disposition"]
+        )
         self.assertTrue(content.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(content[24], 16)
         self.assertEqual(content[25], 2)
-        np.testing.assert_array_equal(imagecodecs.png_decode(content), self.png16_pixels)
+        np.testing.assert_array_equal(
+            imagecodecs.png_decode(content), self.png16_pixels
+        )
 
     async def test_permission_project_revision_validation_and_error_mapping(
         self,
@@ -173,6 +181,7 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         for bad_payload, expected_chinese in (
             ({"revision": 0, "format": "PNG", "output_path": "/tmp/evil.png"}, None),
             ({"revision": True, "format": "PNG"}, None),
+            ({"revision": 0, "format": "JPEG", "png_bit_depth": 8}, "仅 PNG 格式支持"),
             ({"revision": 0, "format": "JPEG", "png_bit_depth": 16}, "仅 PNG 格式支持"),
             ({"revision": 0, "format": "PNG", "quality": 90}, "PNG 不接受 quality"),
             ({"revision": 0, "format": "PNG", "png_bit_depth": 12}, "仅支持 8 或 16"),
@@ -226,8 +235,8 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
 
         # 内部编码失败返回 500 且不泄露内部路径或堆栈
         with patch.object(
-            project_module._ExportEncodingSpec,
-            "_encode",
+            project_module.ImageEncoder,
+            "encode",
             side_effect=RuntimeError("/secret/internal/path crash"),
         ):
             status, _, body = await _asgi_request(
@@ -242,20 +251,29 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("/secret", detail)
             self.assertNotIn("Traceback", detail)
 
-        # 尺寸拒绝与环境缺少编码器、一般内部故障分别映射。
-        with patch.object(
-            project_module._ExportEncodingSpec,
-            "_encode",
-            side_effect=image_io.ImageEncodingSizeError(
-                "当前 HEIC 编码器无法编码 8192 × 16 像素的图像，请手动选择其他导出格式"
+        # 编码器可用时，整帧和分块初始化均失败才返回 422
+        with (
+            patch.object(
+                image_io, "OUTPUT_FORMATS", image_io.OUTPUT_FORMATS | {"HEIF"}
+            ),
+            patch.object(
+                Image.Image,
+                "save",
+                side_effect=RuntimeError("x265 encoder could not be opened"),
             ),
         ):
             status, _, body = await _asgi_request(
-                app, "POST", f"/api/projects/{project_id}/export",
-                body=b'{"revision":1,"format":"PNG"}', headers=json_headers,
+                app,
+                "POST",
+                f"/api/projects/{project_id}/export",
+                body=b'{"revision":1,"format":"HEIC"}',
+                headers=json_headers,
             )
             self.assertEqual(status, 422)
-            self.assertIn("8192 × 16", json.loads(body)["detail"])
+            height, width = self.png16_pixels.shape[:2]
+            detail = json.loads(body)["detail"]
+            self.assertIn("初始化失败", detail)
+            self.assertIn(f"{width}x{height}", detail)
 
         # 异常后名额正确释放，后续重试可成功导出
         status, _, _ = await _asgi_request(
@@ -267,7 +285,9 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(status, 200)
 
-    async def test_overflowing_json_numbers_return_serializable_field_errors(self) -> None:
+    async def test_overflowing_json_numbers_return_serializable_field_errors(
+        self,
+    ) -> None:
         app, project = await self._create_app_with_project()
         path = f"/api/projects/{project.project_id}/export"
         headers = {"content-type": "application/json"}
@@ -295,7 +315,9 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 422)
         self.assertIs(json.loads(data)["detail"][0]["input"], True)
 
-    async def test_invalid_format_strings_return_safe_errors_and_allow_retry(self) -> None:
+    async def test_invalid_format_strings_return_safe_errors_and_allow_retry(
+        self,
+    ) -> None:
         app, project = await self._create_app_with_project()
         path = f"/api/projects/{project.project_id}/export"
         snapshot = project.snapshot
@@ -303,7 +325,9 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(format=ascii(value)):
                 try:
                     status, _, data = await _asgi_request(
-                        app, "POST", path,
+                        app,
+                        "POST",
+                        path,
                         body=json.dumps({"revision": 0, "format": value}).encode(),
                         headers={"content-type": "application/json"},
                     )
@@ -315,18 +339,27 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("不支持的输出格式", detail)
                 self.assertEqual(project.snapshot, snapshot)
                 status, _, _ = await _asgi_request(
-                    app, "POST", path, body=b'{"revision":0,"format":"PNG"}',
+                    app,
+                    "POST",
+                    path,
+                    body=b'{"revision":0,"format":"PNG"}',
                     headers={"content-type": "application/json"},
                 )
                 self.assertEqual(status, 200)
 
     async def test_abnormal_error_inputs_and_field_names_are_serializable(self) -> None:
         app, project = await self._create_app_with_project()
-        for extra in ({"extra": {"bad": [float("inf")]}}, {"\ud800": 1},
-                      {"extra": "\udfff"}, {"quality": "\ud800"}):
+        for extra in (
+            {"extra": {"bad": [float("inf")]}},
+            {"\ud800": 1},
+            {"extra": "\udfff"},
+            {"quality": "\ud800"},
+        ):
             with self.subTest(extra=ascii(extra)):
                 status, _, data = await _asgi_request(
-                    app, "POST", f"/api/projects/{project.project_id}/export",
+                    app,
+                    "POST",
+                    f"/api/projects/{project.project_id}/export",
                     body=json.dumps({"revision": 0, "format": "PNG", **extra}).encode(),
                     headers={"content-type": "application/json"},
                 )
@@ -395,8 +428,12 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(app_module, "_EXPORT_CHUNK_BYTES", 1024):
             status, headers, data = await asyncio.wait_for(
                 _asgi_request(
-                    app, "POST", path, **options,
-                    on_body=block_second_chunk, disconnect=disconnect,
+                    app,
+                    "POST",
+                    path,
+                    **options,
+                    on_body=block_second_chunk,
+                    disconnect=disconnect,
                 ),
                 timeout=5.0,
             )
