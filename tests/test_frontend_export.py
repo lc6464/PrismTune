@@ -130,7 +130,7 @@ process.stdout.write(JSON.stringify(results));
             cwd=_SCRIPTS,
             input=json.dumps(payload),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
