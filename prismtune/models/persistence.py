@@ -12,6 +12,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -35,6 +36,19 @@ PROJECT_FILE_SCHEMA_VERSION = 1
 _SourceFormat = Literal["JPEG", "PNG", "WEBP", "HEIF"]
 
 
+_AWARE_DATETIME = TypeAdapter(AwareDatetime)
+
+
+def _parse_file_datetime(value: object, info: ValidationInfo) -> object:
+    """仅在 JSON 入口解析日期文本，避免数字字符串被解释为 Unix 时间戳"""
+    if info.mode == "json":
+        if not isinstance(value, str) or ("T" not in value and "t" not in value):
+            raise ValueError("项目时间须为带时区的 ISO 8601 日期时间文本")
+        # 前置校验后字符串会按严格 Python 输入处理，须先解析成带时区的 datetime。
+        return _AWARE_DATETIME.validate_python(value)
+    return value
+
+
 def _to_utc(value: datetime) -> datetime:
     """先换算到 UTC，避免序列化丢失时区偏移中的秒数"""
     try:
@@ -43,7 +57,9 @@ def _to_utc(value: datetime) -> datetime:
         raise ValueError("时间转换为 UTC 后超出支持范围") from error
 
 
-_UtcDatetime = Annotated[AwareDatetime, AfterValidator(_to_utc)]
+_UtcDatetime = Annotated[
+    AwareDatetime, BeforeValidator(_parse_file_datetime), AfterValidator(_to_utc)
+]
 
 
 class _FileModel(BaseModel):
@@ -148,9 +164,11 @@ class _ParameterBounds(_FileModel):
     def current(cls) -> Self:
         """保存和读取时复用正式参数模型给出的范围"""
         fields = ImageParameters.definitions()
-        return cls(
-            minimum=_FileParameters(**{name: f["min"] for name, f in fields.items()}),
-            maximum=_FileParameters(**{name: f["max"] for name, f in fields.items()}),
+        return cls.model_validate(
+            {
+                "minimum": {name: field["min"] for name, field in fields.items()},
+                "maximum": {name: field["max"] for name, field in fields.items()},
+            }
         )
 
 
@@ -162,7 +180,11 @@ class ProjectFile(_FileModel):
     中性值和范围用于核对文件的编辑语义，不能覆盖运行时的参数定义。
     原图指标记录保存时的分析结果，打开项目时由 ImageProject 重新计算。
     旧格式的转换须显式完成，当前格式不为缺失的指标或编辑状态补值。
-    反序列化仅校验文件格式与字段契约；恢复时将 to_parameter_snapshot() 的结果交给
+    updated_at 与 suggestion_metadata.generated_at 均表示绝对时刻。
+    JSON 只接受以 T 或 t 分隔日期和时间、带 Z 或明确偏移量的 ISO 8601 文本，
+    拒绝数字及数字字符串时间戳。小数秒超过六位时截断至微秒。
+    Python 输入须为带时区的 datetime。统一转换为 UTC，写出时以 Z 结尾。
+    反序列化仅校验文件格式与字段契约。恢复时将 to_parameter_snapshot() 的结果交给
     ParameterEditor.from_snapshot，由其校验历史标识唯一性与当前参数一致性。
     """
 
@@ -298,4 +320,6 @@ class ProjectFile(_FileModel):
 
     def to_parameter_snapshot(self) -> ParameterSnapshot:
         """转换为编辑器可恢复的运行时参数快照"""
-        return ParameterSnapshot.model_validate(self.parameters.model_dump())
+        # 先拒绝未经校验的副本中缺失的字段，避免运行时默认值重建历史身份。
+        parameters = _FileParameterSnapshot.model_validate(self.parameters)
+        return ParameterSnapshot.model_validate(parameters.model_dump())

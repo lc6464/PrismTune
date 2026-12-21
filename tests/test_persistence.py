@@ -361,6 +361,13 @@ class ProjectRoundTripTests(unittest.TestCase):
         self.assertLessEqual(project_file.updated_at, after)
         self.assertEqual(project_file.updated_at.utcoffset(), timedelta(0))
 
+        stamp = datetime(2026, 1, 1, 8, tzinfo=timezone(timedelta(hours=8)))
+        saved = self._project_file(
+            self.snapshot, metadata=self.metadata, updated_at=stamp
+        )
+        self.assertEqual(saved.updated_at, datetime(2026, 1, 1, tzinfo=timezone.utc))
+        self.assertEqual(saved.updated_at.utcoffset(), timedelta(0))
+
         with self.assertRaises(ValidationError):
             self._project_file(
                 self.snapshot, metadata=self.metadata, updated_at=datetime(2026, 12, 19)
@@ -550,27 +557,46 @@ class ProjectFileJsonTests(unittest.TestCase):
         payload["suggestion_metadata"]["source_sha256"] = "0" * 64
         self._assert_field_rejected(payload, ())
 
-    def test_invalid_suggestion_metadata(self) -> None:
+    def test_invalid_suggestion_algorithm_version(self) -> None:
         self._assert_invalid_values(
             ("suggestion_metadata", "algorithm_version"), "  ", "1.0\nbeta", "1.0\x00"
         )
-        self._assert_invalid_values(
-            ("suggestion_metadata", "generated_at"), "2026-12-20T12:00:00"
-        )
 
     def test_json_requires_aware_timestamps(self) -> None:
-        self._assert_invalid_values(
-            ("updated_at",), "2026-12-19T13:30:00", 1766150000, "invalid", None
-        )
+        for path in (("updated_at",), ("suggestion_metadata", "generated_at")):
+            self._assert_invalid_values(
+                path,
+                "2026-12-19T13:30:00",
+                1766150000,
+                1766150000.25,
+                "1766150000",
+                "+1766150000",
+                "-0.5",
+                "1766150000000",
+                "1.76615E+9",
+                "2026-01-01_08:00:00Z",
+                "2026-02-30T00:00:00Z",
+                "invalid",
+                None,
+            )
 
+        # 两种时区表示同一时刻，超出微秒的部分沿用解析器的截断规则。
         payload = self._payload()
-        payload["updated_at"] = "2026-01-01T08:00:00.123456+08:00"
-        restored = ProjectFile.model_validate_json(json.dumps(payload))
-        self.assertEqual(
-            restored.updated_at,
-            datetime(2026, 1, 1, microsecond=123456, tzinfo=timezone.utc),
-        )
-        self.assertEqual(restored.updated_at.utcoffset(), timedelta(0))
+        payload["updated_at"] = "2026-01-01T08:00:00.1234569+08:00"
+        utc = "2026-01-01T00:00:00.123456Z"
+        payload["suggestion_metadata"]["generated_at"] = utc
+        saved = ProjectFile.model_validate_json(json.dumps(payload))
+        raw = saved.model_dump_json()
+        encoded = json.loads(raw)
+        self.assertEqual(encoded["updated_at"], utc)
+        self.assertEqual(encoded["suggestion_metadata"]["generated_at"], utc)
+        expected = datetime(2026, 1, 1, microsecond=123456, tzinfo=timezone.utc)
+        for item in (saved, ProjectFile.model_validate_json(raw)):
+            self.assertEqual(item.updated_at, expected)
+            self.assertEqual(item.updated_at.utcoffset(), timedelta(0))
+            generated = item.suggestion_metadata.generated_at
+            self.assertEqual(generated, expected)
+            self.assertEqual(generated.utcoffset(), timedelta(0))
 
     def test_required_top_level_fields(self) -> None:
         source = self._payload()
@@ -685,8 +711,8 @@ class ProjectFileJsonTests(unittest.TestCase):
             "/source/original.png",
             "source/",
             "source\\original.png",
-            "C:/source/original.png",
-            "C:original.png",
+            "D:/source/original.png",
+            "c:original.png",
             "../original.png",
             "source/../original.png",
             "./source/original.png",
@@ -818,26 +844,38 @@ class ProjectFilePythonTests(unittest.TestCase):
             ("parameters", "revision"), [e["loc"] for e in caught.exception.errors()]
         )
 
-    def test_python_dictionary_revalidates_embedded_instances(self) -> None:
-        data = self.valid.model_dump()
-        current = self.valid.parameters.current_parameters
-        data["parameters"]["current_parameters"] = current.model_copy(
-            update={"gamma": 0.0}
-        )
-        with self.assertRaises(ValidationError) as caught:
-            ProjectFile.model_validate(data)
-        self.assertEqual(
-            caught.exception.errors()[0]["loc"],
-            ("parameters", "current_parameters", "gamma"),
-        )
+    def test_conversion_rejects_incomplete_history_baseline(self) -> None:
+        parameters = self.valid.parameters
+        history = parameters.history
+        for missing in (("id",), ("parameters",), ("parameters", "gamma")):
+            with self.subTest(missing=missing):
+                baseline = history.baseline.model_dump()
+                parent = baseline
+                for key in missing[:-1]:
+                    parent = parent[key]
+                del parent[missing[-1]]
+                damaged = history.model_copy(update={"baseline": baseline})
+                state = parameters.model_copy(update={"history": damaged})
+                broken = self.valid.model_copy(update={"parameters": state})
+                with self.assertRaises(ValidationError) as caught:
+                    broken.to_parameter_snapshot()
+                error = caught.exception.errors()[0]
+                self.assertEqual(error["type"], "missing")
+                self.assertEqual(error["loc"], ("history", "baseline", *missing))
 
-    def test_mixed_input_revalidates_history_and_shared_models(self) -> None:
+    def test_mixed_input_revalidates_embedded_instances(self) -> None:
         saved = self.valid
+        current = saved.parameters.current_parameters
         baseline = saved.parameters.history.baseline
         bad_parameters = baseline.parameters.model_copy(update={"gamma": 0.0})
         suggestions = saved.parameters.suggested_parameters
         sharpness = saved.original_metrics.sharpness
         for path, model, field in (
+            (
+                ("parameters", "current_parameters"),
+                current.model_copy(update={"gamma": 0.0}),
+                ("gamma",),
+            ),
             (
                 ("parameters", "history", "baseline"),
                 baseline.model_copy(update={"parameters": bad_parameters}),
