@@ -227,3 +227,6 @@ __marimo__/
 
 # PrismTune 项目运行数据（上传原图、缓存与导出）
 data/
+
+# Playwright CLI files
+.playwright-cli/
