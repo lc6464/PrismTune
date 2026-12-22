@@ -47,18 +47,23 @@ async function readImageError(response, fallback) {
 }
 
 /**
- * 将单张图片的原始文件上传到当前工作区
+ * 使用本次申请上传原始文件，等待服务端受理
+ * @param {string} importId - 一次性上传标识
  * @param {File} file - 用户选择的本地图片
  * @returns {Promise<void>}
  */
-export async function importImage(file) {
-	const response = await fetch("api/images", {
+export async function uploadImage(importId, file) {
+	const response = await fetch(`api/imports/${importId}`, {
 		method: "POST",
 		headers: { "Content-Type": "application/octet-stream" },
 		body: file,
 	});
 	if (!response.ok) {
-		throw new Error(await readImageError(response, "无法导入图片，请检查格式、尺寸和文件内容"));
+		throw new Error(await readImageError(response, "上传失败，请重新选择图片"));
+	}
+	// 代理返回成功状态的错误页时，避免一直等待导入通知
+	if (response.status !== 202 || mediaType(response) === "text/html") {
+		throw new Error("未收到上传确认，请检查服务连接");
 	}
 }
 

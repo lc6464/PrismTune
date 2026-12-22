@@ -1,4 +1,4 @@
-"""异步图像导出、附件下载与导入互斥测试"""
+"""异步图像导入、导出与附件下载测试"""
 
 import asyncio
 import threading
@@ -12,10 +12,12 @@ import numpy as np
 
 from prismtune import app as app_module
 from prismtune import exports
+from prismtune import socket as socket_module
 from prismtune.connection import ClientConnection
-from prismtune.image.io import EncoderInitializationError
+from prismtune.image.io import MAX_INPUT_BYTES, EncoderInitializationError
 from prismtune.models.requests import ParameterUpdate, RevisionRequest
 from prismtune.models.socket import SocketRequest
+from prismtune.project import ImageProject
 
 
 async def _asgi_request(
@@ -99,14 +101,7 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
 
     async def _create_app_with_project(self):
         app = app_module.create_app()
-        status, _, _ = await _asgi_request(
-            app,
-            "POST",
-            "/api/images",
-            body=self.png16_bytes,
-            headers={"content-type": "application/octet-stream"},
-        )
-        self.assertEqual(status, 204)
+        await app.state.socket_server.activate_project(ImageProject(self.png16_bytes))
         if suggestions := app.state.socket_server._suggestion_task:
             await suggestions
         if broadcast := app.state.socket_server._broadcast_task:
@@ -162,7 +157,7 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         async def switch():
             if app.state.socket_server.active_project is project:
                 await app.state.socket_server.activate_project(
-                    app_module.ImageProject(self.png16_bytes)
+                    ImageProject(self.png16_bytes)
                 )
 
         with patch.object(app_module, "_EXPORT_CHUNK_BYTES", 1024):
@@ -308,14 +303,8 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
                     await self._request(
                         app, client, "export.cancel", export_id=item["export_id"]
                     )
-                status, _, _ = await _asgi_request(
-                    app,
-                    "POST",
-                    "/api/images",
-                    body=self.png16_bytes,
-                    headers={"content-type": "application/octet-stream"},
-                )
-                self.assertEqual(status, 409)
+                result = await self._request(app, a, "import.prepare", size=10)
+                self.assertEqual(result["code"], "EXPORT_IN_PROGRESS")
             finally:
                 release.set()
                 await server.exports._worker
@@ -323,121 +312,121 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(a[1].empty() and b[1].empty())
         self.assertFalse(server.exports._cache)
 
-    async def test_import_cancellation_holds_slot_until_worker_finishes(self) -> None:
+    async def _upload(self, app, path, data, **headers):
+        status, _, _ = await _asgi_request(
+            app,
+            "POST",
+            path,
+            body=data,
+            headers={"content-type": "application/octet-stream", **headers},
+        )
+        return status
+
+    async def test_import_reservation_and_expiry(self) -> None:
+        app, _ = await self._create_app_with_project()
+        client = self._connect(app)
+        remote = self._connect(app, "192.0.2.1")
+        denied = await self._request(app, remote, "import.prepare", size=1)
+        self.assertEqual(denied["code"], "FORBIDDEN")
+        for size in (True, 0, -1, 1.5, "10"):
+            response = await self._request(app, client, "import.prepare", size=size)
+            self.assertEqual(response["code"], "INVALID_PARAMS")
+        large = await self._request(
+            app, client, "import.prepare", size=MAX_INPUT_BYTES + 1
+        )
+        self.assertEqual(large["code"], "FILE_TOO_LARGE")
+
+        with patch.object(socket_module, "_UPLOAD_START_TIMEOUT", 0):
+            response = await self._request(app, client, "import.prepare", size=1)
+        self.assertEqual(
+            (await self._request(app, client))["code"], "IMPORT_IN_PROGRESS"
+        )
+        await asyncio.sleep(0.01)
+        path = "/api/imports/" + response["payload"]["import_id"]
+        self.assertEqual(await self._upload(app, path, b"x"), 409)
+        self.assertIsNone(app.state.socket_server.active_import)
+
+    async def test_upload_validation_and_failed_decode_keep_project(self) -> None:
+        app, project = await self._create_app_with_project()
+        server = app.state.socket_server
+        client = self._connect(app)
+        for data, headers, status in (
+            (b"x", {"content-length": "1"}, 422),
+            (b"xx", {"content-type": "text/plain"}, 415),
+            (b"xxx", {}, 413),
+            (b"x", {}, 422),
+            (b"xx", {}, 202),
+        ):
+            response = await self._request(app, client, "import.prepare", size=2)
+            path = "/api/imports/" + response["payload"]["import_id"]
+            self.assertEqual(await self._upload(app, path, data, **headers), status)
+            self.assertEqual(await self._upload(app, path, data), 409)
+        event = await asyncio.wait_for(client[1].get(), 5)
+        self.assertEqual(event["event"], "import.updated")
+        self.assertEqual(event["payload"]["code"], "DECODE_FAILED")
+        self.assertIs(server.active_project, project)
+        self.assertIsNone(server.active_import)
+
+    async def test_import_holds_slot_until_publish(self) -> None:
         app = app_module.create_app()
-        loop = asyncio.get_running_loop()
-        entered = asyncio.Event()
-        release = threading.Event()
-        original_project_cls = app_module.ImageProject
-        original_create_task = app_module.asyncio.create_task
-        worker_tasks: list[asyncio.Task[object]] = []
+        server = app.state.socket_server
+        client = self._connect(app)
+        response = await self._request(
+            app, client, "import.prepare", size=len(self.png16_bytes)
+        )
+        import_id = response["payload"]["import_id"]
+        started, release = threading.Event(), threading.Event()
+        broadcast_started, publish = asyncio.Event(), asyncio.Event()
+        broadcast = server.broadcast_project_state
 
-        def capture_task(coro):
-            task = original_create_task(coro)
-            worker_tasks.append(task)
-            return task
+        def create_project(data):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return ImageProject(data)
 
-        def blocked_project(data: bytes):
-            loop.call_soon_threadsafe(entered.set)
-            self.assertTrue(release.wait(timeout=5.0))
-            return original_project_cls(data)
+        async def wait_to_publish():
+            broadcast_started.set()
+            await asyncio.wait_for(publish.wait(), 5)
+            await broadcast()
 
         with (
-            patch.object(app_module, "ImageProject", side_effect=blocked_project),
-            patch.object(app_module.asyncio, "create_task", side_effect=capture_task),
+            patch.object(socket_module, "ImageProject", side_effect=create_project),
+            patch.object(
+                server, "broadcast_project_state", side_effect=wait_to_publish
+            ),
         ):
-            first = original_create_task(
-                _asgi_request(
-                    app,
-                    "POST",
-                    "/api/images",
-                    body=self.png16_bytes,
-                    headers={"content-type": "application/octet-stream"},
-                )
-            )
-            await asyncio.wait_for(entered.wait(), timeout=5.0)
-
-            # 取消外部导入请求后，后台线程尚未结束前名额仍被占用
-            first.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await first
-
-            still_busy, _, _ = await _asgi_request(
-                app,
-                "POST",
-                "/api/images",
-                body=self.png16_bytes,
-                headers={"content-type": "application/octet-stream"},
-            )
-            self.assertEqual(still_busy, 409)
-
-            release.set()
-            await asyncio.wait_for(worker_tasks[-1], timeout=5.0)
-            await asyncio.sleep(0)
-
-        # 后台线程结束并释放名额后，新导入请求恢复正常
-        retry_status, _, _ = await _asgi_request(
-            app,
-            "POST",
-            "/api/images",
-            body=self.png16_bytes,
-            headers={"content-type": "application/octet-stream"},
-        )
-        self.assertEqual(retry_status, 204)
-
-    async def test_import_holds_slot_until_broadcast_finishes(self) -> None:
-        app = app_module.create_app()
-        socket_server = app.state.socket_server
-        broadcast_started = asyncio.Event()
-        release_broadcast = asyncio.Event()
-        original_broadcast = socket_server.broadcast_project_state
-
-        async def blocked_broadcast() -> None:
-            broadcast_started.set()
-            await asyncio.wait_for(release_broadcast.wait(), timeout=5.0)
-            await original_broadcast()
-
-        with patch.object(
-            socket_server, "broadcast_project_state", side_effect=blocked_broadcast
-        ):
-            first = asyncio.create_task(
-                _asgi_request(
-                    app,
-                    "POST",
-                    "/api/images",
-                    body=self.png16_bytes,
-                    headers={"content-type": "application/octet-stream"},
-                )
-            )
             try:
-                await asyncio.wait_for(broadcast_started.wait(), timeout=5.0)
-                first_project = socket_server.active_project
-                assert first_project is not None
-
-                # 第一次导入仍在广播期间，第二次导入必须被 409 拒绝且不切换活动项目
-                second_status, _, _ = await _asgi_request(
-                    app,
-                    "POST",
-                    "/api/images",
-                    body=self.png16_bytes,
-                    headers={"content-type": "application/octet-stream"},
+                status = await self._upload(
+                    app, f"/api/imports/{import_id}", self.png16_bytes
                 )
-                self.assertEqual(second_status, 409)
-                self.assertIs(socket_server.active_project, first_project)
+                self.assertEqual(status, 202)
+                self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                self.assertIsNone(server.active_project)
+                release.set()
+                await asyncio.wait_for(broadcast_started.wait(), 5)
+                busy = await self._request(app, client, "import.prepare", size=1)
+                self.assertEqual(busy["code"], "IMPORT_IN_PROGRESS")
             finally:
-                release_broadcast.set()
-            first_status, _, _ = await asyncio.wait_for(first, timeout=5.0)
-            self.assertEqual(first_status, 204)
+                release.set()
+                publish.set()
+            await asyncio.wait_for(server.active_import.task, 5)
 
-        # 广播完成后名额释放，后续导入正常返回 204
-        third_status, _, _ = await _asgi_request(
-            app,
-            "POST",
-            "/api/images",
-            body=self.png16_bytes,
-            headers={"content-type": "application/octet-stream"},
+        first = client[1].get_nowait()
+        self.assertEqual(first["event"], "project.state")
+        event = first
+        while event["event"] == "project.state":
+            event = client[1].get_nowait()
+        self.assertEqual(event["event"], "import.updated")
+        self.assertEqual(
+            event["payload"],
+            {
+                "import_id": import_id,
+                "status": "completed",
+                "project_id": first["payload"]["project"]["project_id"],
+            },
         )
-        self.assertEqual(third_status, 204)
+        self.assertIsNone(server.active_import)
 
 
 if __name__ == "__main__":

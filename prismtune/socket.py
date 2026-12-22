@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from functools import partial
 from threading import Event
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import TypeAdapter, ValidationError
@@ -17,8 +17,10 @@ from .editor import ParameterEditor, RevisionConflictError
 from .exports import ExportError, ExportJob, ExportManager
 from .image.io import (
     IMAGE_FORMATS,
+    MAX_INPUT_BYTES,
     OUTPUT_FORMATS,
     EncoderUnavailableError,
+    ImageDecodeError,
     ImageEncoder,
 )
 from .models.parameters import ImageParameters
@@ -38,8 +40,23 @@ type AutosaveScheduler = Callable[[ImageProject, ParameterSnapshot], None]
 # 向单个客户端发送后台事件的最长等待时间，单位为秒
 _NOTIFY_TIMEOUT = 5
 
+# 从批准申请到接收 HTTP 上传的最长等待时间，单位为秒
+_UPLOAD_START_TIMEOUT = 15
+
 # 将消息载荷中的标识解析为 UUID
 _UUID_ADAPTER = TypeAdapter(UUID)
+
+
+class ImageImport:
+    """单次图像导入的申请信息与处理进度"""
+
+    def __init__(self, connection: ClientConnection, size: int) -> None:
+        self.id = uuid4()
+        self.connection: ClientConnection | None = connection
+        self.size = size
+        # 上传开始时撤销过期定时器，文件接收完成后由后台任务接管
+        self.expiry: asyncio.TimerHandle | None = None
+        self.task: asyncio.Task[None] | None = None
 
 
 class SocketServer:
@@ -68,8 +85,8 @@ class SocketServer:
             if name in OUTPUT_FORMATS
         }
 
-        # 从接收原图到首帧发布结束，导入与全分辨率导出互斥
-        self.importing = False
+        # 从批准上传到首帧发布结束，导入与全分辨率导出互斥
+        self.active_import: ImageImport | None = None
         self.exports = ExportManager(self._notify)
         self.connections: set[ClientConnection] = set()
         self.active_project: ImageProject | None = None
@@ -85,6 +102,7 @@ class SocketServer:
         self._state_changed = False
 
         self.handlers: dict[str, SocketHandler] = {
+            "import.prepare": self.handle_import_prepare,
             "export.start": partial(
                 self.handle_project_operation, ExportRequest, self.start_export
             ),
@@ -108,6 +126,74 @@ class SocketServer:
             ),
         }
 
+    async def handle_import_prepare(
+        self, connection: ClientConnection, request: SocketRequest
+    ) -> None:
+        """在客户端发送原图前检查权限、文件大小与计算名额"""
+        size = (request.payload or {}).get("size")
+        if connection not in self.connections or not can_write_project(
+            connection.websocket
+        ):
+            await connection.send_failure(
+                request.id, "FORBIDDEN", "当前仅支持本机导入图像"
+            )
+        elif isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            await connection.send_failure(
+                request.id, "INVALID_PARAMS", "文件大小必须为正整数"
+            )
+        elif size > MAX_INPUT_BYTES:
+            await connection.send_failure(
+                request.id, "FILE_TOO_LARGE", "图像文件超过大小限制"
+            )
+        elif self.active_import is not None:
+            await connection.send_failure(
+                request.id, "IMPORT_IN_PROGRESS", "正在导入图像，请稍后重试"
+            )
+        elif self.exports.busy:
+            await connection.send_failure(
+                request.id, "EXPORT_IN_PROGRESS", "正在导出图像，请稍后重试"
+            )
+        else:
+            # 在发送响应前占用名额，避免并发申请同时通过
+            pending = ImageImport(connection, size)
+            self.active_import = pending
+            pending.expiry = asyncio.get_running_loop().call_later(
+                _UPLOAD_START_TIMEOUT, self.release_import, pending
+            )
+            await connection.send_response(request.id, {"import_id": str(pending.id)})
+
+    def release_import(self, pending: ImageImport) -> None:
+        """释放指定申请占用的导入名额"""
+        if pending.expiry is not None:
+            pending.expiry.cancel()
+        if self.active_import is pending:
+            self.active_import = None
+
+    async def process_import(self, pending: ImageImport, data: bytes) -> None:
+        """从已接收的原图创建项目，首帧就绪后发布项目并通知申请方"""
+        payload = {"import_id": str(pending.id)}
+        try:
+            project = await asyncio.to_thread(ImageProject, data)
+            await self.activate_project(project)
+        except ImageDecodeError as error:
+            payload.update(status="failed", code="DECODE_FAILED", message=str(error))
+        except Exception:
+            logging.getLogger(__name__).exception("导入图像失败")
+            payload.update(
+                status="failed",
+                code="IMPORT_FAILED",
+                message="图像导入失败，请稍后重试",
+            )
+        else:
+            payload.update(status="completed", project_id=str(project.project_id))
+        finally:
+            self.release_import(pending)
+
+        if pending.connection is not None:
+            await self._notify(
+                pending.connection, SocketEvent(event="import.updated", payload=payload)
+            )
+
     async def activate_project(self, project: ImageProject) -> None:
         """切换到已生成首帧的项目并向客户端发布状态"""
         if self.exports.busy:
@@ -130,7 +216,7 @@ class SocketServer:
         """在事件循环中核对项目和版本，按当前参数受理导出"""
         project = self._get_writable_project(connection, project_id)
         project.editor.get_snapshot_at_revision(request.expected_revision)
-        if self.importing:
+        if self.active_import is not None:
             raise ExportError("IMPORT_IN_PROGRESS", "正在导入图像，请稍后重试")
         encoder = ImageEncoder(
             request.format,
@@ -492,3 +578,9 @@ class SocketServer:
         finally:
             self.connections.discard(connection)
             self.exports.disconnect(connection)
+            pending = self.active_import
+            if pending is not None and pending.connection is connection:
+                # 上传前断线即释放申请，已开始的传输与计算独立完成
+                pending.connection = None
+                if pending.expiry is not None:
+                    self.release_import(pending)

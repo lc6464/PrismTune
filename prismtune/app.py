@@ -1,5 +1,4 @@
 import asyncio
-import logging
 from collections.abc import AsyncIterator
 from io import BytesIO
 from pathlib import Path
@@ -8,14 +7,12 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
 from starlette.types import Scope
 
 from .connection import can_write_project
-from .image.io import MAX_INPUT_BYTES, ImageDecodeError
-from .project import ImageProject
 from .socket import SocketServer
 
-_logger = logging.getLogger(__name__)
 _EXPORT_CHUNK_BYTES = 64 * 1024
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -40,14 +37,6 @@ def create_app() -> FastAPI:
     socket_server = SocketServer()
     app.state.socket_server = socket_server
 
-    def _release_import_slot(task: asyncio.Task[object]) -> None:
-        """回收已失去请求等待者的任务，避免异常无人接收"""
-        socket_server.importing = False
-        if not task.cancelled():
-            error = task.exception()
-            if error is not None:
-                _logger.warning("请求取消后图像处理失败（%s）", type(error).__name__)
-
     # 路由按 ASGI 协议类型匹配，根 WebSocket 与 HTTP 首页共用路径
     app.add_api_websocket_route("/", socket_server.handle_connection)
 
@@ -61,43 +50,45 @@ def create_app() -> FastAPI:
         """服务可达性检查接口"""
         return {"success": True}
 
-    @app.post("/api/images", tags=["project"], status_code=204)
-    async def import_image(request: Request) -> Response:
-        """从请求体导入单张图像并向已连接的客户端推送新项目快照"""
+    @app.post("/api/imports/{import_id}", tags=["project"], status_code=202)
+    async def upload_image(import_id: UUID, request: Request) -> Response:
+        """按一次性申请接收原始文件，完整接收后交给后台创建项目"""
         if not can_write_project(request):
             raise HTTPException(403, "当前仅支持本机导入图像")
-        if request.headers.get("content-type") != "application/octet-stream":
-            raise HTTPException(415, "请以 application/octet-stream 上传原始文件")
 
-        # 从接收文件到发布首帧与全分辨率导出互斥，避免多个高内存任务并行
-        if socket_server.importing or socket_server.exports.busy:
-            raise HTTPException(409, "正在处理其他图像导入或导出任务")
-        socket_server.importing = True
-        worker_task: asyncio.Task[ImageProject] | None = None
+        # 首次匹配即消费申请，后续请求无法复用同一标识
+        pending = socket_server.active_import
+        if pending is None or pending.id != import_id or pending.expiry is None:
+            raise HTTPException(409, "上传申请已失效，请重新导入")
+        pending.expiry.cancel()
+        pending.expiry = None
         try:
-            # 按实际接收的字节数限制文件大小，兼容未提供 Content-Length 的请求
+            if request.headers.get("content-type") != "application/octet-stream":
+                raise HTTPException(415, "请以 application/octet-stream 上传原始文件")
+            length = request.headers.get("content-length")
+            if length is not None and length != str(pending.size):
+                raise HTTPException(422, "上传文件大小与申请不符")
+
+            # 申请大小已受文件上限约束，分块上传仍按实际字节数检查
             with BytesIO() as buffer:
                 async for chunk in request.stream():
-                    if buffer.tell() + len(chunk) > MAX_INPUT_BYTES:
-                        raise HTTPException(413, "图像文件超过大小限制")
+                    if buffer.tell() + len(chunk) > pending.size:
+                        raise HTTPException(413, "上传数据超过申请大小")
                     buffer.write(chunk)
+                if buffer.tell() != pending.size:
+                    raise HTTPException(422, "上传文件不完整")
                 data = buffer.getvalue()
 
-            # 在工作线程中完成解码和首帧渲染
-            # 请求取消后仍需等待线程结束再释放名额
-            worker_task = asyncio.create_task(asyncio.to_thread(ImageProject, data))
-            try:
-                project = await asyncio.shield(worker_task)
-            except ImageDecodeError as error:
-                raise HTTPException(422, str(error)) from error
-
-            await socket_server.activate_project(project)
-            return Response(status_code=204)
+            pending.task = asyncio.create_task(
+                socket_server.process_import(pending, data)
+            )
+            return Response(status_code=202)
+        except ClientDisconnect as error:
+            raise HTTPException(400, "上传连接已断开") from error
         finally:
-            if worker_task is not None and not worker_task.done():
-                worker_task.add_done_callback(_release_import_slot)
-            else:
-                socket_server.importing = False
+            # HTTP 中断或校验失败时立即释放，受理后由后台任务负责释放
+            if pending.task is None:
+                socket_server.release_import(pending)
 
     @app.get("/api/projects/{project_id}/preview/{preview_key}", tags=["project"])
     async def get_preview(project_id: UUID, preview_key: str) -> Response:

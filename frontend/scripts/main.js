@@ -1,7 +1,7 @@
 import { showAnalysis } from "./analysis.js";
 import { initializeExport } from "./export.js";
 import { renderHistoryPanel } from "./history.js";
-import { importImage } from "./images.js";
+import { uploadImage } from "./images.js";
 import { initializePanels } from "./panels.js";
 import { initializeParameters } from "./parameters.js";
 import { ProjectClient } from "./project.js";
@@ -22,7 +22,8 @@ const analysisSource = document.querySelector("#analysis-source");
 const previewFooter = document.querySelector(".preview>footer");
 
 let synchronized = false;
-let importing = false;
+/** @type {{id: string | null, filename: string} | null} */
+let activeImport = null;
 
 const connection = new SocketConnection();
 const client = new ProjectClient(connection);
@@ -53,7 +54,7 @@ const viewer = createPreviewViewer({
 
 const exporter = initializeExport({
 	connection,
-	canExport: () => synchronized && !importing && viewer.isResultReadyFor(client.snapshot),
+	canExport: () => synchronized && !activeImport && viewer.isResultReadyFor(client.snapshot),
 	getMode: viewer.getMode,
 	onStateChange: updateActionButtons,
 });
@@ -66,8 +67,8 @@ function syncDerivedUi() {
 
 /** 在预览、连接或导出状态变化后统一更新操作按钮 */
 function updateActionButtons() {
-	importButton.disabled = !synchronized || importing || exporter.isExporting();
-	importButton.textContent = importing ? "正在导入" : "导入图片";
+	importButton.disabled = !synchronized || activeImport !== null || exporter.isExporting();
+	importButton.textContent = activeImport ? "正在导入" : "导入图片";
 	const history = client.snapshot?.parameters.history;
 	undoButton.disabled = !history || history.cursor === 0;
 	redoButton.disabled = !history || history.cursor === history.entries.length;
@@ -102,24 +103,51 @@ fileInput.addEventListener("change", async () => {
 	const file = fileInput.files[0];
 	// 清空选择以便再次导入同一个文件
 	fileInput.value = "";
-	if (!file || !synchronized || importing || exporter.isExporting()) {
+	if (!file || !synchronized || activeImport !== null || exporter.isExporting()) {
 		return;
 	}
 
-	importing = true;
+	const task = { id: null, filename: file.name };
+	activeImport = task;
 	updateActionButtons();
 	importStatus.removeAttribute("data-error");
-	importStatus.textContent = `正在导入 ${file.name}`;
+	importStatus.textContent = `正在申请导入 ${file.name}`;
 	try {
-		// 上传响应只确认本次操作，当前项目由 WebSocket 快照更新
-		await importImage(file);
-		importStatus.textContent = `本机上次导入：${file.name}`;
+		const { import_id } = await connection.request("import.prepare", { size: file.size });
+		if (task !== activeImport) {
+			return;
+		}
+
+		// 先登记标识，较小的图片可能在 HTTP 回执到达前已完成处理
+		task.id = import_id;
+		importStatus.textContent = `正在上传 ${file.name}`;
+		await uploadImage(import_id, file);
+		if (task === activeImport) {
+			importStatus.textContent = `正在处理 ${file.name}`;
+		}
 	} catch (error) {
+		if (task === activeImport) {
+			finishImport(error instanceof TypeError ? "上传中断，请检查服务连接" : error.message);
+		}
+	}
+});
+
+/** 结束本次导入等待，项目内容由 project.state 更新 */
+function finishImport(error = "") {
+	if (error) {
 		importStatus.setAttribute("data-error", "");
-		importStatus.textContent = error instanceof TypeError ? "上传中断，请检查服务连接" : error.message;
-	} finally {
-		importing = false;
-		updateActionButtons();
+		importStatus.textContent = error;
+	} else {
+		importStatus.textContent = `本机上次导入：${activeImport.filename}`;
+	}
+	activeImport = null;
+	updateActionButtons();
+}
+
+connection.addEventListener("message", event => {
+	const message = /** @type {MessageEvent} */ (event).data;
+	if (message.event === "import.updated" && message.payload.import_id === activeImport?.id) {
+		finishImport(message.payload.status === "failed" ? message.payload.message : "");
 	}
 });
 
@@ -176,7 +204,12 @@ redoButton.addEventListener("click", () => navigateHistory(client.redo()));
 
 connection.addEventListener("statuschange", event => {
 	synchronized = false;
-	updateActionButtons();
+	if (activeImport) {
+		// 重连后以新快照为准，已上传的文件可能仍在处理中
+		finishImport("连接已断开，重连后请确认当前项目");
+	} else {
+		updateActionButtons();
+	}
 	const status = /** @type {CustomEvent<import("./socket.js").SocketStatus>} */ (event).detail;
 	const labels = {
 		closed: "连接已关闭",

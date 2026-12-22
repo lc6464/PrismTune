@@ -252,6 +252,25 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["request_id"], request.id)
         return response
 
+    async def test_disconnect_releases_unused_upload(self) -> None:
+        request = SocketRequest(
+            type="request", id="1", method="import.prepare", payload={"size": 42}
+        )
+        receive = AsyncMock(
+            side_effect=[
+                {"type": "websocket.connect"},
+                {"type": "websocket.receive", "text": request.model_dump_json()},
+                {"type": "websocket.disconnect"},
+            ]
+        )
+        send = AsyncMock()
+        await self.server.handle_connection(
+            WebSocket(self.connection.websocket.scope, receive, send)
+        )
+        response = json.loads(send.call_args.args[0]["text"])
+        self.assertIn("import_id", response["payload"])
+        self.assertIsNone(self.server.active_import)
+
     async def test_edit_and_history_requests_over_websocket(self) -> None:
         baseline = str(self.project.editor.snapshot.history.baseline.id)
         operations = [

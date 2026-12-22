@@ -13,25 +13,24 @@
 | GET  | `/styles/...`、`/scripts/...` | 返回前端静态文件，不存在时为 404                     |
 | GET  | `/api/hello`                  | 返回 `200` 和 `{"success":true}`，用于基础可达性检查 |
 
-### `POST /api/images`
+### `POST /api/imports/{import_id}`
 
-以 `Content-Type: application/octet-stream` 直接发送单张图片的文件字节。文件上限为 50 MiB，图像上限为 48,000,000 像素，单边最多 16,383 像素。
+使用 `import.prepare` 返回的一次性标识，以 `Content-Type: application/octet-stream` 直接发送单张图片的文件字节。文件上限为 50 MiB，图像上限为 48,000,000 像素，单边最多 16,383 像素。
 
-支持 JPEG、PNG、WebP 和 HEIC/HEIF 静态照片。多图 HEIF 文件只读取主图，图像序列返回 `422`。16 位 PNG 和 10/12 位 HEIF 保留高位深样本，原始位深随项目快照返回。交互预览使用 8 位 WebP。
+支持 JPEG、PNG、WebP 和 HEIC/HEIF 静态照片。多图 HEIF 文件只读取主图，图像序列通过 `import.updated` 报告解码失败。16 位 PNG 和 10/12 位 HEIF 保留高位深样本，原始位深随项目快照返回。交互预览使用 8 位 WebP。
 
 当前仅接受应用所见客户端地址为 `127.0.0.1` 或 `::1` 的上传。反向代理需正确传递客户端地址。
 
-导入成功返回 `204`，服务端通过 WebSocket 向所有已连接客户端发送 `project.state`。导入失败保留原项目。
+完整接收后返回 `202`，后台创建项目。提供 `Content-Length` 时须与申请大小一致。首次匹配申请的本机请求开始接收时即消耗标识，上传失败后可重新申请。
 
-| 状态码 | 条件                           |
-| ------ | ------------------------------ |
-| 403    | 客户端地址不符合本机限制       |
-| 409    | 已有导入或导出任务正在处理     |
-| 413    | 文件超过大小限制               |
-| 415    | 请求的 Content-Type 不符合要求 |
-| 422    | 无法解码或图像不符合导入要求   |
-
-以上错误的响应体为 `{"detail":"错误说明"}`。
+| 状态码 | 条件                                             |
+| ------ | ------------------------------------------------ |
+| 400    | 上传期间 HTTP 连接中断                           |
+| 403    | 客户端地址不符合本机限制                         |
+| 409    | 申请不存在、已使用或已过期                       |
+| 413    | 实际上传超过申请大小                             |
+| 415    | 请求的 Content-Type 不符合要求                   |
+| 422    | 标识格式无效、声明长度与申请不符或文件接收不完整 |
 
 ### `GET /api/projects/{project_id}/preview/{preview_key}`
 
@@ -210,6 +209,12 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 | `denoising`  | 0 至 1         | 0      |
 | `sharpening` | 0 至 1         | 0      |
 
+#### `import.prepare`
+
+本机客户端上传前发送 `{"size":123456}`，`size` 为原始文件的字节数，须为正整数。成功返回 `{"import_id":"<UUID>"}`，占用唯一导入名额，与全分辨率导出互斥。
+
+服务端须在批准后 15 秒内收到上传请求。使用反向代理时，缓冲整个请求体可能导致申请过期。开始接收前 WebSocket 断开即释放申请。开始接收后以 HTTP 上传结果为准，文件完整受理后独立完成后台处理。
+
 #### `export.start`
 
 本机客户端按当前项目和参数版本发起原始分辨率导出。示例载荷如下。
@@ -235,6 +240,13 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 #### `export.cancel`
 
 参数为 `{"export_id":"<UUID>"}`。成功返回 `{"export_id":"<UUID>","status":"cancelled"}`，仅撤销当前连接的等待。更换任务时先取消再提交。所有请求均主动取消后，等待任务立即移除，运行任务在处理阶段之间停止，工作线程结束后释放名额。
+
+### 导入状态事件 `import.updated`
+
+仅发送给申请连接，按 `import_id` 关联请求。事件与 HTTP 回执可能先后到达。
+
+- 成功时先向所有连接推送新项目的 `project.state`，再向申请方发送 `{"import_id":"<UUID>","status":"completed","project_id":"<UUID>"}`。
+- 创建失败时保留原项目，发送 `{"import_id":"<UUID>","status":"failed","code":"DECODE_FAILED","message":"无法解码图像数据"}`。解码错误使用 `DECODE_FAILED`，其他处理错误使用 `IMPORT_FAILED`。
 
 ### 导出状态事件 `export.updated`
 
@@ -282,7 +294,9 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 | `FORBIDDEN`           | 客户端无项目写入权限                                    |
 | `PROJECT_CHANGED`     | 无活动项目或项目标识已变化                              |
 | `REVISION_CONFLICT`   | 预期版本与当前版本不一致，`payload.revision` 为当前版本 |
-| `IMPORT_IN_PROGRESS`  | 正在导入图像                                            |
+| `FILE_TOO_LARGE`      | 文件超过上传大小限制                                    |
+| `IMPORT_IN_PROGRESS`  | 已有上传申请或正在导入图像                              |
+| `EXPORT_IN_PROGRESS`  | 导出任务尚未结束，暂时无法申请导入                      |
 | `ENCODER_UNAVAILABLE` | 当前环境缺少所需编码器                                  |
 | `EXPORT_PENDING`      | 本连接正在等待另一项导出                                |
 | `EXPORT_QUEUE_FULL`   | 运行和等待名额均已占用                                  |
