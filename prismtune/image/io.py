@@ -102,11 +102,13 @@ def _check_image_dimensions(width: int, height: int) -> None:
         raise ValueError("图像宽度和高度必须大于 0")
     if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
         raise ValueError(
-            f"图像尺寸为 {width}x{height}，超过单边限制 {MAX_IMAGE_DIMENSION} 像素"
+            f"图像尺寸为 {width}x{height}，超过单边限制 {MAX_IMAGE_DIMENSION:,} 像素"
         )
     pixel_count = width * height
     if pixel_count > MAX_IMAGE_PIXELS:
-        raise ValueError(f"图像像素数 {pixel_count} 超过限制 {MAX_IMAGE_PIXELS}")
+        raise ValueError(
+            f"图像尺寸为 {width}x{height}，总像素数 {pixel_count:,} 超过上限 {MAX_IMAGE_PIXELS:,}"
+        )
 
 
 def _check_input_size(width: int, height: int) -> None:

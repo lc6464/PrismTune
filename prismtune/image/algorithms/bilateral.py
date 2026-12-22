@@ -107,8 +107,8 @@ def bilateral_filter(
 
 # 基准对照 381c3a6：i7-13700H、内存 48GB、Numba 0.68.1、20 线程
 # radius=2、sigma_space=2、sigma_color=0.1，六类 float32 RGB 图像各测三轮
-# 768×1024 函数耗时中位数约 35 ms，原 NumPy 约 1189 ms，更大的图片差异更显著
-# 64×96 小图慢于原串行 JIT，存在并行调度开销
+# 1024x768 图像的函数耗时中位数约 35 ms，原 NumPy 约 1189 ms，更大的图片差异更显著
+# 96x64 小图慢于原串行 JIT，存在并行调度开销
 @jit(nogil=True, cache=True, parallel=True)
 def _bilateral_filter_kernel(
     padded_image: np.ndarray,

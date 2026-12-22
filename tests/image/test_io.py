@@ -340,7 +340,9 @@ class DecodeImageTests(unittest.TestCase):
         data = _image_bytes(Image.new("RGB", (2, 2)), "PNG")
 
         with patch("prismtune.image.io.MAX_IMAGE_PIXELS", 3):
-            with self.assertRaisesRegex(ImageDecodeError, "^图像像素数 ") as caught:
+            with self.assertRaisesRegex(
+                ImageDecodeError, "^图像尺寸.*总像素数"
+            ) as caught:
                 decode_image(data)
         self.assertIs(type(caught.exception.__cause__), ValueError)
 
@@ -1154,7 +1156,7 @@ class EncodeImageTests(unittest.TestCase):
 
 
 class ImageSizeLimitTests(unittest.TestCase):
-    """验证 48 MP 与单轴 16,383 像素的尺寸边界"""
+    """验证总像素数 48,000,000 与单边 16,383 像素的尺寸边界"""
 
     def test_limits_match_project_plan(self) -> None:
         self.assertEqual(MAX_IMAGE_PIXELS, 48_000_000)

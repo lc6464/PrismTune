@@ -36,8 +36,9 @@ class NoiseMetricsTests(unittest.TestCase):
             metrics = compute_noise_metrics(luma)
             self.assertTrue(metrics.is_reliable)
             assert metrics.estimated_luma_noise_std is not None
-            # 每张图有 254×254 个内部残差，但四邻域共享像素而相关；固定种子实测偏差低于 0.6%。
-            # 5% 是留出余量的回归容差，不代表按独立样本推导的置信区间。
+            # 每张图有 254x254 个内部残差，相邻四邻域共享像素，残差之间存在相关性
+            # 固定随机种子时实测偏差低于 0.6%
+            # 5% 是预留的回归容差，样本间的相关性限制了独立样本置信区间的适用性
             self.assertAlmostEqual(
                 metrics.estimated_luma_noise_std, sigma, delta=sigma * 0.05
             )
