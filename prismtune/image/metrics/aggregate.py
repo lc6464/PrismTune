@@ -41,9 +41,10 @@ def compute_image_metrics(
     # 灰度相关指标共享同一份编码域加权灰度，颜色统计直接使用输入图像
     luma = srgb_to_luma(image, validate=False)
 
+    brightness = compute_brightness_metrics(luma, validate=False)
     return ImageMetrics(
-        brightness=compute_brightness_metrics(luma, validate=False),
-        contrast=compute_contrast_metrics(luma, validate=False),
+        brightness=brightness,
+        contrast=compute_contrast_metrics(luma, brightness=brightness, validate=False),
         noise=compute_noise_metrics(luma, validate=False),
         sharpness=compute_sharpness_metrics(luma, validate=False),
         color=compute_color_metrics(image, validate=False),

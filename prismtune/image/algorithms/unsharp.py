@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+from numba import jit, prange
 
 from ..core import (
     copy_image,
@@ -40,7 +41,7 @@ def unsharp_mask(
     output_buffer 缺省时创建新数组，指定时须为同形状可写 float32 数组，
     可与 image 完全重合进行原位处理，或使用内存独立的数组；返回实际输出数组。
     scratch_buffer 可提供同形状可写 float32 临时数组，须与输入和输出内存独立。
-    缺省时，异地输出复用输出数组保存细节，原位输出额外申请一份临时数组。
+    缺省时，异地输出复用输出数组保存低频图，原位输出额外申请一份临时数组。
     validate=True 时校验参数、图像和缓冲区；False 时由调用方保证这些前置条件。
     完整管线在处理结束后检查有限性并裁剪，再计算指标和编码。
     """
@@ -60,20 +61,31 @@ def unsharp_mask(
     if amount == 0:
         return copy_image(image, output_buffer)
 
-    # 原位锐化须保留增强前图像，低频和细节共用一份临时数组
-    detail_buffer = scratch_buffer
-    if detail_buffer is None:
-        detail_buffer = (
+    # 原位锐化须保留增强前图像，异地输出则可直接将低频图写入输出缓冲区
+    blurred = scratch_buffer
+    if blurred is None:
+        blurred = (
             np.empty_like(image)
             if is_same_buffer(image, output_buffer)
             else output_buffer
         )
-    gaussian_blur(image, sigma, output_buffer=detail_buffer, validate=False)
+    gaussian_blur(image, sigma, output_buffer=blurred, validate=False)
 
-    # 从原图减去低频结果，提取高频细节
-    np.subtract(image, detail_buffer, out=detail_buffer)
+    return _apply_unsharp(image, blurred, np.float32(amount), output_buffer)
 
-    # 按强度叠加细节，返回保留中间数值范围的结果
-    np.multiply(detail_buffer, amount, out=detail_buffer)
-    np.add(image, detail_buffer, out=output_buffer)
+
+@jit(nogil=True, cache=True, parallel=True)
+def _apply_unsharp(
+    image: np.ndarray,
+    blurred: np.ndarray,
+    amount: np.float32,
+    output_buffer: np.ndarray,
+) -> np.ndarray:
+    """按行并行提取并叠加高频细节，输出可复用原图或低频图的存储"""
+    for y in prange(image.shape[0]):
+        for x in range(image.shape[1]):
+            for channel in range(3):
+                value = image[y, x, channel]
+                detail = value - blurred[y, x, channel]
+                output_buffer[y, x, channel] = value + amount * detail
     return output_buffer

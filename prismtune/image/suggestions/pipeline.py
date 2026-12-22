@@ -4,7 +4,6 @@ import math
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
-from scipy import ndimage
 
 from ...models.parameters import ImageParameters
 from ..core import srgb_to_luma, validate_image, validate_rgb_array
@@ -15,8 +14,10 @@ from ..metrics import (
     compute_noise_metrics,
     compute_sharpness_metrics,
 )
+from ..metrics.sharpness import laplacian_variance
 from ..pipeline import apply_adjustments_in_place
 from ..preview import prepare_preview_source
+from ._clipping import measure_clipping_ratios
 from ._quantize import CONTRAST_STEP, EXPOSURE_STEP, GAMMA_STEP, SHARPENING_STEP
 from .contrast import ContrastSuggestion, ContrastSuggestionConfig, suggest_contrast
 from .denoising import DenoisingSuggestion, DenoisingSuggestionConfig, suggest_denoising
@@ -114,19 +115,6 @@ class SuggestionPipelineResult(BaseModel):
     )
 
 
-def _measure_clipping_ratios(
-    source: np.ndarray, unclipped: np.ndarray
-) -> tuple[float, float]:
-    """统计排除源图已有端点后，任一 RGB 通道新增高光与暗部裁剪的像素占比"""
-    # 分别排除源图中已达到对应端点的通道，只统计调节后高于 1 或低于 0 的通道
-    # 任一通道新增越界即计入该像素，高光与暗部分别计数
-    new_high = (unclipped > 1.0) & (source < 1.0)
-    new_low = (unclipped < 0.0) & (source > 0.0)
-    added_highlight = float(np.mean(np.any(new_high, axis=-1)))
-    added_shadow = float(np.mean(np.any(new_low, axis=-1)))
-    return added_highlight, added_shadow
-
-
 def _within_clipping_limits(
     ratios: tuple[float, float], config: SuggestionPipelineConfig
 ) -> bool:
@@ -141,9 +129,7 @@ def _within_clipping_limits(
 def _laplacian_variance_from_clipped_rgb(clipped_rgb: np.ndarray) -> float:
     """仅计算四邻域 Laplacian 总体方差，避免为锐化增益检查额外分配 Sobel 梯度缓冲"""
     luma = srgb_to_luma(clipped_rgb, validate=False)
-    laplacian = ndimage.laplace(luma, mode="mirror")
-    del luma
-    return float(np.var(laplacian, dtype=np.float64, ddof=0))
+    return laplacian_variance(luma)
 
 
 def _step_toward_neutral_tone(
@@ -282,7 +268,7 @@ def _guard_adjustments(
         while sharpening > 0.0:
             # 先统计未裁剪的越界像素，再复用工作缓冲区计算成片的锐化增益
             candidate = render_candidate(sharpening)
-            ratios = _measure_clipping_ratios(source, candidate)
+            ratios = measure_clipping_ratios(source, candidate)
             np.clip(candidate, 0.0, 1.0, out=candidate)
             variance = _laplacian_variance_from_clipped_rgb(candidate)
             gain = (variance + _LAPLACIAN_GAIN_FLOOR) / (
@@ -306,7 +292,7 @@ def _guard_adjustments(
     if sharpening == 0.0:
         while True:
             candidate = render_candidate(0.0)
-            ratios = _measure_clipping_ratios(source, candidate)
+            ratios = measure_clipping_ratios(source, candidate)
             if _within_clipping_limits(ratios, config):
                 break
             if contrast > 0.0:
@@ -409,7 +395,9 @@ def suggest_parameters(
     luma_after_tone = srgb_to_luma(tone_clipped, validate=False)
     del tone_clipped
     brightness_after_tone = compute_brightness_metrics(luma_after_tone, validate=False)
-    contrast_after_tone = compute_contrast_metrics(luma_after_tone, validate=False)
+    contrast_after_tone = compute_contrast_metrics(
+        luma_after_tone, brightness=brightness_after_tone, validate=False
+    )
     del luma_after_tone
     contrast = suggest_contrast(
         contrast_after_tone, brightness_after_tone, config.contrast, validate=False

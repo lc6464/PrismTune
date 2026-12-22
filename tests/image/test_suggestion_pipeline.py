@@ -19,6 +19,7 @@ from prismtune.image.suggestions import (
 )
 from prismtune.image.suggestions import pipeline as suggestion_pipeline
 from prismtune.image.suggestions import suggest_parameters
+from prismtune.image.suggestions._clipping import measure_clipping_ratios
 from prismtune.models.parameters import ImageParameters
 
 
@@ -152,12 +153,18 @@ class SuggestionPipelineTests(unittest.TestCase):
         unclipped = np.full_like(source, -0.1)
         unclipped[:, 16:, :] = 1.1
 
-        added_highlight, added_shadow = suggestion_pipeline._measure_clipping_ratios(
+        added_highlight, added_shadow = measure_clipping_ratios(
             source, unclipped
         )
 
         self.assertEqual(added_highlight, 0.0)
         self.assertEqual(added_shadow, 0.0)
+
+        # 色调评分对原本为白色的像素继续增亮也计入惩罚
+        self.assertEqual(
+            measure_clipping_ratios(source, unclipped, include_white_endpoint=True),
+            (0.5, 0.0),
+        )
 
     def test_preview_scale_detects_thin_highlight_overflow(self) -> None:
         # 在 1280x852 渐变图中每隔 8 列插入一列近饱和红色细线

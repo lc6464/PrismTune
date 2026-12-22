@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+from numba import jit, prange
 
 from ..core import copy_image, prepare_output_buffer
 
@@ -64,9 +65,18 @@ def adjust_contrast(
     if contrast == 0.0:
         return copy_image(image, output_buffer)
 
-    # 在输出缓冲区内依次平移、缩放和还原支点，避免分配额外的整图临时数组
     factor = np.float32(contrast_to_factor(contrast))
-    np.subtract(image, _CONTRAST_PIVOT, out=output_buffer)
-    np.multiply(output_buffer, factor, out=output_buffer)
-    np.add(output_buffer, _CONTRAST_PIVOT, out=output_buffer)
+    return _apply_contrast(image, factor, output_buffer)
+
+
+@jit(nogil=True, cache=True, parallel=True)
+def _apply_contrast(
+    image: np.ndarray, factor: np.float32, output_buffer: np.ndarray
+) -> np.ndarray:
+    """按行并行缩放各通道与中灰支点的距离，每个通道只读写一次"""
+    for y in prange(image.shape[0]):
+        for x in range(image.shape[1]):
+            for channel in range(3):
+                delta = image[y, x, channel] - _CONTRAST_PIVOT
+                output_buffer[y, x, channel] = delta * factor + _CONTRAST_PIVOT
     return output_buffer

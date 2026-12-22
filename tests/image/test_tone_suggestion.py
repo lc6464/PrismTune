@@ -150,7 +150,7 @@ class ToneSuggestionTests(unittest.TestCase):
         span = metrics.luma_p95 - metrics.luma_p5
         candidate = adjust_gamma(adjust_exposure(self.image, 0.5), 1.5)
         scores = [
-            _score_candidate(self.image, candidate, 0.5, 1.5, span, config)
+            _score_candidate(self.image, candidate.copy(), 0.5, 1.5, span, config)
             for config in (
                 ToneSuggestionConfig(),
                 ToneSuggestionConfig(exposure_bounds=(-1.0, 1.0)),

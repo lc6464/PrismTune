@@ -10,6 +10,7 @@ from ...models.parameters import ImageParameters
 from ..algorithms.tone import adjust_exposure, adjust_gamma
 from ..core.luminance import srgb_to_luma, srgb_to_luminance
 from ..core.validation import validate_rgb_array
+from ._clipping import measure_clipping_ratios
 from ._quantize import EXPOSURE_STEP, GAMMA_STEP, parameter_tick, parameter_value
 
 # 调整代价以 3 EV 和 log2(Gamma)=2 为参考尺度，搜索范围只决定候选边界
@@ -99,15 +100,18 @@ def _score_candidate(
     source_span: float,
     config: ToneSuggestionConfig,
 ) -> float:
-    """计算候选的明暗偏差、高光越界、灰度跨度收缩与调整代价"""
+    """计算候选的明暗偏差、高光越界、灰度跨度收缩与调整代价
+
+    candidate 是本轮独占的可写缓冲区，统计越界后原地裁剪以计算成片指标。
+    """
     # 在裁剪前检查有限性，统计输入中对应通道未越界的新增高光越界像素
     validate_rgb_array(candidate)
-    light_ratio = float(np.mean(np.any((candidate > 1.0) & (image <= 1.0), axis=-1)))
+    light_ratio, _ = measure_clipping_ratios(image, candidate, include_white_endpoint=True)
 
-    # 评价副本统一裁剪，再计算成片的灰度分布
-    # 此处裁剪仅用于候选评分，正式渲染仍由完整管线收尾
-    luma = srgb_to_luma(np.clip(candidate, 0.0, 1.0), validate=False)
-    p5, median, p95 = np.percentile(luma, (5, 50, 95), method="linear")
+    # 评分用的灰度图只读取一次，允许 NumPy 原地重排样本
+    np.clip(candidate, 0.0, 1.0, out=candidate)
+    luma = srgb_to_luma(candidate, validate=False)
+    p5, median, p95 = np.percentile(luma, (5, 50, 95), overwrite_input=True)
     brightness_error = (float(median) - config.target_luma_median) ** 2
     candidate_span = float(p95) - float(p5)
     contrast_loss = (max(0.0, source_span - candidate_span) / source_span) ** 2
@@ -154,7 +158,7 @@ def suggest_exposure_gamma(
     # 以裁剪后的输入建立评分基准，缺少明暗跨度时保留中性参数
     source = np.clip(image, 0.0, 1.0)
     source_luma = srgb_to_luma(source, validate=False)
-    p5, median, p95 = np.percentile(source_luma, (5, 50, 95), method="linear")
+    p5, median, p95 = np.percentile(source_luma, (5, 50, 95), overwrite_input=True)
     neutral_score = (float(median) - config.target_luma_median) ** 2
     best = ToneSuggestion(
         exposure=0.0, gamma=1.0, score=neutral_score, neutral_score=neutral_score
@@ -187,20 +191,24 @@ def suggest_exposure_gamma(
     }
     evaluated = {(0, 100)}
 
+    # 同一曝光档位的 Gamma 候选共享底图，原图基准统计完成后复用其裁剪副本存放候选
+    exposed = np.empty_like(image)
+    candidate = source
+
     def evaluate_exposure(
         exposure_tick: int, gamma_ticks: set[int] | None = None
     ) -> None:
         """复用曝光结果，评价量化的 Gamma 候选并保留更优组合"""
         nonlocal best
-        # 曝光和 Gamma 档位均已限制在配置范围内，变换各自分配输出数组
-        # 曝光变换遇到浮点溢出会直接抛出异常，灰度统计和 Gamma 候选可复用其结果
+        # 曝光底图保留越界高光，计算灰度中位数时只裁剪候选缓冲区
         exposure = parameter_value(exposure_tick, EXPOSURE_STEP)
-        exposed = adjust_exposure(image, exposure, validate=False)
+        adjust_exposure(image, exposure, output_buffer=exposed, validate=False)
 
         # 按曝光后的中位数补充 Gamma 初值和相邻候选，中性 Gamma 始终参与初搜
         if gamma_ticks is None:
-            luma = srgb_to_luma(np.clip(exposed, 0.0, 1.0), validate=False)
-            median = float(np.percentile(luma, 50, method="linear"))
+            np.clip(exposed, 0.0, 1.0, out=candidate)
+            luma = srgb_to_luma(candidate, validate=False)
+            median = float(np.percentile(luma, 50, overwrite_input=True))
             initial_gamma = (
                 math.log(median) / math.log(config.target_luma_median)
                 if 0.0 < median < 1.0
@@ -222,7 +230,7 @@ def suggest_exposure_gamma(
                 continue
             evaluated.add(key)
             gamma = parameter_value(gamma_tick, GAMMA_STEP)
-            candidate = adjust_gamma(exposed, gamma, validate=False)
+            adjust_gamma(exposed, gamma, output_buffer=candidate, validate=False)
             score = _score_candidate(
                 image, candidate, exposure, gamma, source_span, config
             )

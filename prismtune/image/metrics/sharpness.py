@@ -27,15 +27,10 @@ class SharpnessMetrics(BaseModel):
     )
 
 
-def _spatial_responses(luma: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """计算灰度图的 Sobel X/Y 响应和四邻域 Laplacian 响应"""
-    # 计算列、行方向的 Sobel 响应，系数除以 8 进行归一化
-    gx = ndimage.sobel(luma, axis=1, mode="mirror") / np.float32(8.0)
-    gy = ndimage.sobel(luma, axis=0, mode="mirror") / np.float32(8.0)
-
-    # 计算四邻域 Laplacian 响应
+def laplacian_variance(luma: np.ndarray) -> float:
+    """计算已校验灰度图的四邻域 Laplacian 总体方差，供清晰度统计与锐化增益检查共用"""
     laplacian = ndimage.laplace(luma, mode="mirror")
-    return gx, gy, laplacian
+    return float(np.var(laplacian, dtype=np.float64))
 
 
 def compute_sharpness_metrics(
@@ -50,15 +45,17 @@ def compute_sharpness_metrics(
     # 校验加权灰度图并计算空间响应
     if validate:
         validate_luma_image(luma)
-    gx, gy, laplacian = _spatial_responses(luma)
 
-    # 计算每个像素的梯度幅值
-    gradient_magnitude = np.hypot(gx, gy)
+    # 复用横向响应存放梯度幅值，计算完均值后再分配 Laplacian 响应
+    gx = ndimage.sobel(luma, axis=1, mode="mirror")
+    gy = ndimage.sobel(luma, axis=0, mode="mirror")
+    gx /= np.float32(8.0)
+    gy /= np.float32(8.0)
+    np.hypot(gx, gy, out=gx)
+    gradient_mean = float(np.mean(gx, dtype=np.float64))
+    del gx, gy
 
-    # 汇总平均梯度幅值和 Laplacian 方差，使用 float64 累计
     return SharpnessMetrics(
-        luma_gradient_magnitude_mean=float(
-            np.mean(gradient_magnitude, dtype=np.float64)
-        ),
-        luma_laplacian_variance=float(np.var(laplacian, dtype=np.float64, ddof=0)),
+        luma_gradient_magnitude_mean=gradient_mean,
+        luma_laplacian_variance=laplacian_variance(luma),
     )
