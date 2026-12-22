@@ -501,7 +501,7 @@ class SocketServer:
         before = turn.project.editor.snapshot.current_parameters.model_dump()
         command = ParameterUpdate(expected_revision=turn.revision, parameters=fields)
         state = self.apply_edit(
-            ParameterEditor.commit,
+            partial(ParameterEditor.commit, by_agent=True),
             turn.connection,
             turn.project.project_id,
             command,

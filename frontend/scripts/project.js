@@ -1,7 +1,8 @@
 /**
  * @typedef {{exposure: number, gamma: number, contrast: number, denoising: number, sharpening: number}} BasicParameters
  * @typedef {BasicParameters & {red_gain: number, green_gain: number, blue_gain: number, saturation: number}} ImageParameters
- * @typedef {{id: string, parameters: ImageParameters}} HistoryEntry
+ * @typedef {"manual" | "suggestion" | "reset"} ParameterSource
+ * @typedef {{id: string, parameters: ImageParameters, source: ParameterSource | "agent" | null}} HistoryEntry
  * @typedef {{baseline: HistoryEntry, entries: HistoryEntry[], cursor: number, limit: number}} ParameterHistory
  * @typedef {Omit<BasicParameters, "denoising"> & {denoising: number | null}} SuggestedParameters
  * @typedef {{revision: number, current_parameters: ImageParameters, suggested_parameters: SuggestedParameters | null, history: ParameterHistory}} ParameterSnapshot
@@ -158,9 +159,10 @@ export class ProjectClient extends EventTarget {
 	/**
 	 * 一次提交一组调节值
 	 * @param {Partial<ImageParameters>} parameters - 需要修改的参数
+	 * @param {ParameterSource} source - 操作历史中的调节来源
 	 */
-	setParameters(parameters) {
-		return this.#submit("parameters.set", { parameters: { ...parameters } });
+	setParameters(parameters, source = "manual") {
+		return this.#submit("parameters.set", { parameters: { ...parameters }, source });
 	}
 
 	/** 请求重新计算原图建议 */

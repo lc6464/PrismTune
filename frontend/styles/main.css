@@ -212,6 +212,26 @@ main section>header {
 	color: var(--red);
 }
 
+#files .panel-content {
+	display: flex;
+	flex-direction: column;
+}
+
+#files section:has(> #history-details[open]) {
+	/* 矮屏上保留历史操作空间，超出的内容随工程面板滚动 */
+	min-height: 10rem;
+}
+
+#history-details {
+	display: flex;
+	flex-direction: column;
+	max-height: 100%;
+}
+
+#history-details::details-content {
+	overflow-y: auto;
+}
+
 #history-details>summary {
 	cursor: pointer;
 	font-size: 11px;
@@ -225,9 +245,6 @@ main section>header {
 	list-style: none;
 	margin: 0;
 	padding: 0;
-	max-height: 220px;
-	overflow-y: auto;
-	overscroll-behavior: contain;
 }
 
 #history-details li+li {
@@ -880,9 +897,5 @@ body>footer {
 	.preview>header,
 	.preview>footer {
 		padding-block: 4px;
-	}
-
-	#history-details ol {
-		max-height: 140px;
 	}
 }

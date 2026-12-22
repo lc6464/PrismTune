@@ -210,7 +210,9 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 建议重算请求成功表示任务已调度，结果由 `project.state` 同步。计算期间和失败时保留上次成功的建议。单项和全部应用均使用 `parameters.set`，跳过值为 `null` 的字段。
 
-`parameters.history` 中的 `cursor` 为已应用的操作数。值为 0 时指向 `baseline`，其余位置指向 `entries[cursor - 1]`。跳转使用对应项的 `id`。
+`parameters.set` 可附带 `source` 标记操作来源，手动调节为 `manual`（默认），应用建议为 `suggestion`，重置为 `reset`。Agent 调节由服务端标记为 `agent`。
+
+`parameters.history` 中的 `cursor` 为已应用的操作数。值为 0 时指向 `baseline`，其余位置指向 `entries[cursor - 1]`。跳转使用对应项的 `id`。每项的 `source` 记录操作来源，初始基线和缺少来源的旧记录为 `null`。
 
 `parameters.set` 请求示例：
 

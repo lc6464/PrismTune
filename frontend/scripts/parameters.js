@@ -140,21 +140,21 @@ export function initializeParameters(client, connection) {
 				run(client.setParameters({ [name]: input.valueAsNumber }));
 			});
 		}
-		reset.addEventListener("click", () => run(client.setParameters({ [name]: defaults[name] })));
+		reset.addEventListener("click", () => run(client.setParameters({ [name]: defaults[name] }, "reset")));
 		apply.addEventListener("click", () => {
 			const value = client.snapshot?.parameters.suggested_parameters?.[name];
 			if (value != null) {
-				run(client.setParameters({ [name]: value }));
+				run(client.setParameters({ [name]: value }, "suggestion"));
 			}
 		});
 	}
-	resetAll.addEventListener("click", () => run(client.setParameters(defaults)));
+	resetAll.addEventListener("click", () => run(client.setParameters(defaults, "reset")));
 	recalculate.addEventListener("click", () => run(client.recalculateSuggestions()));
 	applyAll.addEventListener("click", () => {
 		// 一次提交所有可用建议，撤销时整体恢复
 		const suggestions = client.snapshot.parameters.suggested_parameters;
 		const available = Object.entries(suggestions).filter(([, value]) => value != null);
-		run(client.setParameters(Object.fromEntries(available)));
+		run(client.setParameters(Object.fromEntries(available), "suggestion"));
 	});
 	connection.addEventListener("statuschange", synchronize);
 	client.addEventListener("change", synchronize);
