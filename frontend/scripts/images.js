@@ -70,7 +70,7 @@ export async function uploadImage(importId, file) {
 /**
  * 构造当前项目预览的相对地址
  * @param {string} projectId - 项目标识
- * @param {string} previewKey - 当前预览的参数摘要
+ * @param {string} previewKey - 原图标识或当前参数摘要
  * @returns {string}
  */
 export function previewUrl(projectId, previewKey) {

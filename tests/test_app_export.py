@@ -4,6 +4,7 @@ import asyncio
 import threading
 import unittest
 from collections.abc import Awaitable, Callable
+from hashlib import sha256
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4
 
@@ -134,6 +135,35 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         request = SocketRequest(type="request", id="1", method=method, payload=fields)
         await server.handlers[method](connection, request)
         return messages.get_nowait()
+
+    async def test_preview_cache_validation(self) -> None:
+        app, project = await self._create_app_with_project()
+        path = f"/api/projects/{project.project_id}/preview/original"
+        status, headers, data = await _asgi_request(app, "GET", path)
+        self.assertEqual(status, 200)
+        etag = f'"{sha256(data).hexdigest()}"'
+        self.assertEqual(headers["etag"], etag)
+        self.assertEqual(headers["cache-control"], "private, max-age=3600")
+        for candidate in (etag, f'"old", W/{etag}', "*"):
+            status, cached, body = await _asgi_request(
+                app, "GET", path, headers={"If-None-Match": candidate}
+            )
+            self.assertEqual((status, body), (304, b""))
+            self.assertEqual(cached["etag"], etag)
+            self.assertEqual(cached["cache-control"], headers["cache-control"])
+
+        status, _, body = await _asgi_request(
+            app, "GET", path, headers={"If-None-Match": '"old"'}
+        )
+        self.assertEqual((status, body), (200, data))
+        status, missing, _ = await _asgi_request(
+            app,
+            "GET",
+            path.replace("original", "0" * 64),
+            headers={"If-None-Match": "*"},
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(missing["cache-control"], "no-store")
 
     async def test_png16_export_headers_and_pixels(self) -> None:
         app, project = await self._create_app_with_project()

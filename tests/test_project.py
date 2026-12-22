@@ -55,9 +55,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         assert state.preview is not None
         self.assertEqual(state.preview.metrics, state.original_metrics)
 
-        data = project.get_preview_bytes(state.project_id, state.preview.preview_key)
-        assert data is not None
-        with Image.open(BytesIO(data)) as image:
+        resource = project.get_preview(state.project_id, state.preview.preview_key)
+        assert resource is not None
+        with Image.open(BytesIO(resource.data)) as image:
             self.assertEqual(image.format, "WEBP")
             self.assertEqual(image.size, (1280, 64))
         restored = ProjectSnapshot.model_validate_json(state.model_dump_json())
@@ -74,48 +74,41 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             first.preview.preview_key, reopened.snapshot.preview.preview_key
         )
         self.assertIsNone(
-            reopened.get_preview_bytes(first.project_id, first.preview.preview_key)
+            reopened.get_preview(first.project_id, first.preview.preview_key)
         )
-        self.assertIsNone(reopened.get_preview_bytes(first.project_id, "original"))
 
     async def test_original_preview_survives_edits_eviction_and_recovery(self) -> None:
         project = ImageProject(self.data)
         initial = project.snapshot
         assert initial.preview is not None
         key = initial.preview.preview_key
-        original = project.get_preview_bytes(initial.project_id, key)
+        self.assertEqual(key, "original")
+        original = project.get_preview(initial.project_id, key)
         self.assertIsNotNone(original)
-        self.assertIs(
-            project.get_preview_bytes(project.project_id, "original"), original
-        )
-
         self.assertFalse(project._preview_cache)
         edited = project.editor.commit(
             ParameterUpdate(expected_revision=0, parameters={"exposure": -1.0})
         )
         self.assertIsNone(project.snapshot.preview)
         await project.ensure_preview()
-        self.assertIsNone(project.get_preview_bytes(project.project_id, key))
-        self.assertIs(
-            project.get_preview_bytes(project.project_id, "original"), original
-        )
+        self.assertIs(project.get_preview(project.project_id, "original"), original)
 
         reopened = ImageProject(self.data, parameter_snapshot=edited)
         self.assertEqual(
-            reopened.get_preview_bytes(reopened.project_id, "original"), original
+            reopened.get_preview(reopened.project_id, "original"), original
         )
         self.assertEqual(reopened.editor.snapshot, edited)
 
         # 新建和恢复的项目重置后都应立即返回各自的原图，保留已缓存的调节结果
         for current in (project, reopened):
-            source = current.get_preview_bytes(current.project_id, "original")
+            source = current.get_preview(current.project_id, "original")
             current.editor.commit(
                 ParameterUpdate(expected_revision=1, parameters={"exposure": 0.0})
             )
             self.assertTrue(current.preview_ready)
             with patch.object(current, "_render_preview", side_effect=AssertionError):
                 self.assertEqual(await current.ensure_preview(), initial.preview)
-            self.assertIs(current.get_preview_bytes(current.project_id, key), source)
+            self.assertIs(current.get_preview(current.project_id, key), source)
             self.assertIs(
                 current.snapshot.preview.metrics, current.snapshot.original_metrics
             )
@@ -157,8 +150,8 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current.original_metrics, initial.original_metrics)
         self.assertIsNone(current.preview)
         assert initial.preview is not None
-        self.assertIsNone(
-            project.get_preview_bytes(initial.project_id, initial.preview.preview_key)
+        self.assertIsNotNone(
+            project.get_preview(initial.project_id, initial.preview.preview_key)
         )
 
     async def test_undo_and_redo_reuse_preview_and_metrics(self) -> None:
@@ -172,14 +165,17 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         assert adjusted is not None
         self.assertNotEqual(adjusted.preview_key, initial.preview.preview_key)
         self.assertNotEqual(adjusted.metrics, initial.original_metrics)
-        self.assertIsNone(
-            project.get_preview_bytes(initial.project_id, initial.preview.preview_key)
+        self.assertIsNotNone(
+            project.get_preview(initial.project_id, initial.preview.preview_key)
         )
 
         # 两组参数均已缓存，历史操作触发重新渲染时直接判定测试失败
         with patch("prismtune.project.render_image", side_effect=AssertionError):
             project.editor.undo(RevisionRequest(expected_revision=1))
             self.assertEqual(await project.ensure_preview(), initial.preview)
+            self.assertIsNone(
+                project.get_preview(initial.project_id, adjusted.preview_key)
+            )
             project.editor.redo(RevisionRequest(expected_revision=2))
             self.assertEqual(await project.ensure_preview(), adjusted)
 
@@ -373,9 +369,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         encode.assert_called_once()
         np.testing.assert_array_equal(encode.call_args.args[0], expected_preview)
         assert state.preview is not None
-        preview_bytes = project.get_preview_bytes(
-            state.project_id, state.preview.preview_key
-        )
+        resource = project.get_preview(state.project_id, state.preview.preview_key)
+        assert resource is not None
+        preview_bytes = resource.data
         self.assertEqual(preview_bytes, encode_image(expected_preview, "WEBP"))
         decoded_preview, _ = decode_image(preview_bytes)
         self.assertLess(

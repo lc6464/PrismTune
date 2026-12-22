@@ -6,7 +6,7 @@ import { initializePanels } from "./panels.js";
 import { initializeParameters } from "./parameters.js";
 import { ProjectClient } from "./project.js";
 import { SocketConnection } from "./socket.js";
-import { createPreviewViewer } from "./viewer.js";
+import { PreviewViewer } from "./viewer.js";
 
 initializePanels();
 
@@ -19,7 +19,6 @@ const historyPanel = document.querySelector("#history-panel");
 const sourceSize = document.querySelector("#source-size");
 const bitDepthNotice = document.querySelector("#bit-depth-notice");
 const analysisSource = document.querySelector("#analysis-source");
-const previewFooter = document.querySelector(".preview>footer");
 
 let synchronized = false;
 /** @type {{id: string | null, filename: string} | null} */
@@ -29,33 +28,15 @@ const connection = new SocketConnection();
 const client = new ProjectClient(connection);
 const undoButton = document.querySelector("#undo");
 const redoButton = document.querySelector("#redo");
-const retryButton = document.createElement("button");
-retryButton.type = "button";
-retryButton.textContent = "重新生成预览";
 /** @type {Readonly<Record<string, number>> | undefined} */
 let defaults;
 const updateDefinitions = initializeParameters(client, connection);
 
-const viewer = createPreviewViewer({
-	retryButton,
-	stage: document.querySelector(".preview-stage"),
-	footer: previewFooter,
-	sizeLabel: document.querySelector("#preview-size"),
-	originalButton: /** @type {HTMLButtonElement} */ (document.querySelector("#view-original")),
-	resultButton: /** @type {HTMLButtonElement} */ (document.querySelector("#view-result")),
-	compareButton: /** @type {HTMLButtonElement} */ (document.querySelector("#view-compare")),
-	zoomOutButton: /** @type {HTMLButtonElement} */ (document.querySelector("#zoom-out")),
-	zoomInButton: /** @type {HTMLButtonElement} */ (document.querySelector("#zoom-in")),
-	fitButton: /** @type {HTMLButtonElement} */ (document.querySelector("#zoom-fit")),
-	zoomLabel: document.querySelector("#zoom-level"),
-	importHint: previewFooter.textContent,
-	onStateChange: syncDerivedUi,
-});
-
+const viewer = new PreviewViewer(() => client.retryPreview(), syncDerivedUi);
 const exporter = initializeExport({
 	connection,
-	canExport: () => synchronized && !activeImport && viewer.isResultReadyFor(client.snapshot),
-	getMode: viewer.getMode,
+	canExport: () => synchronized && !activeImport && viewer.resultReady,
+	getMode: () => viewer.mode,
 	onStateChange: updateActionButtons,
 });
 
@@ -72,31 +53,24 @@ function updateActionButtons() {
 	const history = client.snapshot?.parameters.history;
 	undoButton.disabled = !history || history.cursor === 0;
 	redoButton.disabled = !history || history.cursor === history.entries.length;
-	retryButton.disabled = !synchronized;
 	exporter.updateButtons();
 }
 
-/** 按当前查看模式展示对应的确定性指标，避免把旧项目指标留在新图旁 */
+// 同一项目的建议状态变化会重发完整快照，按已显示的资源判断是否需要重绘
+let analysisKey = null;
+
+/** 按查看模式同步指标，对比模式沿用编辑结果 */
 function syncAnalysisPanel() {
-	const currentProject = client.snapshot;
-	if (!currentProject || !viewer.isResultReadyFor(currentProject)) {
-		showAnalysis(null);
-		analysisSource.textContent = "当前预览";
-		return;
-	}
-	if (viewer.getMode() === "original") {
-		analysisSource.textContent = "原图预览";
-		showAnalysis(currentProject.original_metrics);
-	} else {
-		analysisSource.textContent = "当前预览";
-		showAnalysis(currentProject.preview.metrics);
+	const original = viewer.mode === "original";
+	const project = client.snapshot;
+	const metrics = project && viewer.metrics;
+	const key = metrics ? `${project.project_id}/${original ? "original" : project.preview.preview_key}` : null;
+	analysisSource.textContent = original ? "原图预览" : "当前预览";
+	if (key !== analysisKey) {
+		analysisKey = key;
+		showAnalysis(metrics);
 	}
 }
-
-// 窄屏切换回预览面板时重新约束缩放和平移范围
-document.querySelector('nav [data-panel="editor"]')?.addEventListener("click", () => {
-	requestAnimationFrame(() => viewer.refit());
-});
 
 importButton.addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", async () => {
@@ -165,27 +139,12 @@ function showProject(project) {
 		bitDepthNotice.textContent = "";
 	} else {
 		const { width, height, bit_depth: bitDepth } = project.source_image;
-		sourceSize.textContent = `${width} × ${height} px`;
+		sourceSize.textContent = `${width}x${height}`;
 		bitDepthNotice.textContent = `原始位深 ${bitDepth} 位`;
 	}
 
 	viewer.updateProject(project);
 }
-
-retryButton.addEventListener("click", async () => {
-	const project = client.snapshot;
-	if (!project?.preview_failed) {
-		return;
-	}
-	viewer.showPreviewLoading("正在生成预览");
-	try {
-		await client.retryPreview();
-	} catch (error) {
-		if (client.snapshot === project) {
-			viewer.showPreviewFailure(error.message);
-		}
-	}
-});
 
 /** 展示当前项目的历史操作错误 */
 async function navigateHistory(operation) {

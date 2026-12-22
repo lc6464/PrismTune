@@ -28,8 +28,8 @@ class PreviewSnapshot(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
-    # 调节参数的 SHA-256 摘要，与 project_id 共同定位预览资源
-    preview_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # 中性参数复用原图地址，其他参数使用 SHA-256 摘要
+    preview_key: str = Field(pattern=r"^(original|[0-9a-f]{64})$")
     metrics: ImageMetrics
 
 

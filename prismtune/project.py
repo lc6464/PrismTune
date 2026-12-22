@@ -31,11 +31,12 @@ _NEUTRAL_PARAMETERS = ImageParameters()
 _PREVIEW_CACHE_BYTE_LIMIT = 50 * 1024 * 1024
 
 
-class _PreviewResult(NamedTuple):
-    """同一次渲染生成的预览快照与 WebP 图像数据"""
+class PreviewResult(NamedTuple):
+    """同一次渲染生成的预览快照、WebP 数据及其强 ETag"""
 
     snapshot: PreviewSnapshot
     data: bytes
+    etag: str
 
 
 class ImageProject:
@@ -81,9 +82,7 @@ class ImageProject:
         self._original_preview = original
 
         # 项目内的预览源图和编码设置固定，按参数即可复用历史预览
-        self._preview_cache: OrderedDict[ImageParameters, _PreviewResult] = (
-            OrderedDict()
-        )
+        self._preview_cache: OrderedDict[ImageParameters, PreviewResult] = OrderedDict()
         parameters = self.editor.snapshot.current_parameters
         if parameters != _NEUTRAL_PARAMETERS:
             initial = self._render_preview(parameters)
@@ -123,16 +122,27 @@ class ImageProject:
 
     def _render_preview(
         self, parameters: ImageParameters, cancel: Event | None = None
-    ) -> _PreviewResult | None:
+    ) -> PreviewResult | None:
         """渲染预览并计算指标，收到取消信号时在阶段之间提前返回 None"""
         # 任务在线程池中等待期间也可能发生编辑或换图
         if cancel is not None and cancel.is_set():
             return None
 
         # 中性参数直接统计和编码只读源图，省去渲染管线的工作副本
-        rendered = self.source_preview
-        if parameters != _NEUTRAL_PARAMETERS:
-            rendered = render_image(rendered, parameters, validate_input=False)
+        if parameters == _NEUTRAL_PARAMETERS:
+            rendered = self.source_preview
+            key = "original"
+        else:
+            rendered = render_image(
+                self.source_preview, parameters, validate_input=False
+            )
+            # 按固定字段顺序生成参数摘要，使相同参数对应同一预览地址
+            # 正负零在参数比较时相等，序列化前统一为正零
+            values = {
+                name: 0.0 if value == 0.0 else value
+                for name, value in parameters.model_dump().items()
+            }
+            key = sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
         if cancel is not None and cancel.is_set():
             return None
 
@@ -142,21 +152,15 @@ class ImageProject:
         if cancel is not None and cancel.is_set():
             return None
 
-        # 按固定字段顺序生成参数摘要，使相同参数对应同一预览地址
-        # 正负零在参数比较时相等，序列化前统一为正零
-        values = {
-            name: 0.0 if value == 0.0 else value
-            for name, value in parameters.model_dump().items()
-        }
-        key = sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
-
-        # 缓存 WebP 和对应指标，减少多份浮点图像的内存占用
-        return _PreviewResult(
+        # 资源地址由参数决定，强 ETag 则对应实际返回的 WebP 字节
+        data = encode_image(rendered, "WEBP", validate_input=False)
+        return PreviewResult(
             PreviewSnapshot(preview_key=key, metrics=metrics),
-            encode_image(rendered, "WEBP", validate_input=False),
+            data,
+            f'"{sha256(data).hexdigest()}"',
         )
 
-    def _get_cached_preview(self) -> _PreviewResult | None:
+    def _get_cached_preview(self) -> PreviewResult | None:
         """取得原图或当前调节结果，将命中的历史预览移至缓存末尾"""
         parameters = self.editor.snapshot.current_parameters
         if parameters == _NEUTRAL_PARAMETERS:
@@ -241,7 +245,7 @@ class ImageProject:
             preview_failed=self.preview_failed,
         )
 
-    def get_preview_bytes(self, project_id: UUID, preview_key: str) -> bytes | None:
+    def get_preview(self, project_id: UUID, preview_key: str) -> PreviewResult | None:
         """按项目标识读取原图或当前结果的 WebP 预览
 
         original 指向固定的原图预览，参数摘要仅匹配当前编辑结果。
@@ -250,10 +254,10 @@ class ImageProject:
         if project_id != self._project_id:
             return None
         if preview_key == "original":
-            return self._original_preview.data
+            return self._original_preview
 
         # 参数修改后，浏览器仍可能请求上一次状态快照中的预览地址
         preview = self._get_cached_preview()
         if preview is None or preview.snapshot.preview_key != preview_key:
             return None
-        return preview.data
+        return preview

@@ -1,496 +1,329 @@
-import { previewUrl } from "./images.js";
+import { PreviewImage } from "./preview.js";
 
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 4;
 const ZOOM_STEP = 1.25;
 
-/**
- * 限制数值在指定闭区间内
- * @param {number} value - 原始值
- * @param {number} min - 下限
- * @param {number} max - 上限
- * @returns {number}
- */
+/** 将数值限制在指定闭区间内 */
 function clamp(value, min, max) {
 	return Math.min(max, Math.max(min, value));
 }
 
-/**
- * 创建预览视图控制器，负责原图/结果/分割对比、缩放平移与适应窗口
- * @param {{
- *   stage: HTMLElement,
- *   retryButton: HTMLButtonElement,
- *   footer: HTMLElement,
- *   sizeLabel: HTMLElement,
- *   originalButton: HTMLButtonElement,
- *   resultButton: HTMLButtonElement,
- *   compareButton: HTMLButtonElement,
- *   zoomOutButton: HTMLButtonElement,
- *   zoomInButton: HTMLButtonElement,
- *   fitButton: HTMLButtonElement,
- *   zoomLabel: HTMLElement,
- *   importHint: string,
- *   onStateChange: () => void,
- * }} elements - 视图关联的 DOM 元素与回调
- */
-export function createPreviewViewer(elements) {
-	const {
-		stage,
-		retryButton,
-		footer,
-		sizeLabel,
-		originalButton,
-		resultButton,
-		compareButton,
-		zoomOutButton,
-		zoomInButton,
-		fitButton,
-		zoomLabel,
-		importHint,
-		onStateChange,
-	} = elements;
+/** 管理当前项目的预览资源、查看模式与画布交互 */
+export class PreviewViewer {
+	#stage = document.querySelector(".preview-stage");
+	#viewport = this.#stage.querySelector(".preview-viewport");
+	#base = this.#viewport.querySelector(".preview-base");
+	#overlay = this.#viewport.querySelector(".preview-compare-original");
+	#divider = this.#viewport.querySelector(".compare-divider");
+	#placeholder = this.#stage.querySelector("p");
+	#progress = this.#stage.querySelector("progress");
+	#retry = this.#stage.querySelector("button");
+	#footer = document.querySelector(".preview>footer");
+	#importHint = this.#footer.textContent;
+	#size = document.querySelector("#preview-size");
+	#zoomLabel = document.querySelector("#zoom-level");
+	#zoomIn = document.querySelector("#zoom-in");
+	#zoomOut = document.querySelector("#zoom-out");
+	#fit = document.querySelector("#zoom-fit");
+	#modes = {
+		original: document.querySelector("#view-original"),
+		result: document.querySelector("#view-result"),
+		compare: document.querySelector("#view-compare"),
+	};
 
-	/** @type {"original" | "result" | "compare"} */
-	let mode = "result";
-	let zoom = MIN_ZOOM;
-	let panX = 0;
-	let panY = 0;
-	let splitPercent = 50;
-
-	/** @type {string | null} */
-	let activeProjectId = null;
 	/** @type {import("./project.js").ProjectSnapshot | null} */
-	let activeProject = null;
-	/** @type {{projectId: string, previewKey: string, image: HTMLImageElement} | null} */
-	let loadedResult = null;
-	/** @type {HTMLImageElement | null} */
-	let originalImage = null;
-	let originalFailed = false;
-	/** @type {{previewKey: string, image: HTMLImageElement} | null} */
-	let pendingResult = null;
+	#project = null;
+	/** @type {PreviewImage | null} */
+	#original = null;
+	/** @type {PreviewImage | null} */
+	#result = null;
+	#mode = "result";
+	#zoom = MIN_ZOOM;
+	#panX = 0;
+	#panY = 0;
+	#split = 50;
+	#retryPreview;
+	#onChange;
 
-	/** @type {HTMLElement | null} */
-	let viewportEl = null;
-	/** @type {HTMLElement | null} */
-	let dividerEl = null;
-	/** @type {HTMLElement | null} */
-	let originalLayerEl = null;
-
-	/** 原图独立于编辑版本，换图时丢弃上个项目尚未完成的解码结果 */
-	async function loadOriginal(projectId) {
-		const image = new Image();
-		image.draggable = false;
-		image.src = previewUrl(projectId, "original");
-		try {
-			await image.decode();
-		} catch {
-			if (projectId === activeProjectId) {
-				originalFailed = true;
-				updateModeControls();
+	/**
+	 * 绑定预览区控件与项目操作，画布和分割线在切换模式时复用
+	 * @param {() => Promise<void>} retryPreview - 重新生成当前项目预览
+	 * @param {() => void} onChange - 同步统计面板和导出状态
+	 */
+	constructor(retryPreview, onChange) {
+		this.#retryPreview = retryPreview;
+		this.#onChange = onChange;
+		for (const [mode, button] of Object.entries(this.#modes)) {
+			button.addEventListener("click", () => {
+				this.#mode = mode;
+				if (mode !== "result") {
+					this.#original.load();
+				}
+				this.#render();
+			});
+		}
+		this.#retry.addEventListener("click", () => this.#retryFailedPreview());
+		this.#zoomOut.addEventListener("click", () => this.#setZoom(this.#zoom / ZOOM_STEP));
+		this.#zoomIn.addEventListener("click", () => this.#setZoom(this.#zoom * ZOOM_STEP));
+		this.#fit.addEventListener("click", () => this.#setZoom(MIN_ZOOM));
+		this.#stage.addEventListener("wheel", event => {
+			if (this.#viewport.hidden || !event.deltaY) {
+				return;
 			}
-			return;
-		}
-		if (projectId === activeProjectId) {
-			originalImage = image;
-			updateModeControls();
-		}
+			event.preventDefault();
+			this.#setZoom(this.#zoom * (event.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP));
+		}, { passive: false });
+
+		this.#bindDivider();
+		this.#bindPan();
+		// 窄屏切换面板和横竖屏变化都会改变画布的可用尺寸
+		new ResizeObserver(() => this.#applyTransform()).observe(this.#stage);
 	}
 
-	/** 当前结果图是否已成功解码且匹配最新项目标识与预览键 */
-	function isResultReadyFor(project) {
-		return Boolean(
-			project &&
-			project.preview &&
-			loadedResult &&
-			loadedResult.projectId === project.project_id &&
-			loadedResult.previewKey === project.preview.preview_key,
-		);
+	/** 当前选择的查看模式 */
+	get mode() {
+		return this.#mode;
 	}
 
-	/** 两层使用同一个按比例适配的显示矩形，仅允许平移超出画布的部分 */
-	function applyTransform() {
-		if (viewportEl && loadedResult && stage.clientWidth && stage.clientHeight) {
-			const { naturalWidth, naturalHeight } = loadedResult.image;
-			const fit = Math.min(1, stage.clientWidth / naturalWidth, stage.clientHeight / naturalHeight);
-			const width = naturalWidth * fit;
-			const height = naturalHeight * fit;
-			viewportEl.style.width = `${width}px`;
-			viewportEl.style.height = `${height}px`;
-			const maxX = Math.max(0, (width * zoom - stage.clientWidth) / 2);
-			const maxY = Math.max(0, (height * zoom - stage.clientHeight) / 2);
-			panX = clamp(panX, -maxX, maxX);
-			panY = clamp(panY, -maxY, maxY);
-			viewportEl.style.transform = `translate3d(${panX.toFixed(1)}px, ${panY.toFixed(1)}px, 0) scale(${zoom.toFixed(4)})`;
-			viewportEl.dataset.zoomed = zoom > MIN_ZOOM ? "true" : "false";
-		}
-		zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
-		const ready = isResultReadyFor(activeProject);
-		zoomOutButton.disabled = !ready || zoom <= MIN_ZOOM;
-		zoomInButton.disabled = !ready || zoom >= MAX_ZOOM;
-		fitButton.disabled = !ready || (zoom === MIN_ZOOM && panX === 0 && panY === 0);
+	/** 当前编辑结果是否已完成解码 */
+	get resultReady() {
+		return !!this.#result?.image;
 	}
 
-	function applySplit() {
-		splitPercent = clamp(splitPercent, 0, 100);
-		if (originalLayerEl) {
-			originalLayerEl.style.setProperty("--split", `${splitPercent.toFixed(2)}%`);
+	/** 当前画面对应的统计数据，对比模式使用编辑结果 */
+	get metrics() {
+		if (this.#mode === "original") {
+			return this.#original?.image ? this.#project.original_metrics : null;
 		}
-		if (dividerEl) {
-			dividerEl.style.left = `${splitPercent.toFixed(2)}%`;
-			dividerEl.setAttribute("aria-valuenow", String(Math.round(splitPercent)));
-		}
-	}
-
-	function updateModeControls() {
-		const ready = isResultReadyFor(activeProject);
-		const canUseOriginal = ready && originalImage !== null;
-		if (!originalImage && mode !== "result") {
-			mode = "result";
-		}
-
-		resultButton.disabled = !ready;
-		originalButton.disabled = !canUseOriginal;
-		compareButton.disabled = !canUseOriginal;
-
-		const unavailableHint = ready && !canUseOriginal
-			? (originalFailed ? "原图载入失败，请刷新页面重试" : "正在载入原图预览")
-			: "";
-		originalButton.title = unavailableHint;
-		compareButton.title = unavailableHint;
-
-		originalButton.setAttribute("aria-pressed", String(mode === "original"));
-		resultButton.setAttribute("aria-pressed", String(mode === "result"));
-		compareButton.setAttribute("aria-pressed", String(mode === "compare"));
-
-		if (!activeProject) {
-			footer.textContent = importHint;
-			return;
-		}
-		const { width, height } = activeProject.source_image;
-		if (!ready) {
-			footer.textContent = `原图 ${width} × ${height} px`;
-		} else if (!canUseOriginal) {
-			footer.textContent = `原图 ${width} × ${height} px · ${unavailableHint}`;
-		} else if (mode === "compare") {
-			footer.textContent = `原图 ${width} × ${height} px · 左侧原图 / 右侧结果（拖动或方向键调整分割线）`;
-		} else if (mode === "original") {
-			footer.textContent = `原图 ${width} × ${height} px · 正在查看中性原图预览`;
-		} else {
-			footer.textContent = `原图 ${width} × ${height} px · 正在查看当前编辑结果`;
-		}
-	}
-
-	function showPreviewLoading(message) {
-		const progress = document.createElement("progress");
-		progress.setAttribute("aria-label", message);
-		stage.replaceChildren(progress);
-		sizeLabel.textContent = message;
-	}
-
-	function showPreviewFailure(message) {
-		stage.replaceChildren(retryButton);
-		sizeLabel.textContent = message;
-	}
-
-	function renderStageContent() {
-		viewportEl = null;
-		dividerEl = null;
-		originalLayerEl = null;
-
-		if (!activeProject) {
-			stage.textContent = "未载入图片";
-			sizeLabel.textContent = "未载入预览";
-			updateModeControls();
-			applyTransform();
-			return;
-		}
-		if (!activeProject.preview) {
-			if (activeProject.preview_failed) {
-				showPreviewFailure("预览生成失败");
-			} else {
-				showPreviewLoading("正在生成预览");
-			}
-			updateModeControls();
-			applyTransform();
-			return;
-		}
-		if (!isResultReadyFor(activeProject)) {
-			updateModeControls();
-			applyTransform();
-			return;
-		}
-
-		// 复用已解码的原图与结果节点，切换查看模式时无需重新请求
-		const viewport = document.createElement("div");
-		viewport.className = "preview-viewport";
-		viewportEl = viewport;
-		const original = originalImage;
-		const showOriginal = mode === "original" && original !== null;
-		const base = showOriginal ? original : loadedResult.image;
-		base.alt = showOriginal ? "中性原图预览" : "当前编辑结果预览";
-		base.className = showOriginal
-			? "preview-layer preview-layer-original-solo"
-			: "preview-layer preview-layer-result";
-		viewport.append(base);
-
-		if (mode === "compare" && original) {
-			const origWrap = document.createElement("div");
-			origWrap.className = "preview-compare-original";
-			original.alt = "中性原图预览";
-			original.className = "preview-layer";
-			origWrap.append(original);
-			originalLayerEl = origWrap;
-			viewport.append(origWrap);
-
-			const divider = document.createElement("div");
-			divider.className = "compare-divider";
-			divider.setAttribute("role", "slider");
-			divider.setAttribute("tabindex", "0");
-			divider.setAttribute("aria-label", "原图与结果分割位置");
-			divider.setAttribute("aria-valuemin", "0");
-			divider.setAttribute("aria-valuemax", "100");
-			divider.setAttribute("aria-valuenow", String(Math.round(splitPercent)));
-			dividerEl = divider;
-
-			attachDividerInteraction(divider, viewport);
-			viewport.append(divider);
-		}
-
-		attachPanInteraction(viewport);
-		stage.replaceChildren(viewport);
-		sizeLabel.textContent = `预览 ${loadedResult.image.naturalWidth} × ${loadedResult.image.naturalHeight} px`;
-		updateModeControls();
-		applySplit();
-		applyTransform();
+		return this.resultReady ? this.#project.preview.metrics : null;
 	}
 
 	/**
-	 * 绑定分割线的鼠标、触摸和键盘拖动交互
-	 * @param {HTMLElement} divider - 分割线滑块元素
-	 * @param {HTMLElement} viewport - 对齐后的预览画布容器
+	 * 切换项目或预览资源，同一项目的建议广播复用当前加载状态
+	 * @param {import("./project.js").ProjectSnapshot | null} project
 	 */
-	function attachDividerInteraction(divider, viewport) {
-		const updateFromClientX = clientX => {
-			const rect = viewport.getBoundingClientRect();
-			if (rect.width <= 0) {
+	updateProject(project) {
+		const previous = this.#project;
+		this.#project = project;
+		const changed = previous?.project_id !== project?.project_id;
+		if (changed) {
+			this.#mode = "result";
+			this.#zoom = MIN_ZOOM;
+			this.#panX = this.#panY = 0;
+			this.#setSplit(50);
+			this.#original = project ? this.#createImage("original") : null;
+		}
+		const key = project?.preview?.preview_key;
+		const resourceChanged = changed || key !== previous?.preview?.preview_key;
+		if (resourceChanged) {
+			// 中性参数与原图共享同一份下载、解码结果和失败状态
+			this.#result = !key ? null : key === "original" ? this.#original : this.#createImage(key);
+			this.#result?.load();
+		}
+		// 建议计算等同版本广播无需重排画布，渲染失败后的再次广播仍要恢复重试入口
+		if (resourceChanged || project?.preview_failed || previous?.preview_failed) {
+			this.#render();
+		} else {
+			this.#onChange();
+		}
+	}
+
+	/** 只发布仍属于当前项目的原图或当前结果 */
+	#createImage(key) {
+		return new PreviewImage(this.#project.project_id, key, resource => {
+			if (resource === this.#original || resource === this.#result) {
+				this.#render();
+			}
+		});
+	}
+
+	/** 当前模式下需要重新下载的资源 */
+	get #failedImage() {
+		if (this.#mode !== "original" && this.#result?.failed) {
+			return this.#result;
+		}
+		return this.#mode !== "result" && this.#original?.failed ? this.#original : null;
+	}
+
+	/** 浏览器加载失败时重新请求资源，服务端生成失败时重新调度渲染 */
+	async #retryFailedPreview() {
+		const resource = this.#failedImage;
+		if (resource) {
+			resource.load();
+			this.#render();
+			return;
+		}
+		const project = this.#project;
+		this.#retry.hidden = true;
+		this.#progress.hidden = false;
+		this.#size.textContent = "正在生成预览";
+		try {
+			await this.#retryPreview();
+		} catch (error) {
+			if (this.#project === project && this.#mode !== "original") {
+				this.#render();
+				this.#size.textContent = error.message;
+			}
+		}
+	}
+
+	/** 按当前模式显示已就绪的图层，原图与结果一致时只绘制一层 */
+	#render() {
+		const original = this.#original?.image;
+		const result = this.#result?.image;
+		const base = this.#mode === "original" ? original : result;
+		const compare = this.#mode === "compare" && original && result && original !== result;
+		const failed = this.#failedImage;
+		const renderFailed = this.#mode !== "original" && this.#project?.preview_failed;
+
+		for (const [mode, button] of Object.entries(this.#modes)) {
+			button.disabled = !this.#project;
+			button.setAttribute("aria-pressed", String(mode === this.#mode));
+		}
+		this.#placeholder.hidden = !!this.#project;
+		this.#viewport.hidden = !base;
+		this.#overlay.hidden = this.#divider.hidden = !compare;
+		this.#retry.hidden = !failed && !renderFailed;
+		this.#retry.textContent = failed ? "重新载入预览" : "重新生成预览";
+		this.#progress.hidden = !!base || !this.#project || !this.#retry.hidden;
+
+		// 模式切换时只移动必要的图片节点，释放不再展示的旧结果
+		if (!compare && this.#overlay.firstChild) {
+			this.#overlay.replaceChildren();
+		}
+		if (this.#base.firstChild !== (base ?? null)) {
+			this.#base.replaceChildren();
+			if (base) {
+				this.#base.append(base);
+			}
+		}
+		if (compare && this.#overlay.firstChild !== original) {
+			this.#overlay.replaceChildren(original);
+		}
+
+		if (!this.#project) {
+			this.#footer.textContent = this.#importHint;
+			this.#size.textContent = "未载入预览";
+		} else {
+			const { width, height } = this.#project.source_image;
+			this.#footer.textContent = `原图 ${width}x${height} · ${this.#modeHint()}`;
+			if (failed || renderFailed) {
+				this.#size.textContent = failed ? "预览载入失败" : "预览生成失败";
+			} else if (base) {
+				this.#size.textContent = `预览 ${base.naturalWidth}x${base.naturalHeight}`;
+			} else {
+				this.#size.textContent = this.#mode === "original" || this.#result ? "正在载入预览" : "正在生成预览";
+			}
+		}
+		this.#applyTransform();
+		this.#onChange();
+	}
+
+	/** 当前查看模式与原图加载提示 */
+	#modeHint() {
+		if (this.#mode === "result") {
+			return "正在查看当前编辑结果";
+		}
+		if (!this.#original.image) {
+			return this.#original.failed ? "原图载入失败" : "正在载入原图预览";
+		}
+		if (this.#mode === "original") {
+			return "正在查看中性原图预览";
+		}
+		if (!this.resultReady) {
+			return this.#result?.failed || this.#project.preview_failed ? "结果预览不可用" : "正在准备结果预览";
+		}
+		return this.#original === this.#result
+			? "当前结果与原图一致"
+			: "左侧原图 / 右侧结果（拖动或方向键调整分割线）";
+	}
+
+	/** 调整相对于适应窗口尺寸的放大倍数 */
+	#setZoom(value) {
+		this.#zoom = clamp(value, MIN_ZOOM, MAX_ZOOM);
+		this.#applyTransform();
+	}
+
+	/** 两层共用适配矩形，平移范围限制在超出画布的部分 */
+	#applyTransform() {
+		const image = this.#base.firstChild;
+		const { clientWidth, clientHeight } = this.#stage;
+		if (image && clientWidth && clientHeight) {
+			const fit = Math.min(1, clientWidth / image.naturalWidth, clientHeight / image.naturalHeight);
+			const width = image.naturalWidth * fit * this.#zoom;
+			const height = image.naturalHeight * fit * this.#zoom;
+			const maxX = Math.max(0, (width - clientWidth) / 2);
+			const maxY = Math.max(0, (height - clientHeight) / 2);
+			this.#panX = clamp(this.#panX, -maxX, maxX);
+			this.#panY = clamp(this.#panY, -maxY, maxY);
+			// 仅改变图像显示尺寸，分割线和触控区域保持固定宽度
+			this.#viewport.style.width = `${width}px`;
+			this.#viewport.style.height = `${height}px`;
+			this.#viewport.style.translate = `${this.#panX}px ${this.#panY}px`;
+			this.#viewport.dataset.zoomed = String(this.#zoom > MIN_ZOOM);
+		}
+		this.#zoomLabel.textContent = `${Math.round(this.#zoom * 100)}%`;
+		this.#zoomOut.disabled = this.#fit.disabled = !image || this.#zoom <= MIN_ZOOM;
+		this.#zoomIn.disabled = !image || this.#zoom >= MAX_ZOOM;
+	}
+
+	/** 同步原图裁剪范围与分割线位置 */
+	#setSplit(percent) {
+		this.#split = clamp(percent, 0, 100);
+		this.#viewport.style.setProperty("--split", `${this.#split}%`);
+		this.#divider.setAttribute("aria-valuenow", String(Math.round(this.#split)));
+	}
+
+	/** 绑定分割线拖动与键盘调节 */
+	#bindDivider() {
+		const divider = this.#divider;
+		const update = event => {
+			const rect = this.#viewport.getBoundingClientRect();
+			if (rect.width > 0) {
+				this.#setSplit((event.clientX - rect.left) / rect.width * 100);
+			}
+		};
+		divider.addEventListener("pointerdown", event => {
+			if (!event.isPrimary || event.button !== 0) {
 				return;
 			}
-			splitPercent = ((clientX - rect.left) / rect.width) * 100;
-			applySplit();
-		};
-
-		divider.addEventListener("pointerdown", event => {
-			event.stopPropagation();
-			event.preventDefault();
 			divider.setPointerCapture(event.pointerId);
-			updateFromClientX(event.clientX);
+			update(event);
 		});
 		divider.addEventListener("pointermove", event => {
-			if (!divider.hasPointerCapture(event.pointerId)) {
-				return;
-			}
-			event.stopPropagation();
-			updateFromClientX(event.clientX);
-		});
-		divider.addEventListener("pointerup", event => {
 			if (divider.hasPointerCapture(event.pointerId)) {
-				divider.releasePointerCapture(event.pointerId);
+				update(event);
 			}
 		});
 		divider.addEventListener("keydown", event => {
 			const step = event.shiftKey ? 10 : 2;
-			if (event.key === "ArrowLeft") {
+			const values = { ArrowLeft: this.#split - step, ArrowRight: this.#split + step, Home: 0, End: 100 };
+			if (Object.hasOwn(values, event.key)) {
 				event.preventDefault();
-				splitPercent -= step;
-				applySplit();
-			} else if (event.key === "ArrowRight") {
-				event.preventDefault();
-				splitPercent += step;
-				applySplit();
-			} else if (event.key === "Home") {
-				event.preventDefault();
-				splitPercent = 0;
-				applySplit();
-			} else if (event.key === "End") {
-				event.preventDefault();
-				splitPercent = 100;
-				applySplit();
+				this.#setSplit(values[event.key]);
 			}
 		});
 	}
 
-	/**
-	 * 绑定放大状态下的拖拽平移交互
-	 * @param {HTMLElement} viewport - 共享缩放变换的容器
-	 */
-	function attachPanInteraction(viewport) {
-		let dragging = false;
-		let startX = 0;
-		let startY = 0;
-		let originPanX = 0;
-		let originPanY = 0;
-
+	/** 使用指针捕获跟踪平移，松开或取消时由浏览器释放捕获 */
+	#bindPan() {
+		const viewport = this.#viewport;
+		let offsetX, offsetY;
 		viewport.addEventListener("pointerdown", event => {
-			if (zoom <= MIN_ZOOM || event.target === dividerEl) {
+			if (!event.isPrimary || event.button !== 0 || event.target === this.#divider || this.#zoom <= MIN_ZOOM) {
 				return;
 			}
-			dragging = true;
-			startX = event.clientX;
-			startY = event.clientY;
-			originPanX = panX;
-			originPanY = panY;
+			offsetX = event.clientX - this.#panX;
+			offsetY = event.clientY - this.#panY;
 			viewport.setPointerCapture(event.pointerId);
 		});
 		viewport.addEventListener("pointermove", event => {
-			if (!dragging || !viewport.hasPointerCapture(event.pointerId)) {
-				return;
-			}
-			panX = originPanX + (event.clientX - startX);
-			panY = originPanY + (event.clientY - startY);
-			applyTransform();
-		});
-		const endDrag = event => {
-			dragging = false;
 			if (viewport.hasPointerCapture(event.pointerId)) {
-				viewport.releasePointerCapture(event.pointerId);
+				this.#panX = event.clientX - offsetX;
+				this.#panY = event.clientY - offsetY;
+				this.#applyTransform();
 			}
-		};
-		viewport.addEventListener("pointerup", endDrag);
-		viewport.addEventListener("pointercancel", endDrag);
+		});
 	}
-
-	function setMode(nextMode) {
-		if (nextMode !== "result" && !originalImage) {
-			return;
-		}
-		if (mode === nextMode) {
-			return;
-		}
-		mode = nextMode;
-		renderStageContent();
-		onStateChange();
-	}
-
-	function setZoom(nextZoom) {
-		if (!isResultReadyFor(activeProject)) {
-			return;
-		}
-		zoom = clamp(nextZoom, MIN_ZOOM, MAX_ZOOM);
-		applyTransform();
-	}
-
-	function resetView() {
-		zoom = MIN_ZOOM;
-		panX = 0;
-		panY = 0;
-		applyTransform();
-	}
-
-	originalButton.addEventListener("click", () => setMode("original"));
-	resultButton.addEventListener("click", () => setMode("result"));
-	compareButton.addEventListener("click", () => setMode("compare"));
-	zoomOutButton.addEventListener("click", () => setZoom(zoom / ZOOM_STEP));
-	zoomInButton.addEventListener("click", () => setZoom(zoom * ZOOM_STEP));
-	fitButton.addEventListener("click", resetView);
-
-	stage.addEventListener(
-		"wheel",
-		event => {
-			if (!isResultReadyFor(activeProject)) {
-				return;
-			}
-			event.preventDefault();
-			const factor = event.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP;
-			setZoom(zoom * factor);
-		},
-		{ passive: false },
-	);
-
-	// 窗口尺寸、窄屏面板切换或横竖屏变化时重新约束平移范围
-	const resizeObserver = new ResizeObserver(() => applyTransform());
-	resizeObserver.observe(stage);
-	window.addEventListener("orientationchange", () => applyTransform());
-
-	/**
-	 * 响应最新项目快照并加载或复用当前预览
-	 * @param {import("./project.js").ProjectSnapshot | null} project - 服务端权威项目快照
-	 */
-	async function updateProject(project) {
-		const nextProjectId = project?.project_id ?? null;
-		const projectChanged = nextProjectId !== activeProjectId;
-		activeProject = project;
-		activeProjectId = nextProjectId;
-
-		if (projectChanged) {
-			pendingResult = null;
-			loadedResult = null;
-			originalImage = null;
-			originalFailed = false;
-			if (nextProjectId) {
-				loadOriginal(nextProjectId);
-			}
-			mode = "result";
-			zoom = MIN_ZOOM;
-			panX = 0;
-			panY = 0;
-			splitPercent = 50;
-		}
-
-		if (!project || !project.preview) {
-			pendingResult = null;
-			loadedResult = null;
-			renderStageContent();
-			onStateChange();
-			return;
-		}
-
-		const previewKey = project.preview.preview_key;
-		// 建议计算也会广播快照，同一项目的相同结果无需重新下载或解码
-		if (isResultReadyFor(project)) {
-			onStateChange();
-			return;
-		}
-		if (pendingResult?.previewKey === previewKey) {
-			return;
-		}
-
-		const image = new Image();
-		pendingResult = { previewKey, image };
-		loadedResult = null;
-		showPreviewLoading("正在载入预览");
-		renderStageContent();
-		onStateChange();
-
-		image.draggable = false;
-		image.src = previewUrl(project.project_id, previewKey);
-		try {
-			await image.decode();
-		} catch {
-			if (pendingResult?.image === image) {
-				pendingResult = null;
-				stage.textContent = "预览载入失败，请刷新页面重试";
-				sizeLabel.textContent = "预览载入失败";
-				onStateChange();
-			}
-			return;
-		}
-
-		// 换图、参数改变或预览失效时，旧图即使解码成功也不能覆盖新结果
-		if (pendingResult?.image !== image) {
-			return;
-		}
-		pendingResult = null;
-		loadedResult = { projectId: project.project_id, previewKey, image };
-		renderStageContent();
-		onStateChange();
-	}
-
-	return {
-		updateProject,
-		isResultReadyFor,
-		getMode: () => mode,
-		showPreviewLoading,
-		showPreviewFailure,
-		refit: () => applyTransform(),
-	};
 }

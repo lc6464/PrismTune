@@ -41,7 +41,11 @@
 | `original`                 | 原图预览，整个项目打开期间可用 | `original_metrics` |
 | `preview.preview_key` 的值 | 当前编辑结果预览               | `preview.metrics`  |
 
-成功返回 `200` 和 `image/webp`。项目已切换、结果预览尚未就绪或参数摘要已过期时返回 `404`，项目标识格式无效时返回 `422`。
+中性参数下 `preview.preview_key` 为 `original`，其余为调节参数的 SHA-256 摘要。客户端按项目 ID 和预览键共同定位资源。
+
+成功返回 `200` 和 `image/webp`，附带 `Cache-Control: private, max-age=3600` 和由 WebP 字节计算的强 `ETag`。浏览器可在一小时内直接复用预览，包括切换项目前缓存的内容。服务端收到 `If-None-Match` 时先检查资源是否可用，标签匹配则返回 `304`。
+
+项目已切换、结果预览尚未就绪或参数摘要已过期时，服务端返回 `404` 和 `Cache-Control: no-store`。项目标识格式无效时返回 `422`。
 
 ### `GET /api/projects/{project_id}/exports/{export_id}`
 

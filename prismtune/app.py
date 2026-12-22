@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import ClientDisconnect
+from starlette.staticfiles import NotModifiedResponse
 from starlette.types import Scope
 
 from .connection import can_write_project
@@ -32,6 +33,7 @@ class FrontendFiles(StaticFiles):
 def create_app() -> FastAPI:
     """创建 PrismTune Web 应用"""
     app = FastAPI(title="PrismTune")
+    frontend = FrontendFiles(directory=FRONTEND_DIR, html=True)
 
     # 每个应用实例独立持有连接集合与活动项目
     socket_server = SocketServer()
@@ -91,15 +93,27 @@ def create_app() -> FastAPI:
                 socket_server.release_import(pending)
 
     @app.get("/api/projects/{project_id}/preview/{preview_key}", tags=["project"])
-    async def get_preview(project_id: UUID, preview_key: str) -> Response:
-        """读取活动项目的原图或当前编辑结果的 WebP 预览"""
+    async def get_preview(
+        project_id: UUID, preview_key: str, request: Request
+    ) -> Response:
+        """读取活动项目的原图或当前结果，按 WebP 内容摘要验证浏览器缓存"""
         project = socket_server.active_project
-        data = project.get_preview_bytes(project_id, preview_key) if project else None
-        if data is None:
-            raise HTTPException(404, "当前预览不存在")
-        return Response(
-            data, media_type="image/webp", headers={"Cache-Control": "no-store"}
+        preview = project.get_preview(project_id, preview_key) if project else None
+        if preview is None:
+            # 撤销或重做后同一地址可能再次可用
+            raise HTTPException(
+                404, "当前预览不存在", headers={"Cache-Control": "no-store"}
+            )
+
+        response = Response(
+            preview.data,
+            media_type="image/webp",
+            headers={"Cache-Control": "private, max-age=3600", "ETag": preview.etag},
         )
+        # 复用 Starlette 对弱标签、候选列表和通配符的条件请求判断
+        if frontend.is_not_modified(response.headers, request.headers):
+            return NotModifiedResponse(response.headers)
+        return response
 
     @app.get("/api/projects/{project_id}/exports/{export_id}", tags=["project"])
     async def download_export(
@@ -134,7 +148,7 @@ def create_app() -> FastAPI:
         )
 
     # 业务路由优先匹配，根静态挂载作为最后的路径匹配入口
-    app.mount("/", FrontendFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+    app.mount("/", frontend, name="frontend")
 
     return app
 
