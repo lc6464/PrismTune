@@ -101,7 +101,9 @@ class ImageProject:
 
         # 从原始文件逐通道缩图，省去全分辨率三通道浮点数组
         # 保留只读预览源图，后续调节均从同一份像素数据开始
-        preview, (width, height), bit_depth = prepare_preview_from_bytes(data)
+        preview, (width, height), bit_depth, self._source_format = (
+            prepare_preview_from_bytes(data)
+        )
         preview.flags.writeable = False
         self._source_preview = preview
 
@@ -272,6 +274,7 @@ class ImageProject:
         preview = self._get_cached_preview()
         return ProjectSnapshot(
             project_id=self._project_id,
+            source_format=self._source_format,
             source_image=self._source_image,
             original_metrics=self._original_preview.snapshot.metrics,
             parameters=self.editor.snapshot,

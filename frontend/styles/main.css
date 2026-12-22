@@ -331,7 +331,7 @@ main section>header {
 }
 
 #export-lossless-field[hidden],
-#export-png-depth-field[hidden],
+#export-bit-depth-field[hidden],
 #export-quality-field[hidden] {
 	display: none;
 }

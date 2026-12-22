@@ -10,6 +10,7 @@
  * 当前项目的服务端快照
  * @typedef {object} ProjectSnapshot
  * @property {string} project_id
+ * @property {string} source_format
  * @property {{width: number, height: number, bit_depth: number, sha256: string}} source_image
  * @property {import("./analysis.js").ImageMetrics} original_metrics
  * @property {ParameterSnapshot} parameters

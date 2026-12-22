@@ -120,13 +120,24 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         status, _, body = await _asgi_request(app, "GET", "/api/export/capabilities")
         self.assertEqual(status, 200)
         caps = json.loads(body)
-        self.assertEqual(caps["formats"], sorted(image_io.OUTPUT_FORMATS))
-        self.assertEqual(caps["png_bit_depths"], [8, 16])
+        formats = caps["formats"]
+        self.assertEqual(set(formats), image_io.OUTPUT_FORMATS)
+        for name, options in formats.items():
+            info = image_io.IMAGE_FORMATS[name]
+            self.assertEqual(
+                options,
+                {
+                    "display_name": info.display_name,
+                    "media_type": info.media_type,
+                    "extension": info.extension,
+                    "bit_depths": list(info.bit_depths),
+                    "default_quality": info.default_quality,
+                    "accepts_lossless_option": info.accepts_lossless_option,
+                },
+            )
 
         project_id = project.project_id
-        payload = json.dumps(
-            {"revision": 0, "format": "PNG", "png_bit_depth": 16}
-        ).encode()
+        payload = json.dumps({"revision": 0, "format": "PNG", "bit_depth": 16}).encode()
         status, headers, content = await _asgi_request(
             app,
             "POST",
@@ -148,6 +159,22 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         np.testing.assert_array_equal(
             imagecodecs.png_decode(content), self.png16_pixels
         )
+
+    async def test_jpeg_default_and_explicit_bit_depth(self) -> None:
+        app, project = await self._create_app_with_project()
+        for options in ({}, {"bit_depth": None, "lossless": None}, {"bit_depth": 8}):
+            with self.subTest(options=options):
+                status, headers, _ = await _asgi_request(
+                    app,
+                    "POST",
+                    f"/api/projects/{project.project_id}/export",
+                    body=json.dumps(
+                        {"revision": 0, "format": "JPEG", **options}
+                    ).encode(),
+                    headers={"content-type": "application/json"},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["content-type"], "image/jpeg")
 
     async def test_permission_project_revision_validation_and_error_mapping(
         self,
@@ -181,10 +208,10 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         for bad_payload, expected_chinese in (
             ({"revision": 0, "format": "PNG", "output_path": "/tmp/evil.png"}, None),
             ({"revision": True, "format": "PNG"}, None),
-            ({"revision": 0, "format": "JPEG", "png_bit_depth": 8}, "仅 PNG 格式支持"),
-            ({"revision": 0, "format": "JPEG", "png_bit_depth": 16}, "仅 PNG 格式支持"),
+            ({"revision": 0, "format": "PNG", "png_bit_depth": 8}, None),
+            ({"revision": 0, "format": "JPEG", "bit_depth": 16}, "JPEG 仅支持 8 位"),
             ({"revision": 0, "format": "PNG", "quality": 90}, "PNG 不接受 quality"),
-            ({"revision": 0, "format": "PNG", "png_bit_depth": 12}, "仅支持 8 或 16"),
+            ({"revision": 0, "format": "PNG", "bit_depth": 12}, "仅支持 8 或 16"),
             ({"revision": 0, "format": "GIF"}, "不支持的输出格式"),
         ):
             with self.subTest(payload=bad_payload):
@@ -294,7 +321,7 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         # 保留 JSON 数字原文，避免在构造请求时先将它转换为 Infinity。
         for field, value in (
             ("quality", "1e400"),
-            ("png_bit_depth", "-1e400"),
+            ("bit_depth", "-1e400"),
             ("revision", "1e400"),
             ("extra", "[1e400]"),
         ):
@@ -390,7 +417,7 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
                 app,
                 "POST",
                 path,
-                body=b'{"revision":0,"format":"PNG","png_bit_depth":16}',
+                body=b'{"revision":0,"format":"PNG","bit_depth":16}',
                 headers={"content-type": "application/json"},
                 on_body=count_messages,
             )
@@ -404,7 +431,7 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         app, project = await self._create_app_with_project()
         path = f"/api/projects/{project.project_id}/export"
         options = {
-            "body": b'{"revision":0,"format":"PNG","png_bit_depth":16}',
+            "body": b'{"revision":0,"format":"PNG","bit_depth":16}',
             "headers": {"content-type": "application/json"},
         }
         disconnect = asyncio.Event()

@@ -42,18 +42,15 @@ class _ExportRequest(BaseModel):
     format: str
     quality: int | None = None
     lossless: bool | None = None
-    png_bit_depth: int | None = None
+    bit_depth: int | None = None
 
     def create_encoder(self) -> ImageEncoder:
         """校验导出选项并创建本次请求使用的编码器"""
-        # 当前 HTTP 契约将 png_bit_depth 限定为 PNG 选项
-        if self.png_bit_depth is not None and self.format.upper() != "PNG":
-            raise ValueError("仅 PNG 格式支持 png_bit_depth 参数")
         return ImageEncoder(
             self.format,
             quality=self.quality,
             lossless=self.lossless,
-            bit_depth=self.png_bit_depth,
+            bit_depth=self.bit_depth,
         )
 
 
@@ -80,7 +77,7 @@ def create_app() -> FastAPI:
         try:
             return await request_validation_exception_handler(request, error)
         except ValueError:
-            # 例如 1e400 在解析后成为无穷大，直接回显会导致 422 响应本身编码失败。
+            # 例如 1e400 在解析后成为无穷大，直接回显会导致 422 响应本身编码失败
             detail = [
                 {"type": item["type"], "loc": item["loc"], "msg": item["msg"]}
                 for item in error.errors()
@@ -117,10 +114,20 @@ def create_app() -> FastAPI:
 
     @app.get("/api/export/capabilities", tags=["project"])
     async def export_capabilities():
-        """返回当前运行环境实际支持的输出格式与 PNG 位深"""
+        """按可用格式返回下载信息和编码选项"""
         return {
-            "formats": sorted(image_io.OUTPUT_FORMATS),
-            "png_bit_depths": image_io.IMAGE_FORMATS["PNG"].bit_depths,
+            "formats": {
+                name: {
+                    "display_name": info.display_name,
+                    "media_type": info.media_type,
+                    "extension": info.extension,
+                    "bit_depths": info.bit_depths,
+                    "default_quality": info.default_quality,
+                    "accepts_lossless_option": info.accepts_lossless_option,
+                }
+                for name, info in image_io.IMAGE_FORMATS.items()
+                if name in image_io.OUTPUT_FORMATS
+            }
         }
 
     parameter_definitions = ImageParameters.definitions()

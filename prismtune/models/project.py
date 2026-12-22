@@ -39,6 +39,7 @@ class ProjectSnapshot(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
     project_id: UUID
+    source_format: str
     source_image: SourceImageInfo
     # 原图与调节后的图像使用相同的预览分辨率计算指标
     original_metrics: ImageMetrics

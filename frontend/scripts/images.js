@@ -1,18 +1,21 @@
-/** @typedef {{revision: number, format: string, quality?: number, lossless?: boolean, png_bit_depth?: number}} ExportRequest */
+/** @typedef {{revision: number, format: string, quality?: number, lossless?: boolean, bit_depth?: number}} ExportRequest */
 
-const EXPORT_TYPES = {
-	PNG: { mime: "image/png", extension: "png" },
-	JPEG: { mime: "image/jpeg", extension: "jpg" },
-	WEBP: { mime: "image/webp", extension: "webp" },
-	HEIC: { mime: "image/heic", extension: "heic" },
-};
+/**
+ * @typedef {object} ExportFormat
+ * @property {string} display_name
+ * @property {string} media_type
+ * @property {string} extension
+ * @property {number[]} bit_depths
+ * @property {number | null} default_quality - null 表示该格式不接受质量参数
+ * @property {boolean} accepts_lossless_option
+ */
 
 const EXPORT_FIELDS = {
 	revision: "项目版本",
 	format: "输出格式",
 	quality: "压缩质量",
 	lossless: "无损选项",
-	png_bit_depth: "PNG 位深",
+	bit_depth: "输出位深",
 };
 
 /**
@@ -31,7 +34,7 @@ function mediaType(response) {
  */
 async function readImageError(response, fallback) {
 	// 仅解析接口约定的业务错误，代理错误页面按状态码提示
-	if ((response.status === 409 || response.status === 422) &&
+	if ((response.status === 409 || response.status === 422 || response.status === 503) &&
 		mediaType(response) === "application/json") {
 		const body = await response.json().catch(() => null);
 		const detail = body?.detail;
@@ -61,6 +64,7 @@ async function readImageError(response, fallback) {
 		case 413: return "图片超过上传大小限制";
 		case 415: return "请以原始文件方式上传图片";
 		case 422: return fallback;
+		case 503: return "服务暂不可用，请稍后重试";
 		case 500: return "服务端处理失败，请稍后重试";
 		default: return `请求失败（HTTP ${response.status}）`;
 	}
@@ -92,57 +96,53 @@ export function previewUrl(projectId, previewKey) {
 	return `api/projects/${projectId}/preview/${previewKey}`;
 }
 
-/** 查询服务端是否支持 HEIC 导出 */
-export async function supportsHeicExport() {
+/**
+ * 获取当前服务端可用的输出格式及编码选项
+ * @returns {Promise<Record<string, ExportFormat>>}
+ */
+export async function getExportFormats() {
 	const response = await fetch("api/export/capabilities");
 	if (!response.ok) {
 		throw new Error(`无法读取导出能力（HTTP ${response.status}）`);
 	}
 	const { formats } = await response.json();
-	if (!Array.isArray(formats)) {
-		throw new Error("导出能力响应缺少格式列表");
-	}
-	return formats.includes("HEIF");
+	return formats;
 }
 
 /**
  * 按确认的项目版本获取原始分辨率图像和下载文件名
  * @param {string} projectId - 项目标识
  * @param {ExportRequest} payload - 导出参数
+ * @param {string} extension - 默认下载文件扩展名
  * @param {AbortSignal} [signal] - 下载取消信号
  * @returns {Promise<{blob: Blob, filename: string}>}
  */
-export async function exportProjectImage(projectId, payload, signal) {
+export async function exportProjectImage(projectId, payload, extension, signal) {
 	const response = await fetch(`api/projects/${projectId}/export`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify(payload),
 		signal,
 	});
-	if (response.status === 503 && payload.format === "HEIC") {
-		throw new Error("当前服务端不支持 HEIC，请选择其他格式");
-	}
 	if (!response.ok) {
 		throw new Error(await readImageError(response, "导出参数无效，请检查格式和选项"));
 	}
 
-	const expected = EXPORT_TYPES[payload.format];
-	if (response.status !== 200 || !expected || mediaType(response) !== expected.mime) {
-		throw new Error("服务端返回的图像格式与所选格式不符，请稍后重试");
+	// 反向代理可能以成功状态返回登录页或错误页
+	if (mediaType(response) === "text/html") {
+		throw new Error("服务返回了网页，请检查连接后重试");
 	}
 
 	// 浏览器会自动解压响应，压缩传输时 Content-Length 表示压缩后的字节数
 	const blob = await response.blob();
 	const length = response.headers.get("Content-Length");
-	if (!blob.size || (length !== null && !response.headers.has("Content-Encoding") && blob.size !== Number(length))) {
+	if (response.status !== 200 || !blob.size || (length !== null && !response.headers.has("Content-Encoding") && blob.size !== Number(length))) {
 		throw new Error("导出文件不完整，请稍后重试");
 	}
 
-	// 仅采用扩展名匹配的简单附件名，缺失或异常时按项目和版本生成
+	// 代理未转发附件名时按项目和版本生成
 	const disposition = response.headers.get("Content-Disposition");
-	const attachment = disposition?.match(/(?:^|;)\s*filename="([a-z0-9_-]+\.[a-z0-9]+)"/i)?.[1];
-	const filename = attachment?.toLowerCase().endsWith(`.${expected.extension}`)
-		? attachment
-		: `prismtune-${projectId.slice(0, 8)}-r${payload.revision}.${expected.extension}`;
+	const filename = disposition?.match(/(?:^|;)\s*filename="([a-z0-9_-]+\.[a-z0-9]+)"/i)?.[1]
+		?? `prismtune-${projectId.slice(0, 8)}-r${payload.revision}.${extension}`;
 	return { blob, filename };
 }

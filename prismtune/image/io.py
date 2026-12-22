@@ -20,6 +20,7 @@ pillow_heif.register_heif_opener(thumbnails=False, depth_images=False, aux_image
 class ImageFormat(NamedTuple):
     """静态图像的文件信息和编解码选项"""
 
+    display_name: str
     media_type: str
     extension: str
     default_quality: int | None
@@ -33,14 +34,19 @@ class ImageFormat(NamedTuple):
 
 
 IMAGE_FORMATS = {
-    "JPEG": ImageFormat("image/jpeg", "jpg", 92, imagecodecs.jpeg_decode),
+    "JPEG": ImageFormat("JPEG", "image/jpeg", "jpg", 92, imagecodecs.jpeg_decode),
     "PNG": ImageFormat(
-        "image/png", "png", None, imagecodecs.png_decode, bit_depths=(8, 16)
+        "PNG", "image/png", "png", None, imagecodecs.png_decode, bit_depths=(8, 16)
     ),
     "WEBP": ImageFormat(
-        "image/webp", "webp", 80, imagecodecs.webp_decode, accepts_lossless_option=True
+        "WebP",
+        "image/webp",
+        "webp",
+        80,
+        imagecodecs.webp_decode,
+        accepts_lossless_option=True,
     ),
-    "HEIF": ImageFormat("image/heic", "heic", 85, None),
+    "HEIF": ImageFormat("HEIC", "image/heic", "heic", 85, None),
 }
 # 编码库的格式名和文件扩展名都可作为输入，例如 JPEG 和 JPG
 FORMAT_NAMES = {
@@ -160,8 +166,8 @@ def _unpremultiply_alpha(pixels: np.ndarray, bit_depth: int) -> np.ndarray:
     return result
 
 
-def _decode_source_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None]:
-    """读取方向校正后的整数像素、原始位深和嵌入的 ICC Profile"""
+def _decode_source_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None, str]:
+    """读取方向校正后的整数像素、原始位深、嵌入的 ICC Profile 和文件格式"""
     # libheif 在解码时应用主图的容器变换，保留 10/12 位样本的原始数值
     if pillow_heif.is_supported(data):
         mime = pillow_heif.get_file_mimetype(data)
@@ -179,7 +185,7 @@ def _decode_source_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None]:
             if photo.premultiplied_alpha:
                 pixels = _unpremultiply_alpha(pixels, bit_depth)
             pixels = _orient_pixels(pixels, _heif_orientation(photo))
-            return pixels, bit_depth, photo.info.get("icc_profile")
+            return pixels, bit_depth, photo.info.get("icc_profile"), "HEIF"
 
     # Pillow 负责文件识别和元数据，像素由对应解码器直接写入 NumPy 数组
     with BytesIO(data) as buffer, closing(Image.open(buffer)) as image:
@@ -203,7 +209,7 @@ def _decode_source_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None]:
         profile = image.info.get("icc_profile")
 
     pixels = info.pixel_decoder(data)
-    return _orient_pixels(pixels, orientation), bit_depth, profile
+    return _orient_pixels(pixels, orientation), bit_depth, profile, fmt
 
 
 def _convert_to_working_srgb(
@@ -254,6 +260,8 @@ class DecodedPixels(NamedTuple):
     """解码后的透明通道上限"""
     bit_depth: int
     """原图每通道位深"""
+    source_format: str
+    """解码时识别的文件格式，HEIC 统一记为 HEIF"""
 
     def to_float32_srgb(self) -> np.ndarray:
         """将整数像素归一化为 float32 sRGB 图像，透明区域合成到白底"""
@@ -295,7 +303,7 @@ def decode_integer_pixels(data: bytes) -> DecodedPixels:
         # 将 Pillow 的超大图像警告作为解码错误处理
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            pixels, bit_depth, profile = _decode_source_pixels(data)
+            pixels, bit_depth, profile, source_format = _decode_source_pixels(data)
 
             # 低位深 PNG 和调色板由解码器展开到 8 位，HEIF 的有效位数可能小于 16
             sample_max = 255 if pixels.dtype == np.uint8 else (1 << bit_depth) - 1
@@ -320,6 +328,7 @@ def decode_integer_pixels(data: bytes) -> DecodedPixels:
                 color_max=color_max,
                 alpha_max=sample_max,
                 bit_depth=bit_depth,
+                source_format=source_format,
             )
     except ImageDecodeError:
         raise
@@ -383,7 +392,7 @@ class ImageEncoder:
             raise TypeError("format 必须是字符串")
         name = FORMAT_NAMES.get(format.upper())
         if name is None:
-            raise ValueError("不支持的输出格式，请选择 JPEG、PNG、WebP 或 HEIC")
+            raise ValueError("不支持的输出格式")
         info = IMAGE_FORMATS[name]
 
         # 按所选格式确定输出位深，保留显式指定的值参与校验

@@ -60,16 +60,32 @@
 
 ### `GET /api/export/capabilities`
 
-返回当前运行环境实际支持的输出格式和 PNG 位深，响应体例如：
+返回当前环境可用的输出格式。`formats` 以格式标识为键，以下仅展示 PNG 和 WebP 条目。
 
 ```json
 {
-  "formats": ["HEIF", "JPEG", "PNG", "WEBP"],
-  "png_bit_depths": [8, 16]
+  "formats": {
+    "PNG": {
+      "display_name": "PNG",
+      "media_type": "image/png",
+      "extension": "png",
+      "bit_depths": [8, 16],
+      "default_quality": null,
+      "accepts_lossless_option": false
+    },
+    "WEBP": {
+      "display_name": "WebP",
+      "media_type": "image/webp",
+      "extension": "webp",
+      "bit_depths": [8],
+      "default_quality": 80,
+      "accepts_lossless_option": true
+    }
+  }
 }
 ```
 
-当 pillow-heif 注册了 HEVC 编码入口时，`formats` 包含 `"HEIF"`。
+`display_name` 为界面展示名称，`media_type` 和 `extension` 分别为附件媒体类型和扩展名。`bit_depths` 首项为默认位深。`default_quality` 为 `null` 时省略质量选项。`accepts_lossless_option` 表示是否允许切换有损与无损编码。支持 HEVC 编码时返回 `HEIF` 条目，附件扩展名为 `heic`。
 
 ### `POST /api/projects/{project_id}/export`
 
@@ -79,16 +95,16 @@
 {
   "revision": 0,
   "format": "PNG",
-  "png_bit_depth": 16
+  "bit_depth": 16
 }
 ```
 
-- `format` 支持 `PNG`、`JPEG`（别名 `JPG`）、`WEBP`、`HEIC`（别名 `HEIF`），大小写不敏感；
-- `png_bit_depth` 仅在 `PNG` 格式下允许传入 `8` 或 `16`，省略时默认 `8`；
+- `format` 支持 `PNG`、`JPEG`（别名 `JPG`）、`WEBP`、`HEIF`（别名 `HEIC`），大小写不敏感；
+- `bit_depth` 按所选格式的 `bit_depths` 取值，所有格式支持 `8`，PNG 另支持 `16`；
 - `quality`（1–100 整数）适用于 `JPEG`、`WEBP`、`HEIC`，`PNG` 不接受 `quality`；
 - `lossless`（布尔值）仅适用于 `WEBP`。
 
-`revision` 和 `format` 必填且不能为 `null`。当前实现将 `quality`、`lossless`、`png_bit_depth` 的显式 `null` 视为省略，包括不适用该选项的格式；上述格式限制针对非 `null` 值。默认质量为 JPEG 92、WebP 80、HEIC 85，WebP 默认使用有损编码。
+`revision` 和 `format` 必填且不能为 `null`。服务端将 `quality`、`lossless`、`bit_depth` 的显式 `null` 视为省略，包括不适用该选项的格式；上述格式限制针对非 `null` 值。默认质量为 JPEG 92、WebP 80、HEIC 85，WebP 默认使用有损编码，无损模式下 `quality` 控制压缩工作量。
 
 未知格式返回可安全编码的中文错误说明，不回显原始格式字符串。
 
@@ -141,6 +157,7 @@ HEIC 整帧编码时若 x265 初始化失败，服务端会保持原始尺寸重
 | 快照字段            | 内容                                                                   |
 | ------------------- | ---------------------------------------------------------------------- |
 | `project_id`        | 本次导入的项目 UUID                                                    |
+| `source_format`     | 解码时识别的原图格式，HEIC 统一记为 `HEIF`                             |
 | `source_image`      | 原文件 `sha256`、原始位深 `bit_depth` 和方向校正后的 `width`、`height` |
 | `original_metrics`  | 中性参数下的预览指标                                                   |
 | `parameters`        | `revision`、`current_parameters`、`suggested_parameters` 和 `history`  |

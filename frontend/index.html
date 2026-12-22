@@ -176,35 +176,27 @@
 			<div class="export-fields">
 				<label>
 					输出格式
-					<select id="export-format">
-						<option value="PNG">PNG（无损）</option>
-						<option value="JPEG">JPEG</option>
-						<option value="WEBP">WebP</option>
-						<option value="HEIC" disabled>HEIC</option>
-					</select>
+					<select id="export-format" disabled></select>
 				</label>
-				<label id="export-png-depth-field">
-					PNG 位深
-					<select id="export-png-depth">
-						<option value="8">8 位</option>
-						<option value="16">16 位</option>
-					</select>
+				<label id="export-bit-depth-field" hidden>
+					输出位深
+					<select id="export-bit-depth"></select>
 				</label>
 				<label id="export-lossless-field" hidden>
 					<input type="checkbox" id="export-lossless" />
-					无损 WebP
+					无损编码
 				</label>
 				<label id="export-quality-field" hidden>
-					压缩质量（1–100）
-					<input type="number" id="export-quality" required min="1" max="100" step="1" value="92" />
+					<span id="export-quality-label">压缩质量</span>
+					<input type="number" id="export-quality" min="1" max="100" step="1" />
 				</label>
 				<p id="export-bit-depth-hint"></p>
 				<p id="export-view-notice" hidden></p>
-				<p id="export-heic-hint" role="status">正在检查 HEIC 编码支持</p>
+				<p id="export-formats-hint" role="status">正在查询可用格式</p>
 			</div>
 			<footer>
 				<button type="button" id="export-cancel">取消</button>
-				<button type="submit" id="export-confirm">开始导出</button>
+				<button type="submit" id="export-confirm" disabled>开始导出</button>
 			</footer>
 		</form>
 	</dialog>

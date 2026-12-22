@@ -384,7 +384,7 @@ class PreviewEndToEndTests(unittest.TestCase):
                     max_height=max_h,
                     validate_input=False,
                 )
-                actual, orig_size, actual_depth = prepare_preview_from_bytes(
+                actual, orig_size, actual_depth, _ = prepare_preview_from_bytes(
                     raw, max_width=max_w, max_height=max_h
                 )
                 self.assertEqual(orig_size, expected_size)

@@ -101,8 +101,8 @@ def prepare_preview_from_bytes(
     *,
     max_width: int = 1280,
     max_height: int = 1280,
-) -> tuple[np.ndarray, tuple[int, int], int]:
-    """直接从图像文件字节逐通道生成预览源图，返回预览数组、原图宽高与原始位深
+) -> tuple[np.ndarray, tuple[int, int], int, str]:
+    """直接从图像文件字节逐通道生成预览源图，返回预览数组、原图宽高、位深与格式
 
     支持 JPEG、PNG、WebP 和 HEIC/HEIF，包括 16 位 PNG 和 10/12 位 HEIF。
     返回方向校正后的原图尺寸，预览像素与依次调用 decode_image 和 prepare_preview_source 的结果一致。
@@ -118,7 +118,12 @@ def prepare_preview_from_bytes(
     height, width = pixels.shape[:2]
     target_width, target_height = _preview_size(width, height, max_width, max_height)
     if (target_width, target_height) == (width, height):
-        return decoded.to_float32_srgb(), (width, height), decoded.bit_depth
+        return (
+            decoded.to_float32_srgb(),
+            (width, height),
+            decoded.bit_depth,
+            decoded.source_format,
+        )
 
     target_size = (target_width, target_height)
     resized = np.empty((target_height, target_width, 3), dtype=np.float32)
@@ -168,4 +173,4 @@ def prepare_preview_from_bytes(
     # 先检查重采样结果的有限性，再将 LANCZOS 边缘过冲裁剪到标准范围
     validate_rgb_array(resized)
     np.clip(resized, 0.0, 1.0, out=resized)
-    return resized, (width, height), decoded.bit_depth
+    return resized, (width, height), decoded.bit_depth, decoded.source_format
