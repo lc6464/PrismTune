@@ -1,0 +1,94 @@
+# PrismTune 协作开发说明
+
+项目目标与分工见 [项目计划](PROJECT_PLAN.md)，开发环境见 [README](README.md)，已接入的 HTTP 和 WebSocket 接口见 [API 文档](API.md)。项目管理功能合入后移除交接章节，项目收尾时再移除本文。
+
+## 分支交接与旧历史恢复
+
+历史重写前，`origin/feat/project-management` 的末次提交为 `eac37de15fea46c7d72d8505e0fda07d49b0c695`。
+
+如需检查或恢复旧代码，在保有该提交的仓库中执行以下命令，另建本地分支供对照。
+
+```sh
+git branch recover/project-management-eac37de eac37de15fea46c7d72d8505e0fda07d49b0c695
+```
+
+本次 PR 合并后，双方从更新后的 `main` 新建开发分支。旧分支如有未合入的工作，先保留本地副本，再逐项迁移需要的修改，避免将整段旧历史合回。
+
+## 共同约定
+
+- A 维护参数模型、颜色管线、活动项目、编辑入口、通信基础、访问控制和 Agent。B 接入项目管理、自动保存和对应界面。改动共享入口前先对齐调用方式，小批次联调后再继续。
+- 使用单个 Uvicorn worker。事件循环内同步检查项目身份和版本、提交状态。耗时图像处理与文件操作通过 asyncio.to_thread 调度。
+- 复用现有 Pydantic 模型和普通类，不引入 `dataclass`。参数范围、步长、格式能力和容量限制由服务端提供。前端直接使用同版本服务端的定义，重点处理断线、请求失败和业务拒绝。
+- 前端沿用原生 ESM、语义化 HTML 和相对 URL。复用 SocketConnection、ProjectClient 及现有导入流程，独立面板维护自己的交互，main.js 负责接线。尚未接通的操作保持禁用。
+- WebSocket 承载命令和状态，HTTP 传输文件。沿用现有响应、业务失败与协议错误约定。接口随实现更新 API.md。
+- 类和函数的文档首行概括用途。区块注释先说明作用，保留关键数值、时序与资源约束。注释和文档首行末尾不加句号，多行文档的详细说明按完整句子换行。图像尺寸写作 `宽x高`，如 `6000x4000`，数组形状沿用 `(H, W, 3)`。
+- unittest 只覆盖关键行为和回归风险。前端用真实浏览器走通操作，检查控制台和窄屏布局。提交前检查差异，排除本地照片、项目库、令牌和临时报告。
+
+## 项目管理交接
+
+**当前边界**　应用已接入异步导入、内存编辑和 `project.list`。上传成功后直接激活内存项目，尚未接入命名确认、首次落盘、自动保存和从列表打开。导入流程以 [API 文档](API.md) 为准，目录结构以 [ProjectStorage](prismtune/project_storage.py) 为准。项目计划中的旧上传路径和目录示例待更新。
+
+| 共享入口 | B 负责 | A 负责 |
+| --- | --- | --- |
+| [socket.py](prismtune/socket.py) | 导入后的选择、项目管理命令、切换前刷新 | 编辑提交、写权限、Agent 命令 |
+| [app.py](prismtune/app.py) | 上传交接、组装自动保存、关闭刷新 | 应用公共入口与访问控制 |
+| [main.js](frontend/scripts/main.js) | 连接项目管理面板和保存状态 | 连接调色、Agent 和写权限状态 |
+
+修改同一方法前先同步。当前按本机地址限制写入，多个本机标签页仍可同时连接。项目管理复用现有权限检查和状态广播。跨越异步等待后，提交结果前再次核对目标项目，避免旧操作影响新项目。
+
+### 已有入口
+
+默认应用只导入到内存。项目库位于启动目录下的 `data/projects`，应用内复用 `server.storage`。每个项目目录用磁盘 UUID 命名，仅包含 `project.json` 和 `original.{ext}`。原图文件名取 `ProjectFile.source_filename`。项目名用于显示，去掉首尾空白后为 1～128 个可打印字符，按 casefold 判重。
+
+- 参照 `SocketServer.handle_project_list` 与 API.md 的 `project.list`。客户端通过 `connection.request("project.list")` 读取 projects、unavailable、limit 和 active_project_id。两组长度相加得到已用数量。列表 ID 用于磁盘操作，编辑、预览和导出使用 `project.get_state` 中的运行时 ID。
+- `library = await asyncio.to_thread(server.storage.list_projects)` 后用 `library.matching_source(digest)` 得到同源项目。摘要取自服务器收到的原图字节。列表只检查 JSON 和文件属性，打开、覆盖时还须读取和验证原图。
+- `rename_project(disk_id, name)` 返回新摘要。重命名活动项时在事件循环内更新同一项目的 `disk_project`。迟到的保存保留磁盘上的名称。调用 `delete_project(disk_id)` 前拦截活动项目。存储层遇到额外文件时拒绝删除。
+- `ProjectDurabilityError` 表示文件已经发布但目录同步失败。重新查询磁盘状态再决定如何提示用户，避免重复创建。其他发布前失败保留旧状态。
+
+### 调用示例
+
+以下两条路径择一执行。调用方先取得导入名额并完成切换前刷新，失败时保留原活动项目，在 `finally` 中释放名额。由 `activate_project` 统一切换、调度缺失的建议并广播状态。
+
+```python
+# 用户确认名称后创建，成功发布后才绑定磁盘身份
+project = await asyncio.to_thread(ImageProject, data)
+initial = project.create_file(name)
+project.disk_project = await asyncio.to_thread(
+    server.storage.create_project, initial, project.source_bytes
+)
+await server.activate_project(project)
+```
+
+```python
+# 打开已有项目时复用建议及生成信息，仍按原图重新分析和生成首帧
+saved, data = await asyncio.to_thread(server.storage.load_project, disk_id)
+project = await asyncio.to_thread(ImageProject.from_file, saved, data)
+await server.activate_project(project)
+```
+
+在 `create_app()` 内组装同一个 ProjectStorage 和同步回调，传给 `SocketServer(storage=storage, schedule_autosave=schedule_autosave)`。回调签名是 `schedule_autosave(file: ProjectFile) -> None`。只登记传入的不可变快照，实际刷新时执行 `await asyncio.to_thread(storage.save_project, file)`。手动保存可用 `project.capture_file()`。尚未绑定磁盘身份的预览项目不会触发保存。
+
+启动时 lifespan 在工作线程建立内存摘要索引。列表、同源匹配、重名与容量检查复用索引。创建、保存、改名与删除统一使用同一个存储实例，磁盘发布后同步索引。保存前只读取目标 JSON，核对文件完整性与项目绑定。外部修改项目库后重启服务。
+
+覆盖时从已核验的原图创建全新 ImageProject，赋予目标的 `saved.summary`，用 `capture_file()` 取得新状态，调用 `save_project` 后再激活。按原图重新计算建议时统一使用 `ImageProject.set_suggestions`。手动调色扩展后仍保存完整快照，建议字段可能少于手动参数。
+
+### 接入顺序
+
+1. 先走通命名、创建、自动保存、重启后从列表打开。再接重复上传选择、重命名和删除。项目包排在完整编辑流程之后。
+2. 复用 `import.prepare` 和 `POST /api/imports/{import_id}`。在 `SocketServer.process_import` 构造 `ImageProject` 前，按服务端收到的原图字节计算 SHA-256 并查重。用浏览器文件名去掉最后一个扩展名预填项目名。所有新图确认命名后才解码、生成首帧、创建磁盘项目并激活。
+   等待选择期间沿用 `ImageImport` 和原申请标识，仅暂存上传字节和匹配信息。将名额释放延后至选择处理结束，取消、等待超时或等待期间断线也要释放。建议等待时限为 120 秒，与上传开始时限分开。
+3. 同源列表顶部可改名新建，下方每个项目均可恢复或覆盖。覆盖二次确认后才发送命令，返回保留输入。核对原图摘要，复用原图、磁盘 UUID、名称与创建时间，重建中性参数、基线和建议。
+4. 打开和导入共用名额，读取原图前检查导出互斥。恢复当前项目时保留现状。活动项目禁删。上传预申请和实际创建时均检查容量，达到容量时禁止上传，仍可打开、编辑、删除和导出。
+
+### 保存时序
+
+- 服务正常关闭时复用 `prismtune/app.py` 中 `create_app()` 定义的 `lifespan`。接入自动保存后，将 `yield` 放入 `try`，在 `finally` 中等待同一自动保存实例完成最终刷新。先停止接收新快照并撤销防抖定时器，等待正在进行的写入，再保存剩余的最新快照。刷新失败时记录项目标识和异常。
+- 编辑和建议更新都会触发保存。建议可能在同一 revision 下更新，防抖保留最后一份快照。预览生成、缩放和查看原图无需保存。
+- 约 750 ms 防抖，同一项目串行写入。写入过程中有更新时再写最后一份。手动保存、Ctrl+S、切换项目和服务正常关闭时刷新。浏览器断开后继续保存。
+- 切换前暂停旧项目的编辑与建议提交，排空写入。覆盖当前项还要撤销旧防抖，防止旧写入覆盖新状态。失败时恢复待保存状态并允许重试。
+
+### 联调验收
+
+1. 首批先用真实照片确认命名并编辑，撤销一步，等待建议完成后正常关闭服务。重启后从列表免上传打开并重做。核对磁盘 UUID 保持不变、运行时 ID 已更新、历史游标和建议生成时间正确、原图字节未变。
+2. 在防抖期间切换项目，模拟写入失败并重试。验证失败后仍可继续编辑原项目，重试保存的是最新快照。覆盖当前项目后等待旧任务结束，确认旧历史不会重新出现。
+3. 调色接入后，修改颜色再应用全部建议。仅应用有值的建议，保留手动颜色参数和有效的零值。保存重开后核对预览、历史与导出结果。
