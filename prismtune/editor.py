@@ -1,8 +1,8 @@
 """项目参数状态与同步提交逻辑"""
 
-from typing import Self
+from uuid import uuid4
 
-from .history import ParameterHistory
+from .history import HistoryEntry, ParameterHistory
 from .models.parameters import ImageParameters, SuggestedParameters
 from .models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from .models.snapshot import ParameterSnapshot
@@ -22,21 +22,31 @@ class RevisionConflictError(ValueError):
 class ParameterEditor:
     """统一提交图像参数变更并维护操作历史与版本的编辑器"""
 
-    def __init__(self, history_limit: int = 100) -> None:
+    def __init__(
+        self, history_limit: int = 100, *, snapshot: ParameterSnapshot | None = None
+    ) -> None:
+        """创建参数编辑器或从快照恢复编辑状态
+
+        history_limit 只用于新建项目。恢复时沿用快照中的版本、建议、历史容量、游标与重做分支。
+        恢复前核对基线和各条记录的标识唯一性，以及当前参数与游标对应的记录是否一致。
+        """
+        if snapshot is not None:
+            # model_copy 可绕过字段校验，恢复外部快照时重新检查嵌套值
+            snapshot = ParameterSnapshot.model_validate(snapshot.model_dump())
+            snapshot.validate_history_consistency()
+            self._snapshot = snapshot
+            return
+
+        # 只有新建项目和追加记录时才分配历史标识
+        baseline = HistoryEntry(id=uuid4(), parameters=ImageParameters())
         self._snapshot = ParameterSnapshot(
-            history=ParameterHistory(limit=history_limit)
+            revision=0,
+            current_parameters=baseline.parameters,
+            suggested_parameters=None,
+            history=ParameterHistory(
+                baseline=baseline, entries=(), cursor=0, limit=history_limit
+            ),
         )
-
-    @classmethod
-    def from_snapshot(cls, snapshot: ParameterSnapshot) -> Self:
-        """从参数快照恢复编辑器，保留版本、历史位置与重做分支"""
-        # 重新校验嵌套字段，覆盖 model_copy 更新时跳过校验的参数
-        snapshot = ParameterSnapshot.model_validate(snapshot.model_dump())
-        snapshot.validate_history_consistency()
-
-        editor = cls()
-        editor._snapshot = snapshot
-        return editor
 
     @property
     def snapshot(self) -> ParameterSnapshot:

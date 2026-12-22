@@ -37,7 +37,6 @@ class ProjectStorageTests(unittest.TestCase):
             self.project.snapshot,
             project_id=self.disk_id,
             source_path="source/original.png",
-            source_format="PNG",
             updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         )
         self.changed = self.initial.model_copy(
@@ -71,7 +70,6 @@ class ProjectStorageTests(unittest.TestCase):
             self.project.snapshot,
             project_id=self.disk_id,
             source_path=self.initial.source_path,
-            source_format=self.initial.source_format,
             suggestion_metadata=metadata,
         )
         storage.save_project(self.root, updated)
@@ -82,9 +80,7 @@ class ProjectStorageTests(unittest.TestCase):
         self.assertTrue(os.path.samestat(original_stat, self.original.stat()))
         self.assertEqual(original_stat.st_mtime_ns, self.original.stat().st_mtime_ns)
 
-        reopened = ImageProject(
-            source, parameter_snapshot=saved.to_parameter_snapshot()
-        )
+        reopened = ImageProject(source, parameter_snapshot=saved.parameters)
         self.assertNotEqual(reopened.project_id, self.project.project_id)
         self.assertEqual(reopened.editor.snapshot, editor.snapshot)
         self.assertEqual(
@@ -95,7 +91,10 @@ class ProjectStorageTests(unittest.TestCase):
 
     def test_creation_requires_canonical_path_and_matching_source(self) -> None:
         for kind, extension in (
-            ("JPEG", "jpg"), ("PNG", "png"), ("WEBP", "webp"), ("HEIF", "heif")
+            ("JPEG", "jpg"),
+            ("PNG", "png"),
+            ("WEBP", "webp"),
+            ("HEIF", "heif"),
         ):
             with self.subTest(kind=kind):
                 self.assertEqual(
@@ -193,9 +192,7 @@ class ProjectStorageTests(unittest.TestCase):
                     storage.save_project(root, broken)
                 self.assertEqual(state.read_bytes(), before)
                 saved, source = storage.load_project(root, self.disk_id)
-                reopened = ImageProject(
-                    source, parameter_snapshot=saved.to_parameter_snapshot()
-                )
+                reopened = ImageProject(source, parameter_snapshot=saved.parameters)
                 self.assertEqual(reopened.editor.snapshot, initial_snapshot)
 
     def test_load_and_update_reject_invalid_existing_project(self) -> None:
@@ -277,9 +274,11 @@ class ProjectStorageTests(unittest.TestCase):
                     except NotImplementedError:
                         self.skipTest("当前平台不支持硬链接")
                     except OSError as error:
-                        if errno.errorcode.get(error.errno) in (
-                            "ENOSYS", "ENOTSUP", "EOPNOTSUPP"
-                        ) or getattr(error, "winerror", None) == 50:
+                        if (
+                            errno.errorcode.get(error.errno)
+                            in ("ENOSYS", "ENOTSUP", "EOPNOTSUPP")
+                            or getattr(error, "winerror", None) == 50
+                        ):
                             self.skipTest(f"当前文件系统不支持硬链接：{error}")
                         raise
                     self.assertTrue(alias.samefile(directory / resource))
@@ -368,9 +367,7 @@ class ProjectStorageTests(unittest.TestCase):
             storage.save_project(self.root, excessive)
         saved, source = storage.load_project(self.root, self.disk_id)
         self.assertEqual(saved, allowed)
-        reopened = ImageProject(
-            source, parameter_snapshot=saved.to_parameter_snapshot()
-        )
+        reopened = ImageProject(source, parameter_snapshot=saved.parameters)
         self.assertEqual(reopened.editor.snapshot.history.limit, 1000)
         self.state.write_bytes(excessive.model_dump_json().encode())
         with self.assertRaises(ValueError):

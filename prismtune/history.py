@@ -13,22 +13,25 @@ class HistoryEntry(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
-    id: UUID = Field(default_factory=uuid4)
-    parameters: ImageParameters = Field(default_factory=ImageParameters)
+    # 历史跳转按标识定位，即使多条记录的参数完全相同，恢复时也须保留各自的标识
+    id: UUID
+    parameters: ImageParameters
 
 
 class ParameterHistory(BaseModel):
     """不可变的有限参数历史，包含可恢复基线、操作记录与当前位置
 
+    cursor 表示已应用的记录数，0 对应基线，entries[cursor:] 为可重做的记录。
+    limit 只计算操作记录，超出容量时将最后一条被淘汰的记录保留为新基线。
     历史操作返回目标状态的快照，无变化时返回自身。
     """
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
-    baseline: HistoryEntry = Field(default_factory=HistoryEntry)
-    entries: tuple[HistoryEntry, ...] = ()
-    cursor: int = Field(default=0, ge=0)
-    limit: int = Field(default=100, ge=1)
+    baseline: HistoryEntry
+    entries: tuple[HistoryEntry, ...]
+    cursor: int = Field(ge=0)
+    limit: int = Field(ge=1)
 
     @model_validator(mode="after")
     def validate_bounds(self) -> Self:
@@ -58,7 +61,8 @@ class ParameterHistory(BaseModel):
         """包含本次参数修改的历史快照，截断重做分支并保留容量内的操作"""
         if parameters == self.current.parameters:
             return self
-        entries = self.entries[: self.cursor] + (HistoryEntry(parameters=parameters),)
+        entry = HistoryEntry(id=uuid4(), parameters=parameters)
+        entries = self.entries[: self.cursor] + (entry,)
         overflow = max(0, len(entries) - self.limit)
         baseline = entries[overflow - 1] if overflow else self.baseline
         entries = entries[overflow:]

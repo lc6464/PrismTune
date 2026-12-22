@@ -50,11 +50,7 @@ class ImageProject:
         初始化时同步生成只读预览源图和原图预览，恢复非中性参数时另行渲染当前结果。
         """
         # 解码前先恢复编辑状态，每次打开都分配独立的运行时项目标识
-        self.editor = (
-            ParameterEditor.from_snapshot(parameter_snapshot)
-            if parameter_snapshot is not None
-            else ParameterEditor()
-        )
+        self.editor = ParameterEditor(snapshot=parameter_snapshot)
         self._project_id = uuid4()
         self.suggestion_status: SuggestionStatus = "idle"
 
@@ -115,7 +111,10 @@ class ImageProject:
         )
 
         # 取组合安全回退后的最终值，仅用初始降噪诊断判断该项是否可用
-        values = result.parameters.model_dump()
+        # 手动调节项可以多于算法提供的建议项
+        values = result.parameters.model_dump(
+            include=set(SuggestedParameters.model_fields)
+        )
         if not result.initial_denoising.is_available:
             values["denoising"] = None
         return SuggestedParameters.model_validate(values)

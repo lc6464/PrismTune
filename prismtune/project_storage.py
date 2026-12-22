@@ -64,8 +64,8 @@ def _serialize(project: ProjectFile) -> tuple[ProjectFile, bytes]:
         raise TypeError("项目文件必须是 ProjectFile 实例")
     checked = ProjectFile.model_validate(project)
     _check_history_limit(checked)
-    # 文件字段合法仍可能无法恢复，发布前按编辑器的历史约束检查。
-    checked.to_parameter_snapshot().validate_history_consistency()
+    # 文件字段合法仍可能在恢复时失败，发布前按编辑器的规则核对历史标识和游标对应的参数
+    checked.parameters.validate_history_consistency()
     data = checked.model_dump_json().encode("utf-8")
     if len(data) > _MAX_PROJECT_JSON_BYTES:
         raise ValueError("项目 JSON 文件超过大小限制")

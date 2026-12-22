@@ -41,6 +41,24 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             Image.new("RGB", (1600, 80), "white").save(buffer, "PNG")
             cls.data = buffer.getvalue()
 
+    def test_suggestions_only_include_supported_parameters(self) -> None:
+        """手动参数扩展后，建议仍只包含算法支持的字段"""
+
+        class ManualParameters(ImageParameters):
+            manual_only: float = 1.0
+
+        project = ImageProject(self.data)
+        with patch.object(project_module, "suggest_parameters") as suggest:
+            suggest.return_value.parameters = ManualParameters(
+                exposure=0.5, manual_only=1.2
+            )
+            suggest.return_value.initial_denoising.is_available = False
+            suggestions = project.compute_suggestions()
+
+        self.assertEqual(suggestions.exposure, 0.5)
+        self.assertIsNone(suggestions.denoising)
+        self.assertNotIn("manual_only", suggestions.model_dump())
+
     def test_source_and_preview_have_distinct_resolutions(self) -> None:
         project = ImageProject(self.data)
         state = project.snapshot

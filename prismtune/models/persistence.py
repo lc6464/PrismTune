@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from functools import cache
-from typing import Annotated, Literal, Self
+from typing import Annotated, Self
 from uuid import UUID
 
 from pydantic import (
@@ -11,46 +11,42 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
-    Field,
     TypeAdapter,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
 )
 
 from ..image.metrics import ImageMetrics
-from .parameters import (
-    Contrast,
-    Exposure,
-    Gamma,
-    ImageParameters,
-    Strength,
-    SuggestedParameters,
-)
-from .project import ProjectSnapshot, SourceImageInfo
+from .parameters import ImageParameters
+from .project import ProjectSnapshot, SourceFormat, SourceImageInfo
 from .snapshot import ParameterSnapshot
 
 # 共享模型的必填字段或语义变化时，须核对固定文件样本并决定是否升级格式
 PROJECT_FILE_SCHEMA_VERSION = 1
 
-_SourceFormat = Literal["JPEG", "PNG", "WEBP", "HEIF"]
-
-
 _AWARE_DATETIME = TypeAdapter(AwareDatetime)
 
 
 def _parse_file_datetime(value: object, info: ValidationInfo) -> object:
-    """仅在 JSON 入口解析日期文本，避免数字字符串被解释为 Unix 时间戳"""
+    """解析项目文件中的时间字段
+
+    JSON 使用以 T 或 t 分隔日期和时间的 ISO 8601 文本，时区由 Z 或明确的偏移量指定。
+    小数秒超过六位时截断至微秒。Python 调用方直接传入带时区的 datetime。
+    """
     if info.mode == "json":
+        # 日期解析器也会将纯数字字符串解释为 Unix 时间戳，先检查日期和时间的分隔符
         if not isinstance(value, str) or ("T" not in value and "t" not in value):
             raise ValueError("项目时间须为带时区的 ISO 8601 日期时间文本")
-        # 前置校验后字符串会按严格 Python 输入处理，须先解析成带时区的 datetime。
+        # 前置校验返回的值会按严格 Python 类型检查，先将 JSON 文本解析为 datetime
         return _AWARE_DATETIME.validate_python(value)
     return value
 
 
 def _to_utc(value: datetime) -> datetime:
-    """先换算到 UTC，避免序列化丢失时区偏移中的秒数"""
+    """将带时区的时间换算为同一时刻的 UTC 时间"""
+    # 直接序列化可能丢失时区偏移中的秒数，先换算到 UTC 再以 Z 结尾写出
     try:
         return value.astimezone(timezone.utc)
     except OverflowError as error:
@@ -63,13 +59,14 @@ _UtcDatetime = Annotated[
 
 
 class _FileModel(BaseModel):
-    """仅文件模型逐层重验实例，运行时快照仍可共享已有对象"""
+    """项目文件及其专用字段的严格校验配置"""
 
     model_config = ConfigDict(
         strict=True,
         extra="forbid",
         frozen=True,
         allow_inf_nan=False,
+        # 文件模型在写入前重验已有实例，日常编辑仍可共享不可变的运行时快照
         revalidate_instances="always",
     )
 
@@ -84,80 +81,40 @@ class SuggestionMetadata(_FileModel):
     @field_validator("algorithm_version")
     @classmethod
     def _validate_version(cls, value: str) -> str:
+        """校验建议算法的版本标识"""
         if not value.strip() or not value.isprintable():
             raise ValueError("建议算法版本须为非空可打印文本")
         return value
 
 
-def _explicit_input(value: object) -> object:
-    """共享模型只导出显式字段，文件实例交给原生重验"""
-    if isinstance(value, BaseModel) and not isinstance(value, _FileModel):
-        return value.model_dump(exclude_unset=True, serialize_as_any=True)
-    return value
+def _require_parameters(value: ImageParameters, *path: str | int) -> None:
+    """检查文件中显式保存的调节值，定位缺少的参数"""
+    # 算法可用中性值补全局部调节，读取文件时必须区分缺失字段和显式中性值
+    missing = ImageParameters.model_fields.keys() - value.model_fields_set
+    if not missing:
+        return
+    raise ValidationError.from_exception_data(
+        "ImageParameters",
+        [{"type": "missing", "loc": (*path, name), "input": value} for name in missing],
+    )
 
 
-class _FileParameters(_FileModel):
-    """文件中的完整调节值，取值范围沿用编辑器定义"""
+class ParameterBounds(_FileModel):
+    """项目保存时的参数上下限"""
 
-    exposure: Exposure
-    gamma: Gamma
-    contrast: Contrast
-    denoising: Strength
-    sharpening: Strength
+    minimum: ImageParameters
+    maximum: ImageParameters
 
-
-_StoredParameters = Annotated[_FileParameters, BeforeValidator(_explicit_input)]
-
-
-class _FileHistoryEntry(_FileModel):
-    """历史项缺少标识时不得重新生成"""
-
-    id: UUID
-    parameters: _StoredParameters
-
-
-_StoredEntry = Annotated[_FileHistoryEntry, BeforeValidator(_explicit_input)]
-
-
-class _FileHistory(_FileModel):
-    """文件中包含重做分支的完整历史"""
-
-    baseline: _StoredEntry
-    entries: tuple[_StoredEntry, ...]
-    cursor: int = Field(ge=0)
-    limit: int = Field(ge=1)
-
-    @field_validator("entries", mode="before")
+    @field_validator("minimum", "maximum")
     @classmethod
-    def _json_entries(cls, value: object, info: ValidationInfo) -> object:
-        # 快照前置转换会将 JSON 数组展开为列表，严格模式下仅接受来自 JSON 的列表。
-        if info.mode == "json" and isinstance(value, list):
-            return tuple(value)
+    def _validate_parameters(
+        cls, value: ImageParameters, info: ValidationInfo
+    ) -> ImageParameters:
+        """核对上下限中各项参数的完整取值"""
+        if info.mode == "python":
+            value = ImageParameters.model_validate(value.model_dump(exclude_unset=True))
+        _require_parameters(value)
         return value
-
-    @model_validator(mode="after")
-    def _validate_bounds(self) -> Self:
-        if not self.cursor <= len(self.entries) <= self.limit:
-            raise ValueError("历史游标超出记录范围或记录数量超过容量")
-        return self
-
-
-class _FileParameterSnapshot(_FileModel):
-    """项目文件必须明确记录版本、建议状态和历史"""
-
-    revision: int = Field(ge=0)
-    current_parameters: _StoredParameters
-    suggested_parameters: Annotated[
-        SuggestedParameters | None, BeforeValidator(_explicit_input)
-    ]
-    history: Annotated[_FileHistory, BeforeValidator(_explicit_input)]
-
-
-class _ParameterBounds(_FileModel):
-    """项目文件中的调节范围，上下限各自包含全部参数"""
-
-    minimum: _StoredParameters
-    maximum: _StoredParameters
 
     @classmethod
     @cache
@@ -173,37 +130,34 @@ class _ParameterBounds(_FileModel):
 
 
 class ProjectFile(_FileModel):
-    """持久化项目文件 project.json 的数据模型
+    """记录原图信息、编辑状态与建议生成信息的 project.json 文件模型
 
-    project_id 为磁盘项目的稳定标识，与 ImageProject.project_id 的单次打开运行时标识相互独立。
-    每个字段都必须显式写出。尚无建议时，建议参数与生成信息均为 null。
-    中性值和范围用于核对文件的编辑语义，不能覆盖运行时的参数定义。
+    每个字段都须显式保存。尚无建议时，parameters.suggested_parameters 和 suggestion_metadata 均为 null。
+    中性值和上下限用于核对文件与当前编辑器的参数定义是否一致。
     原图指标记录保存时的分析结果，打开项目时由 ImageProject 重新计算。
-    旧格式的转换须显式完成，当前格式不为缺失的指标或编辑状态补值。
-    updated_at 与 suggestion_metadata.generated_at 均表示绝对时刻。
-    JSON 只接受以 T 或 t 分隔日期和时间、带 Z 或明确偏移量的 ISO 8601 文本，
-    拒绝数字及数字字符串时间戳。小数秒超过六位时截断至微秒。
-    Python 输入须为带时区的 datetime。统一转换为 UTC，写出时以 Z 结尾。
-    反序列化仅校验文件格式与字段契约。恢复时将 to_parameter_snapshot() 的结果交给
-    ParameterEditor.from_snapshot，由其校验历史标识唯一性与当前参数一致性。
+
+    解析文件时校验字段及其关联约束。写入磁盘和恢复编辑器时还须核对历史标识唯一性及当前参数与游标的一致性。
+    恢复时可将 parameters 直接传给 ImageProject 的 parameter_snapshot 参数。
     """
 
     schema_version: int
+    # 磁盘项目标识跨会话保持稳定，ImageProject.project_id 则在每次打开时重新分配
     project_id: UUID
     source_path: str
-    source_format: _SourceFormat
-    source_image: Annotated[SourceImageInfo, BeforeValidator(_explicit_input)]
+    source_format: SourceFormat
+    source_image: SourceImageInfo
     original_metrics: ImageMetrics
-    neutral_parameters: _StoredParameters
-    parameter_bounds: _ParameterBounds
-    parameters: Annotated[_FileParameterSnapshot, BeforeValidator(_explicit_input)]
+    neutral_parameters: ImageParameters
+    parameter_bounds: ParameterBounds
+    parameters: ParameterSnapshot
+    # 生成时间随建议保留，updated_at 随项目保存更新，两者均表示绝对时刻
     suggestion_metadata: SuggestionMetadata | None
     updated_at: _UtcDatetime
 
     @field_validator("schema_version")
     @classmethod
     def _validate_schema_version(cls, value: int) -> int:
-        """拒绝不受支持的项目文件格式版本"""
+        """核对项目文件格式版本"""
         # 使用 int 字段配合显式值校验，避免 Literal[1] 在严格模式下接受 True 或 1.0
         if value != PROJECT_FILE_SCHEMA_VERSION:
             raise ValueError(
@@ -233,29 +187,68 @@ class ProjectFile(_FileModel):
             raise ValueError("原始图像路径不能包含空路径段或上级目录引用")
         return value
 
-    @field_validator("original_metrics")
+    @field_validator("source_image", "original_metrics", "neutral_parameters")
     @classmethod
-    def _validate_metrics(
-        cls, value: ImageMetrics, info: ValidationInfo
-    ) -> ImageMetrics:
-        # Python 字典中也可能混有未校验的子指标实例。
+    def _validate_snapshot_fields(
+        cls, value: BaseModel, info: ValidationInfo
+    ) -> BaseModel:
+        """复核 Python 输入中可能由 model_copy 构造的嵌套实例"""
+        # JSON 已逐层校验，Python 传入的实例及其子类可能跳过字段约束
         if info.mode == "json":
             return value
-        return ImageMetrics.model_validate(_explicit_input(value))
+        # 按文件声明的类型复核子类实例，保留显式传入的额外字段以供校验
+        model = cls.model_fields[info.field_name].annotation
+        fields = value.model_dump(exclude_unset=True, serialize_as_any=True)
+        return model.model_validate(fields)
+
+    @field_validator("parameters")
+    @classmethod
+    def _validate_parameters(
+        cls, value: ParameterSnapshot, info: ValidationInfo
+    ) -> ParameterSnapshot:
+        """核对当前参数、基线和全部历史记录的完整性"""
+        if info.mode == "python":
+            # from_project_snapshot 通过 context 标记活动项目的保存入口
+            # 仅在此处展开手动参数的中性默认值，旧文件缺失的字段须显式迁移
+            saving = isinstance(info.context, ProjectSnapshot)
+            fields = value.model_dump(
+                exclude_unset=not saving,
+                serialize_as_any=True,
+                exclude={"suggested_parameters"},
+            )
+            # 建议必须完整提供，避免从手动参数的默认值补出算法建议
+            suggestions = value.suggested_parameters
+            if isinstance(suggestions, BaseModel):
+                suggestions = suggestions.model_dump(exclude_unset=True)
+            fields["suggested_parameters"] = suggestions
+            value = ParameterSnapshot.model_validate(fields)
+
+        # 游标之后的记录仍可重做，基线也可能是容量淘汰后保留的非中性参数
+        history = value.history
+        _require_parameters(value.current_parameters, "current_parameters")
+        _require_parameters(
+            history.baseline.parameters, "history", "baseline", "parameters"
+        )
+        for index, entry in enumerate(history.entries):
+            _require_parameters(
+                entry.parameters, "history", "entries", index, "parameters"
+            )
+        return value
 
     @field_validator("neutral_parameters")
     @classmethod
-    def _validate_neutral(cls, value: _FileParameters) -> _FileParameters:
+    def _validate_neutral(cls, value: ImageParameters) -> ImageParameters:
         """核对文件声明的中性值"""
-        if value.model_dump() != ImageParameters().model_dump():
+        _require_parameters(value)
+        if value != ImageParameters():
             raise ValueError("项目文件的中性值与当前参数定义不一致")
         return value
 
     @field_validator("parameter_bounds")
     @classmethod
-    def _validate_bounds(cls, value: _ParameterBounds) -> _ParameterBounds:
+    def _validate_bounds(cls, value: ParameterBounds) -> ParameterBounds:
         """核对文件声明的参数范围"""
-        if value != _ParameterBounds.current():
+        if value != ParameterBounds.current():
             raise ValueError("项目文件的参数范围与当前参数定义不一致")
         return value
 
@@ -276,50 +269,32 @@ class ProjectFile(_FileModel):
         *,
         project_id: UUID,
         source_path: str,
-        source_format: _SourceFormat,
         suggestion_metadata: SuggestionMetadata | None = None,
         updated_at: datetime | None = None,
     ) -> Self:
-        """从活动项目快照构造持久化文件模型，并重新校验全部嵌套字段
+        """从活动项目快照构造项目文件模型
 
-        project_id 须由调用方传入磁盘项目的稳定标识，不直接沿用 snapshot.project_id。
-        source_format 使用导入时识别的格式，HEIC 统一记为 HEIF，不从路径推断。
-        已有建议时须传入生成时记录的 suggestion_metadata，后续编辑沿用原记录。
-        updated_at 省略时使用当前 UTC 时间，传入的有时区时间统一转换为 UTC。
+        调用方传入磁盘项目的稳定 project_id。原图格式取自解码结果，HEIC 统一记为 HEIF。
+        已有建议时须传入对应的 suggestion_metadata，后续编辑沿用原记录，直至重新生成建议。
+        updated_at 省略时使用当前 UTC 时间，传入带时区的时间时统一换算为 UTC。
         """
         if not isinstance(snapshot, ProjectSnapshot):
             raise TypeError("snapshot 必须是 ProjectSnapshot 实例")
-        timestamp = datetime.now(timezone.utc) if updated_at is None else updated_at
 
-        # 仅从活动项目保存时展开运行时默认值。直接读取文件不允许补齐缺失字段。
-        parameters = snapshot.parameters
-        if isinstance(parameters, ParameterSnapshot):
-            # 建议没有默认值，保留原始输入以免误传手动参数时补出降噪等建议。
-            fields = parameters.model_dump(
-                exclude={"suggested_parameters"}, serialize_as_any=True
-            )
-            fields["suggested_parameters"] = parameters.suggested_parameters
-        else:
-            fields = parameters
-
+        timestamp = updated_at if updated_at is not None else datetime.now(timezone.utc)
         return cls.model_validate(
             {
                 "schema_version": PROJECT_FILE_SCHEMA_VERSION,
                 "project_id": project_id,
                 "source_path": source_path,
-                "source_format": source_format,
+                "source_format": snapshot.source_format,
                 "source_image": snapshot.source_image,
                 "original_metrics": snapshot.original_metrics,
                 "neutral_parameters": ImageParameters().model_dump(),
-                "parameter_bounds": _ParameterBounds.current(),
-                "parameters": fields,
+                "parameter_bounds": ParameterBounds.current(),
+                "parameters": snapshot.parameters,
                 "suggestion_metadata": suggestion_metadata,
                 "updated_at": timestamp,
-            }
+            },
+            context=snapshot,
         )
-
-    def to_parameter_snapshot(self) -> ParameterSnapshot:
-        """转换为编辑器可恢复的运行时参数快照"""
-        # 先拒绝未经校验的副本中缺失的字段，避免运行时默认值重建历史身份。
-        parameters = _FileParameterSnapshot.model_validate(self.parameters)
-        return ParameterSnapshot.model_validate(parameters.model_dump())

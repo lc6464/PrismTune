@@ -73,7 +73,6 @@ class ProjectRoundTripTests(unittest.TestCase):
             state,
             project_id=self.disk_id,
             source_path=_SOURCE_PATH,
-            source_format="PNG",
             suggestion_metadata=metadata,
             updated_at=updated_at,
         )
@@ -120,10 +119,11 @@ class ProjectRoundTripTests(unittest.TestCase):
             with self.subTest(source_format=source_format):
                 path = "Source/照片🌈_AbC.BIN"
                 saved = ProjectFile.from_project_snapshot(
-                    self.without_suggestions,
+                    self.without_suggestions.model_copy(
+                        update={"source_format": source_format}
+                    ),
                     project_id=self.disk_id,
                     source_path=path,
-                    source_format=source_format,
                 )
                 payload = saved.model_dump_json()
                 encoded = json.loads(payload)
@@ -160,7 +160,7 @@ class ProjectRoundTripTests(unittest.TestCase):
         payload["original_metrics"]["contrast"]["luma_std"] = 0.125
         previous = ProjectFile.model_validate_json(json.dumps(payload))
         restored = ImageProject(
-            self.source_bytes, parameter_snapshot=previous.to_parameter_snapshot()
+            self.source_bytes, parameter_snapshot=previous.parameters
         )
         state = restored.snapshot
         self.assertNotEqual(state.project_id, project.project_id)
@@ -175,14 +175,13 @@ class ProjectRoundTripTests(unittest.TestCase):
             restored.snapshot,
             project_id=previous.project_id,
             source_path=previous.source_path,
-            source_format=previous.source_format,
             suggestion_metadata=previous.suggestion_metadata,
             updated_at=later,
         )
         result = ProjectFile.model_validate_json(next_file.model_dump_json())
         self.assertEqual(result.project_id, self.disk_id)
         self.assertEqual(result.original_metrics, state.original_metrics)
-        self.assertEqual(result.to_parameter_snapshot(), changed)
+        self.assertEqual(result.parameters, changed)
         self.assertEqual(result.updated_at, later)
         self.assertEqual(result.suggestion_metadata, self.metadata)
         generated = result.suggestion_metadata.generated_at
@@ -227,8 +226,8 @@ class ProjectRoundTripTests(unittest.TestCase):
                 self.assertIs(type(encoded["denoising"]), type(expected.denoising))
                 restored = ProjectFile.model_validate_json(raw)
                 self.assertEqual(restored.suggestion_metadata, metadata)
-                snapshot = restored.to_parameter_snapshot()
-                current = ParameterEditor.from_snapshot(snapshot).snapshot
+                snapshot = restored.parameters
+                current = ParameterEditor(snapshot=snapshot).snapshot
                 self.assertEqual(current.suggested_parameters, expected)
                 self.assertEqual(current.current_parameters, before.current_parameters)
                 self.assertEqual(current.history, before.history)
@@ -249,7 +248,7 @@ class ProjectRoundTripTests(unittest.TestCase):
         self.assertFalse(changed.history.can_redo)
         self.assertEqual(captured.model_dump_json(), before)
         self.assertEqual(saved.model_dump_json(), raw)
-        editor = ParameterEditor.from_snapshot(saved.to_parameter_snapshot())
+        editor = ParameterEditor(snapshot=saved.parameters)
         redone = editor.redo(_revision(editor))
         self.assertEqual(redone.current_parameters.contrast, -0.2)
 
@@ -292,10 +291,10 @@ class ProjectRoundTripTests(unittest.TestCase):
         self.assertEqual(history["entries"][-1]["parameters"]["contrast"], -0.2)
 
         restored = ProjectFile.model_validate_json(raw)
-        snapshot = restored.to_parameter_snapshot()
+        snapshot = restored.parameters
         self.assertIsInstance(snapshot, ParameterSnapshot)
         self.assertEqual(snapshot, current)
-        recovered = ParameterEditor.from_snapshot(snapshot)
+        recovered = ParameterEditor(snapshot=snapshot)
         redone = recovered.redo(_revision(recovered))
         self.assertEqual(redone.current_parameters, latest.current_parameters)
 
@@ -312,7 +311,7 @@ class ProjectRoundTripTests(unittest.TestCase):
         self.assertEqual(parameters["history"]["entries"], [])
         self.assertEqual(parameters["history"]["cursor"], 0)
         restored = ProjectFile.model_validate_json(text)
-        recovered = ParameterEditor.from_snapshot(restored.to_parameter_snapshot())
+        recovered = ParameterEditor(snapshot=restored.parameters)
         self.assertEqual(recovered.snapshot, neutral)
 
     def test_evicted_history_keeps_non_neutral_baseline(self) -> None:
@@ -331,7 +330,7 @@ class ProjectRoundTripTests(unittest.TestCase):
         self.assertEqual((history["cursor"], history["limit"]), (1, 2))
 
         restored = ProjectFile.model_validate_json(text)
-        self.assertEqual(restored.to_parameter_snapshot(), editor.snapshot)
+        self.assertEqual(restored.parameters, editor.snapshot)
 
     def test_identical_parameters_keep_distinct_history_ids(self) -> None:
         editor = ParameterEditor()
@@ -354,7 +353,6 @@ class ProjectRoundTripTests(unittest.TestCase):
             self.without_suggestions,
             project_id=self.disk_id,
             source_path=_SOURCE_PATH,
-            source_format="PNG",
         )
         after = datetime.now(timezone.utc)
         self.assertLessEqual(before, project_file.updated_at)
@@ -379,7 +377,6 @@ class ProjectRoundTripTests(unittest.TestCase):
                 self.snapshot.model_dump(),  # type: ignore[arg-type]
                 project_id=self.disk_id,
                 source_path=_SOURCE_PATH,
-                source_format="PNG",
             )
 
         # 每个来源分别验证非模型输入、错置的模型和深层损坏的值
@@ -508,7 +505,7 @@ class ProjectFileJsonTests(unittest.TestCase):
         saved = ProjectFile.model_validate_json(self.valid_json)
         # 重复读取同一文件时不得重新生成历史标识
         self.assertEqual(ProjectFile.model_validate_json(self.valid_json), saved)
-        editor = ParameterEditor.from_snapshot(saved.to_parameter_snapshot())
+        editor = ParameterEditor(snapshot=saved.parameters)
         self.assertEqual(editor.snapshot.revision, 4)
         self.assertEqual(editor.snapshot.history.cursor, 2)
         self.assertEqual(editor.snapshot.suggested_parameters.denoising, 0.05)
@@ -731,16 +728,14 @@ class ProjectFileJsonTests(unittest.TestCase):
         entries = payload["parameters"]["history"]["entries"]
         entries[1]["id"] = entries[0]["id"]
         duplicated = ProjectFile.model_validate_json(json.dumps(payload))
-        snapshot = duplicated.to_parameter_snapshot()
         with self.assertRaises(ValueError):
-            ParameterEditor.from_snapshot(snapshot)
+            ParameterEditor(snapshot=duplicated.parameters)
 
         payload = self._payload()
         payload["parameters"]["current_parameters"]["exposure"] = -0.5
         mismatched = ProjectFile.model_validate_json(json.dumps(payload))
-        snapshot = mismatched.to_parameter_snapshot()
         with self.assertRaises(ValueError):
-            ParameterEditor.from_snapshot(snapshot)
+            ParameterEditor(snapshot=mismatched.parameters)
 
 
 class ProjectFilePythonTests(unittest.TestCase):
@@ -818,7 +813,8 @@ class ProjectFilePythonTests(unittest.TestCase):
         with self.assertRaises(ValidationError) as caught:
             ProjectFile.model_validate(data)
         self.assertEqual(
-            caught.exception.errors()[0]["loc"], ("parameters", "revision"),
+            caught.exception.errors()[0]["loc"],
+            ("parameters", "revision"),
         )
 
     def test_file_and_metadata_are_frozen(self) -> None:
@@ -830,21 +826,23 @@ class ProjectFilePythonTests(unittest.TestCase):
                 with self.assertRaises(ValidationError) as caught:
                     setattr(model, field, "changed")
                 self.assertEqual(
-                    caught.exception.errors()[0]["type"], "frozen_instance",
+                    caught.exception.errors()[0]["type"],
+                    "frozen_instance",
                 )
 
     def test_python_input_cannot_supply_implicit_defaults(self) -> None:
         data = self.valid.model_dump()
         data["suggestion_metadata"] = None
-        # 运行时模型合法，但直接构造文件时仍需显式给出版本和历史
+        # 运行时参数的中性默认值只在从活动项目保存时展开
         snapshot = ParameterEditor().snapshot
         with self.assertRaises(ValidationError) as caught:
             ProjectFile.model_validate(data | {"parameters": snapshot})
         self.assertIn(
-            ("parameters", "revision"), [e["loc"] for e in caught.exception.errors()]
+            ("parameters", "current_parameters", "gamma"),
+            [e["loc"] for e in caught.exception.errors()],
         )
 
-    def test_conversion_rejects_incomplete_history_baseline(self) -> None:
+    def test_revalidation_rejects_incomplete_history_baseline(self) -> None:
         parameters = self.valid.parameters
         history = parameters.history
         for missing in (("id",), ("parameters",), ("parameters", "gamma")):
@@ -858,10 +856,12 @@ class ProjectFilePythonTests(unittest.TestCase):
                 state = parameters.model_copy(update={"history": damaged})
                 broken = self.valid.model_copy(update={"parameters": state})
                 with self.assertRaises(ValidationError) as caught:
-                    broken.to_parameter_snapshot()
+                    ProjectFile.model_validate(broken)
                 error = caught.exception.errors()[0]
                 self.assertEqual(error["type"], "missing")
-                self.assertEqual(error["loc"], ("history", "baseline", *missing))
+                self.assertEqual(
+                    error["loc"], ("parameters", "history", "baseline", *missing)
+                )
 
     def test_mixed_input_revalidates_embedded_instances(self) -> None:
         saved = self.valid
@@ -963,7 +963,8 @@ class ProjectFilePythonTests(unittest.TestCase):
         checked = ProjectFile.model_validate(valid)
         self.assertEqual(checked, valid)
         self.assertEqual(
-            ProjectFile.model_validate_json(checked.model_dump_json()), valid,
+            ProjectFile.model_validate_json(checked.model_dump_json()),
+            valid,
         )
 
         for field, value in (
@@ -980,7 +981,8 @@ class ProjectFilePythonTests(unittest.TestCase):
                     ProjectFile.model_validate(broken)
                 self.assertIn((field,), {e["loc"] for e in caught.exception.errors()})
         self.assertEqual(
-            json.loads(valid.model_dump_json()), json.loads(self.valid_json),
+            json.loads(valid.model_dump_json()),
+            json.loads(self.valid_json),
         )
 
 
