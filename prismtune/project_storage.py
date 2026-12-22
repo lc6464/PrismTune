@@ -8,7 +8,7 @@
 
 import os
 import stat
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
@@ -110,13 +110,17 @@ def _confirm_publication(directory: Path) -> None:
 def _replace_json(directory: Path, data: bytes) -> None:
     """同步临时文件并原子替换项目 JSON"""
     # 替换前关闭文件，写入和发布失败时只清理本次临时文件
-    temporary = NamedTemporaryFile(dir=directory, prefix=".project-", delete=False)
-    path = Path(temporary.name)
+    path = None
     try:
-        with temporary:
+        with NamedTemporaryFile(
+            dir=directory, prefix=".project-", delete=False
+        ) as temporary:
+            path = Path(temporary.name)
             _write_synced(temporary, data)
         os.replace(path, directory / "project.json")
     except BaseException as error:
+        if path is None:
+            raise
         try:
             path.unlink(missing_ok=True)
         except OSError as cleanup_error:
@@ -272,7 +276,7 @@ class ProjectStorage:
         with self._lock:
             previous, _ = _read_project(directory)
             updated = previous.model_copy(
-                update={"name": name, "updated_at": datetime.now(timezone.utc)}
+                update={"name": name, "updated_at": datetime.now(UTC)}
             )
             project, data = _serialize(updated)
             self._check_availability(project, creating=False)

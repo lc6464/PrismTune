@@ -904,7 +904,9 @@ class ProjectLifecycleTests(AppTestCase):
         await asyncio.wait_for(server._opening_task, 5)
         missing_event = client[1].get_nowait()
         self.assertEqual(missing_event["event"], "project.open_updated")
-        self.assertEqual(missing_event["payload"]["open_id"], missing["payload"]["open_id"])
+        self.assertEqual(
+            missing_event["payload"]["open_id"], missing["payload"]["open_id"]
+        )
         self.assertEqual(missing_event["payload"]["code"], "PROJECT_NOT_FOUND")
         self.assertIs(server.active_project, old)
 
@@ -967,7 +969,7 @@ class ProjectLifecycleTests(AppTestCase):
         await server.close()
 
     async def test_close_waits_for_accepted_open_before_final_flush(self) -> None:
-        app, old = await self._create_app_with_project()
+        app, _ = await self._create_app_with_project()
         server = app.state.socket_server
         target_project = ImageProject(self.png16_bytes)
         target_file = target_project.create_file("关闭前打开")

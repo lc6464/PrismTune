@@ -4,7 +4,7 @@ import errno
 import json
 import os
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,10 +39,10 @@ class ProjectStorageTests(unittest.TestCase):
             self.project.snapshot,
             project_id=self.disk_id,
             name="Sample",
-            updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            updated_at=datetime(2026, 1, 1, tzinfo=UTC),
         )
         self.changed = self.initial.model_copy(
-            update={"updated_at": datetime(2026, 1, 2, tzinfo=timezone.utc)}
+            update={"updated_at": datetime(2026, 1, 2, tzinfo=UTC)}
         )
 
     def test_reopen_preserves_source_history_and_suggestions(self) -> None:
@@ -352,11 +352,17 @@ class ProjectStorageTests(unittest.TestCase):
     def test_failed_update_preserves_previous_file_and_can_retry(self) -> None:
         self.storage.create_project(self.initial, self.source)
         before = self.state.read_bytes()
-        for operation in ("fsync", "replace"):
+        for module, operation in (
+            (storage, "NamedTemporaryFile"),
+            (os, "fsync"),
+            (os, "replace"),
+        ):
             with self.subTest(operation=operation):
-                with patch.object(os, operation, side_effect=OSError):
-                    with self.assertRaises(OSError) as caught:
-                        self.storage.save_project(self.changed)
+                with (
+                    patch.object(module, operation, side_effect=OSError),
+                    self.assertRaises(OSError) as caught,
+                ):
+                    self.storage.save_project(self.changed)
                 self.assertNotIsInstance(
                     caught.exception, storage.ProjectDurabilityError
                 )
@@ -374,12 +380,16 @@ class ProjectStorageTests(unittest.TestCase):
             if path == self.root:
                 raise OSError("项目根目录同步失败")
 
-        with patch.object(storage, "_sync_directory", fail_root_sync):
-            with self.assertRaises(storage.ProjectDurabilityError):
-                self.storage.create_project(self.initial, self.source)
+        with (
+            patch.object(storage, "_sync_directory", fail_root_sync),
+            self.assertRaises(storage.ProjectDurabilityError),
+        ):
+            self.storage.create_project(self.initial, self.source)
         self.assertEqual(self.storage.load_project(self.disk_id)[0], self.initial)
-        with patch.object(storage, "_sync_directory", side_effect=OSError):
-            with self.assertRaises(storage.ProjectDurabilityError):
-                self.storage.save_project(self.changed)
+        with (
+            patch.object(storage, "_sync_directory", side_effect=OSError),
+            self.assertRaises(storage.ProjectDurabilityError),
+        ):
+            self.storage.save_project(self.changed)
         self.assertEqual(self.storage.load_project(self.disk_id)[0], self.changed)
         self.assertEqual(self.storage.list_projects().projects, (self.changed.summary,))

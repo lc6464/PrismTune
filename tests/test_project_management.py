@@ -85,7 +85,9 @@ class ProjectManagementTests(AppTestCase):
             await server.autosave.flush()
 
             # 不同原图字节不得误判为同源项目
-            other_prompt = await self._upload_to_naming(app, local, self.other_png_bytes)
+            other_prompt = await self._upload_to_naming(
+                app, local, self.other_png_bytes
+            )
             self.assertEqual(other_prompt["matching_count"], 0)
             self.assertEqual(other_prompt["matches"], [])
             cancel = await self._request(
@@ -126,7 +128,9 @@ class ProjectManagementTests(AppTestCase):
             self.assertNotEqual(project_b.disk_project.project_id, disk_a)
             self.assertNotEqual(project_b.project_id, runtime_a)
             self.assertEqual(project_b.editor.snapshot.current_parameters.gamma, 1.0)
-            self.assertEqual(project_b.editor.snapshot.current_parameters.saturation, 1.0)
+            self.assertEqual(
+                project_b.editor.snapshot.current_parameters.saturation, 1.0
+            )
             self.assertEqual(len(project_b.editor.snapshot.history.entries), 0)
 
             saved_a, _ = server.storage.load_project(disk_a)
@@ -291,7 +295,9 @@ class ProjectManagementTests(AppTestCase):
         remote = self._connect(app, "192.0.2.1")
 
         async with app.router.lifespan_context(app):
-            await self._create_named_project(app, owner, "不同原图", self.other_png_bytes)
+            await self._create_named_project(
+                app, owner, "不同原图", self.other_png_bytes
+            )
             other_project = server.active_project
             assert other_project is not None and other_project.disk_project is not None
             other_disk_id = other_project.disk_project.project_id
@@ -419,13 +425,13 @@ class ProjectManagementTests(AppTestCase):
             assert after_project is not None and after_project.disk_project is not None
             self.assertEqual(after_project.disk_project.project_id, disk_a)
             self.assertEqual(after_project.disk_project.name, "校园晚霞")
-            self.assertEqual(
-                after_project.disk_project.created_at, before_a.created_at
-            )
+            self.assertEqual(after_project.disk_project.created_at, before_a.created_at)
             self.assertNotEqual(after_project.project_id, runtime_a)
             self.assertEqual(after_project.editor.snapshot.revision, 0)
             self.assertEqual(after_project.editor.snapshot.history.entries, ())
-            self.assertEqual(after_project.editor.snapshot.current_parameters.gamma, 1.0)
+            self.assertEqual(
+                after_project.editor.snapshot.current_parameters.gamma, 1.0
+            )
             self.assertEqual(
                 after_project.editor.snapshot.current_parameters.saturation, 1.0
             )
@@ -437,7 +443,9 @@ class ProjectManagementTests(AppTestCase):
             self.assertEqual(after_a.created_at, before_a.created_at)
             self.assertGreaterEqual(after_a.updated_at, before_a.updated_at)
             self.assertEqual(after_bytes, before_bytes)
-            self.assertEqual(sha256(after_bytes).hexdigest(), before_a.source_image.sha256)
+            self.assertEqual(
+                sha256(after_bytes).hexdigest(), before_a.source_image.sha256
+            )
             self.assertEqual(after_a.parameters.history.entries, ())
             self.assertEqual(after_a.parameters.current_parameters.gamma, 1.0)
 
@@ -738,7 +746,9 @@ class ProjectManagementTests(AppTestCase):
             assert same_project is not None and same_project.disk_project is not None
             same_disk_id = same_project.disk_project.project_id
 
-            await self._create_named_project(app, owner, "非同源图", self.other_png_bytes)
+            await self._create_named_project(
+                app, owner, "非同源图", self.other_png_bytes
+            )
             other_project = server.active_project
             assert other_project is not None and other_project.disk_project is not None
             other_disk_id = other_project.disk_project.project_id

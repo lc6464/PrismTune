@@ -273,9 +273,7 @@ class SocketServer:
             )
             return
         if library.has_name(name):
-            await connection.send_failure(
-                request.id, "NAME_CONFLICT", "项目名称已存在"
-            )
+            await connection.send_failure(request.id, "NAME_CONFLICT", "项目名称已存在")
             return
 
         # 受理与暂停旧项目提交之间不能让出事件循环
@@ -291,7 +289,9 @@ class SocketServer:
         if resolved is None:
             return
         pending, round_id = resolved
-        disk_project_id = self._parse_disk_project_id((request.payload or {}).get("disk_project_id"))
+        disk_project_id = self._parse_disk_project_id(
+            (request.payload or {}).get("disk_project_id")
+        )
         if disk_project_id is None:
             await connection.send_failure(
                 request.id, "INVALID_PARAMS", "磁盘项目标识无效"
@@ -602,9 +602,7 @@ class SocketServer:
     ) -> None:
         """校验名称和并发资格后重命名项目，活动项目改名不中断编辑与历史"""
         if not self._can_import(connection):
-            await connection.send_failure(
-                request.id, "FORBIDDEN", "当前无法重命名项目"
-            )
+            await connection.send_failure(request.id, "FORBIDDEN", "当前无法重命名项目")
             return
         fields = request.payload or {}
         disk_project_id = self._parse_disk_project_id(fields.get("disk_project_id"))
@@ -910,8 +908,10 @@ class SocketServer:
                 "SAVE_DURABILITY_UNCONFIRMED",
                 "项目文件已更新，但无法确认目录同步成功",
             )
-        except Exception:
+        except Exception as error:
             # 磁盘 PermissionError 等 I/O 异常属于保存失败，不得映射为客户端无权限
+            if not isinstance(error, (OSError, ValueError)):
+                logging.getLogger(__name__).exception("等待手动保存结果时发生意外错误")
             failure = ("SAVE_FAILED", "项目保存失败，请稍后重试")
 
         if connection not in self.connections:
@@ -1158,7 +1158,9 @@ class SocketServer:
         project = self._get_writable_project(connection, project_id)
         project.editor.get_snapshot_at_revision(request.expected_revision)
         if self._import_busy:
-            raise ExportError("IMPORT_IN_PROGRESS", "正在导入图像或打开项目，请稍后重试")
+            raise ExportError(
+                "IMPORT_IN_PROGRESS", "正在导入图像或打开项目，请稍后重试"
+            )
         encoder = ImageEncoder(
             request.format,
             quality=request.quality,

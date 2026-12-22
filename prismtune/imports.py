@@ -92,9 +92,7 @@ class ImageImport:
 
     def can_confirm(self, connection: ClientConnection, expected_round: int) -> bool:
         """核对异步查重后仍为同一连接和同一轮命名等待"""
-        return (
-            self.connection is connection and self.awaiting_round() == expected_round
-        )
+        return self.connection is connection and self.awaiting_round() == expected_round
 
     def choose(self, choice: ImportChoice) -> None:
         """向正在等待的导入任务提交已核验的用户选择"""
@@ -299,7 +297,9 @@ class ImportManager:
         self, pending: ImageImport, data: bytes
     ) -> tuple[ProjectSummary, ...]:
         """在工作线程计算一次原图摘要并查询同源项目列表"""
-        pending.source_sha256 = await asyncio.to_thread(lambda: sha256(data).hexdigest())
+        pending.source_sha256 = await asyncio.to_thread(
+            lambda: sha256(data).hexdigest()
+        )
         return await self.refresh_matches(pending)
 
     async def refresh_matches(self, pending: ImageImport) -> tuple[ProjectSummary, ...]:
