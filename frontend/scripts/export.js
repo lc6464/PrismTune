@@ -1,4 +1,4 @@
-import { exportProjectImage, getExportFormats } from "./images.js";
+import { exportProjectImage } from "./images.js";
 
 const exportButton = /** @type {HTMLButtonElement} */ (document.querySelector("#export-image"));
 const cancelExportButton = /** @type {HTMLButtonElement} */ (document.querySelector("#cancel-export"));
@@ -14,9 +14,7 @@ const exportQualityField = document.querySelector("#export-quality-field");
 const exportQuality = /** @type {HTMLInputElement} */ (document.querySelector("#export-quality"));
 const exportBitDepthHint = document.querySelector("#export-bit-depth-hint");
 const exportViewNotice = document.querySelector("#export-view-notice");
-const exportFormatsHint = document.querySelector("#export-formats-hint");
 const exportCancel = /** @type {HTMLButtonElement} */ (document.querySelector("#export-cancel"));
-const exportConfirm = /** @type {HTMLButtonElement} */ (document.querySelector("#export-confirm"));
 const exportQualityLabel = document.querySelector("#export-quality-label");
 
 /**
@@ -48,7 +46,6 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 	let activeDownload = null;
 	/** @type {Record<string, import("./images.js").ExportFormat> | null} */
 	let formats = null;
-	let loadingFormats = false;
 
 	/** 同步导出和取消按钮的可用状态 */
 	function updateButtons() {
@@ -109,25 +106,16 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 		updateFormatFields();
 	}
 
-	/** 首次打开时加载格式，关闭并重开弹窗时复用正在进行的查询 */
-	async function loadFormats() {
-		loadingFormats = true;
-		exportFormatsHint.textContent = "正在查询可用格式";
-		try {
-			formats = await getExportFormats();
-		} catch {
-			exportFormatsHint.textContent = "无法获取导出格式，请重新打开弹窗重试";
-			return;
-		} finally {
-			loadingFormats = false;
-		}
-
-		exportFormat.replaceChildren(...Object.entries(formats).map(([name, info]) => new Option(info.display_name, name)));
-		exportFormatsHint.hidden = true;
-		exportFormat.disabled = exportConfirm.disabled = false;
+	/**
+	 * 按本次连接的编码能力重建格式选项，重连后需重新确认导出
+	 * @param {Record<string, import("./images.js").ExportFormat>} available
+	 */
+	function updateFormats(available) {
 		if (exportDialog.open) {
-			prepareExport();
+			exportDialog.close();
 		}
+		formats = available;
+		exportFormat.replaceChildren(...Object.entries(formats).map(([name, info]) => new Option(info.display_name, name)));
 	}
 
 	exportFormat.addEventListener("change", () => {
@@ -141,11 +129,7 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 		if (activeDownload || !currentProject || !canExport()) {
 			return;
 		}
-		if (formats) {
-			prepareExport();
-		} else if (!loadingFormats) {
-			loadFormats();
-		}
+		prepareExport();
 		exportViewNotice.hidden = getMode() === "result";
 		exportViewNotice.textContent = `导出使用当前编辑结果（版本 r${currentProject.parameters.revision}）`;
 		exportDialog.showModal();
@@ -162,7 +146,7 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 
 	exportForm.addEventListener("submit", async event => {
 		event.preventDefault();
-		if (!exportDialog.open || !currentProject || activeDownload || !canExport() || exportConfirm.disabled) {
+		if (!exportDialog.open || !currentProject || activeDownload || !canExport()) {
 			return;
 		}
 
@@ -237,5 +221,5 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 		updateButtons();
 	}
 
-	return { updateButtons, updateProject, isExporting: () => activeDownload !== null };
+	return { updateButtons, updateFormats, updateProject, isExporting: () => activeDownload !== null };
 }

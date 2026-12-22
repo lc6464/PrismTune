@@ -114,27 +114,8 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         assert project is not None
         return app, project
 
-    async def test_capabilities_and_png16_export_headers_and_pixels(self) -> None:
+    async def test_png16_export_headers_and_pixels(self) -> None:
         app, project = await self._create_app_with_project()
-
-        status, _, body = await _asgi_request(app, "GET", "/api/export/capabilities")
-        self.assertEqual(status, 200)
-        caps = json.loads(body)
-        formats = caps["formats"]
-        self.assertEqual(set(formats), image_io.OUTPUT_FORMATS)
-        for name, options in formats.items():
-            info = image_io.IMAGE_FORMATS[name]
-            self.assertEqual(
-                options,
-                {
-                    "display_name": info.display_name,
-                    "media_type": info.media_type,
-                    "extension": info.extension,
-                    "bit_depths": list(info.bit_depths),
-                    "default_quality": info.default_quality,
-                    "accepts_lossless_option": info.accepts_lossless_option,
-                },
-            )
 
         project_id = project.project_id
         payload = json.dumps({"revision": 0, "format": "PNG", "bit_depth": 16}).encode()

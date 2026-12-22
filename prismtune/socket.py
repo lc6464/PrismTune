@@ -14,6 +14,8 @@ from pydantic import TypeAdapter, ValidationError
 
 from .connection import ClientConnection, can_write_project
 from .editor import ParameterEditor, RevisionConflictError
+from .image.io import IMAGE_FORMATS, OUTPUT_FORMATS
+from .models.parameters import ImageParameters
 from .models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from .models.snapshot import ParameterSnapshot
 from .models.socket import SocketEvent, SocketRequest
@@ -40,6 +42,21 @@ class SocketServer:
         *,
         schedule_autosave: AutosaveScheduler | None = None,
     ) -> None:
+        # 参数定义与可用编码器在服务启动时确定，所有连接共用
+        self._parameter_definitions = ImageParameters.definitions()
+        self._export_formats = {
+            name: {
+                "display_name": info.display_name,
+                "media_type": info.media_type,
+                "extension": info.extension,
+                "bit_depths": list(info.bit_depths),
+                "default_quality": info.default_quality,
+                "accepts_lossless_option": info.accepts_lossless_option,
+            }
+            for name, info in IMAGE_FORMATS.items()
+            if name in OUTPUT_FORMATS
+        }
+
         self.connections: set[ClientConnection] = set()
         self.active_project: ImageProject | None = None
         self._schedule_autosave = schedule_autosave
@@ -175,7 +192,9 @@ class SocketServer:
         self.schedule_preview()
         return current
 
-    def _notify_autosave(self, project: ImageProject, snapshot: ParameterSnapshot) -> None:
+    def _notify_autosave(
+        self, project: ImageProject, snapshot: ParameterSnapshot
+    ) -> None:
         """登记编辑或建议更新后的快照，由持久化层防抖写入"""
         if self._schedule_autosave is not None:
             try:
@@ -352,9 +371,14 @@ class SocketServer:
         self.connections.add(connection)
 
         try:
-            # 首次连接与重连均以完整快照初始化客户端状态
+            # 首连与重连先同步控件定义和当前项目，后续广播只发送项目状态
             await connection.send_event(
-                "project.state", self._build_project_state_payload()
+                "session.initialized",
+                {
+                    "parameter_definitions": self._parameter_definitions,
+                    "export_formats": self._export_formats,
+                    **self._build_project_state_payload(),
+                },
             )
 
             while True:

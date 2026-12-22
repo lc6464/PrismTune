@@ -97,19 +97,6 @@ export function previewUrl(projectId, previewKey) {
 }
 
 /**
- * 获取当前服务端可用的输出格式及编码选项
- * @returns {Promise<Record<string, ExportFormat>>}
- */
-export async function getExportFormats() {
-	const response = await fetch("api/export/capabilities");
-	if (!response.ok) {
-		throw new Error(`无法读取导出能力（HTTP ${response.status}）`);
-	}
-	const { formats } = await response.json();
-	return formats;
-}
-
-/**
  * 按确认的项目版本获取原始分辨率图像和下载文件名
  * @param {string} projectId - 项目标识
  * @param {ExportRequest} payload - 导出参数

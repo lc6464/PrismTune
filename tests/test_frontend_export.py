@@ -12,7 +12,7 @@ from prismtune.models.requests import ParameterUpdate
 
 _SCRIPTS = Path(__file__).resolve().parents[1] / "frontend/scripts"
 
-# 保留真实事件分发和请求取消信号，手动控制能力查询及导出响应的到达时机
+# 保留真实事件分发和请求取消信号，手动控制导出响应的到达时机
 _EXPORT_DIALOG = """
 const elements = new Map();
 globalThis.Option = class {
@@ -34,13 +34,10 @@ class Control extends EventTarget {
     removeAttribute() {}
 }
 globalThis.document = new Control();
-document.querySelector("#export-confirm").disabled = true;
-document.querySelector("#export-format").disabled = true;
-const downloads = [], queries = [], posts = [];
+const downloads = [], posts = [];
 document.createElement = () => ({click() { downloads.push(this.download); }});
 globalThis.fetch = (url, options) => new Promise(resolve => {
-    if (!options) queries.push(resolve);
-    else posts.push({url, body: JSON.parse(options.body), signal: options.signal, resolve});
+    posts.push({url, body: JSON.parse(options.body), signal: options.signal, resolve});
 });
 const { initializeExport } = await import("./export.js");
 const ui = initializeExport({
@@ -52,18 +49,13 @@ const control = key => elements.get(key);
 const click = key => control(key).dispatchEvent(new Event("click"));
 const submit = () => control("#export-form").dispatchEvent(new Event("submit"));
 const format = control("#export-format");
-const disabled = () => control("#export-confirm").disabled;
 const formats = {
     PNG: {display_name: "PNG", extension: "png", bit_depths: [8, 16], default_quality: null, accepts_lossless_option: false},
     JPEG: {display_name: "JPEG", extension: "jpg", bit_depths: [8], default_quality: 87, accepts_lossless_option: false},
     WEBP: {display_name: "WebP", extension: "webp", bit_depths: [8], default_quality: 80, accepts_lossless_option: true},
     HEIF: {display_name: "HEIC", extension: "heic", bit_depths: [8], default_quality: 85, accepts_lossless_option: false},
 };
-const openDialog = async () => {
-    click("#export-image");
-    queries.at(-1)(Response.json({formats}));
-    await tick();
-};
+ui.updateFormats(formats);
 const change = value => {
     format.value = value;
     format.dispatchEvent(new Event("change"));
@@ -149,41 +141,31 @@ process.stdout.write(JSON.stringify(messages));
         self.assertIn("压缩质量、输出格式", result[6])
         self.assertEqual(result[6].count("压缩质量"), 1)
 
-    def test_pending_query_blocks_export_and_survives_reopening(self) -> None:
+    def test_reconnect_refreshes_formats_and_closes_dialog(self) -> None:
         result = self._run_module(_EXPORT_DIALOG + """
 showProject("project", 0);
 click("#export-image");
+change("HEIF");
+const {HEIF, ...available} = formats;
+ui.updateFormats(available);
 submit();
-click("#export-cancel");
+const closed = !control("#export-dialog").open;
 click("#export-image");
-const pending = [disabled(), queries.length, posts.length];
-delete formats.HEIF;
-queries[0](Response.json({formats}));
-await tick();
 change("JPEG");
 const quality = control("#export-quality");
 quality.value = "95";
 submit();
-process.stdout.write(JSON.stringify([pending, format.options.length, quality.placeholder, posts[0].body]));
+process.stdout.write(JSON.stringify([closed, format.options.length, quality.placeholder, posts.map(post => post.body)]));
 """)
         self.assertEqual(
             result,
-            [[True, 1, 0], 3, "87", {"revision": 0, "format": "JPEG", "quality": 95}],
+            [True, 3, "87", [{"revision": 0, "format": "JPEG", "quality": 95}]],
         )
 
-    def test_heic_support_retry_submission_and_recovery(self) -> None:
+    def test_heic_submission_and_recovery(self) -> None:
         result = self._run_module(_EXPORT_DIALOG + """
 showProject("project", 7);
 click("#export-image");
-queries[0](new Response(null, {status: 503}));
-await tick();
-submit();
-const failed = [disabled(), posts.length];
-click("#export-cancel");
-click("#export-image");
-queries[1](Response.json({formats}));
-await tick();
-const supported = [disabled(), format.options.at(-1).text];
 change("HEIF");
 control("#export-quality").value = "91";
 submit();
@@ -196,10 +178,8 @@ click("#export-image");
 change("JPEG");
 submit();
 const requests = posts.map(({url, body}) => ({url, body}));
-process.stdout.write(JSON.stringify({failed, supported, busy, recovered, requests}));
+process.stdout.write(JSON.stringify({busy, recovered, requests}));
 """)
-        self.assertEqual(result["failed"], [True, 0])
-        self.assertEqual(result["supported"], [False, "HEIC"])
         self.assertEqual(result["busy"], [True, True, 1])
         self.assertEqual(result["recovered"][:2], [False, False])
         self.assertIn("HEIC", result["recovered"][2])
@@ -220,7 +200,7 @@ process.stdout.write(JSON.stringify({failed, supported, busy, recovered, request
     def test_lossless_and_depth_options_follow_selected_format(self) -> None:
         result = self._run_module(_EXPORT_DIALOG + """
 showProject("project", 4, 16);
-await openDialog();
+click("#export-image");
 const depth = control("#export-bit-depth");
 const initial = depth.value;
 change("WEBP");
@@ -239,7 +219,7 @@ process.stdout.write(JSON.stringify([
     def test_source_format_and_missing_encoder_fallback(self) -> None:
         result = self._run_module(_EXPORT_DIALOG + """
 showProject("first", 0, 10, "HEIF");
-await openDialog();
+click("#export-image");
 const depth = control("#export-bit-depth");
 const initial = [format.value, depth.value];
 change("PNG");
@@ -252,9 +232,10 @@ process.stdout.write(JSON.stringify([initial, selected, format.value]));
 
     def test_download_uses_confirmed_revision(self) -> None:
         result = self._run_module(_EXPORT_DIALOG + """
-delete formats.HEIF;
+const {HEIF, ...available} = formats;
+ui.updateFormats(available);
 showProject("project", 7, 10, "HEIF");
-await openDialog();
+click("#export-image");
 showProject("project", 8, 10, "HEIF");
 const closed = !control("#export-dialog").open;
 click("#export-image");
@@ -277,7 +258,7 @@ process.stdout.write(JSON.stringify([closed, posts[0].body, downloads]));
         result = self._run_module(_EXPORT_DIALOG + """
 const response = () => new Response("abc", {headers: {"Content-Type": "image/jpeg"}});
 showProject("first", 0);
-await openDialog();
+click("#export-image");
 change("JPEG");
 submit();
 click("#cancel-export");

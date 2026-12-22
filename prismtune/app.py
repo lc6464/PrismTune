@@ -15,7 +15,6 @@ from starlette.types import Scope
 
 from .connection import can_write_project
 from .editor import RevisionConflictError
-from .image import io as image_io
 from .image.io import (
     MAX_INPUT_BYTES,
     EncoderInitializationError,
@@ -23,7 +22,6 @@ from .image.io import (
     ImageDecodeError,
     ImageEncoder,
 )
-from .models.parameters import ImageParameters
 from .project import ExportResult, ImageProject
 from .socket import SocketServer
 
@@ -111,31 +109,6 @@ def create_app() -> FastAPI:
     async def hello():
         """服务可达性检查接口"""
         return {"success": True}
-
-    @app.get("/api/export/capabilities", tags=["project"])
-    async def export_capabilities():
-        """按可用格式返回下载信息和编码选项"""
-        return {
-            "formats": {
-                name: {
-                    "display_name": info.display_name,
-                    "media_type": info.media_type,
-                    "extension": info.extension,
-                    "bit_depths": info.bit_depths,
-                    "default_quality": info.default_quality,
-                    "accepts_lossless_option": info.accepts_lossless_option,
-                }
-                for name, info in image_io.IMAGE_FORMATS.items()
-                if name in image_io.OUTPUT_FORMATS
-            }
-        }
-
-    parameter_definitions = ImageParameters.definitions()
-
-    @app.get("/api/parameters", tags=["project"])
-    async def get_parameters() -> dict[str, dict[str, float]]:
-        """获取全局图像调节参数的控件定义"""
-        return parameter_definitions
 
     @app.post("/api/images", tags=["project"], status_code=204)
     async def import_image(request: Request) -> Response:

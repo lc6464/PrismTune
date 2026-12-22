@@ -1,10 +1,12 @@
+/** @typedef {Record<string, {min: number, max: number, step: number, default: number}>} ParameterDefinitions */
+
 /**
  * 绑定参数调节控件，按项目快照同步当前值与原图建议
  * @param {import("./project.js").ProjectClient} client - 当前项目客户端
  * @param {import("./socket.js").SocketConnection} connection - 项目使用的控制连接
- * @returns {Promise<Readonly<Record<string, number>> | undefined>} 控件与历史面板共用的中性值
+ * @returns {(definitions: ParameterDefinitions) => Readonly<Record<string, number>>} 首连和重连时应用参数定义
  */
-export async function initializeParameters(client, connection) {
+export function initializeParameters(client, connection) {
 	const status = document.querySelector("#parameter-status");
 	const resetAll = document.querySelector("#reset-parameters");
 	const recalculate = document.querySelector("#recalculate-suggestions");
@@ -13,7 +15,7 @@ export async function initializeParameters(client, connection) {
 	const template = document.querySelector("#parameter-control");
 	const controls = new Map();
 	const inputs = document.querySelectorAll("#parameters input[name]");
-	const defaults = {};
+	let defaults = {};
 	let projectId;
 
 	/** 同步建议与已提交的参数，保留当前项目的输入草稿 */
@@ -41,7 +43,7 @@ export async function initializeParameters(client, connection) {
 			}
 			control.fieldset.disabled = !project;
 			const value = project?.parameters.current_parameters[name] ?? defaults[name];
-			if (!control.editing) {
+			if (!control.editing && value !== undefined) {
 				control.number.value = String(value);
 				control.range.value = String(value);
 			}
@@ -73,48 +75,42 @@ export async function initializeParameters(client, connection) {
 		}
 	}
 
-	// 参数定义独立于活动项目，首次载入后可供后续导入复用
-	let definitions;
-	try {
-		const response = await fetch("api/parameters");
-		if (!response.ok) {
-			throw new Error(response.statusText);
+	/**
+	 * 更新控件范围、步长及历史面板共用的中性值
+	 * @param {ParameterDefinitions} definitions
+	 */
+	function updateDefinitions(definitions) {
+		defaults = {};
+		for (const [name, control] of controls) {
+			const { min, max, step, default: neutral } = definitions[name];
+			defaults[name] = neutral;
+			control.lower.textContent = min;
+			control.upper.textContent = max;
+			control.reset.title = `重置为中性值 ${neutral}`;
+			for (const input of [control.number, control.range]) {
+				Object.assign(input, { min, max, step });
+			}
 		}
-		definitions = await response.json();
-		if ([...inputs].some(input => !definitions[input.name])) {
-			throw new Error("参数定义不完整");
-		}
-	} catch {
-		status.setAttribute("data-error", "");
-		status.textContent = "参数定义加载失败，请刷新页面重试";
-		return;
+		return Object.freeze(defaults);
 	}
-	status.textContent = "";
 
 	for (const number of inputs) {
 		const name = number.name;
 		const label = number.labels[0];
-		const { min, max, step, default: neutral } = definitions[name];
-		defaults[name] = neutral;
-
-		// 每组控件共用同一份范围、步长与重置值
+		// 每组控件只创建一次，重连时沿用现有监听器
 		const fragment = template.content.cloneNode(true);
 		const range = fragment.querySelector("input");
 		const reset = fragment.querySelector("button");
 		range.setAttribute("aria-label", label.textContent);
 		reset.setAttribute("aria-label", `重置${label.textContent}`);
-		reset.title = `重置为中性值 ${neutral}`;
 		const apply = fragment.querySelector("small button");
 		apply.title = `应用${label.textContent}建议`;
 		const [lower, upper] = fragment.querySelectorAll("span");
-		lower.textContent = min;
-		upper.textContent = max;
 		label.after(fragment);
 
-		const control = { number, range, apply, fieldset: number.closest("fieldset"), editing: false };
+		const control = { number, range, reset, apply, lower, upper, fieldset: number.closest("fieldset"), editing: false };
 		controls.set(name, control);
 		for (const input of [number, range]) {
-			Object.assign(input, { min, max, step });
 			input.addEventListener("input", () => {
 				control.editing = true;
 				if (input.validity.valid) {
@@ -137,14 +133,14 @@ export async function initializeParameters(client, connection) {
 				control.editing = false;
 				if (!input.validity.valid) {
 					status.setAttribute("data-error", "");
-					status.textContent = `${label.textContent} 请输入 ${min} 至 ${max} 之间的数值，步长为 ${step}`;
+					status.textContent = `${label.textContent} 请输入 ${input.min} 至 ${input.max} 之间的数值，步长为 ${input.step}`;
 					synchronize();
 					return;
 				}
 				run(client.setParameters({ [name]: input.valueAsNumber }));
 			});
 		}
-		reset.addEventListener("click", () => run(client.setParameters({ [name]: neutral })));
+		reset.addEventListener("click", () => run(client.setParameters({ [name]: defaults[name] })));
 		apply.addEventListener("click", () => {
 			const value = client.snapshot?.parameters.suggested_parameters?.[name];
 			if (value != null) {
@@ -162,6 +158,5 @@ export async function initializeParameters(client, connection) {
 	});
 	connection.addEventListener("statuschange", synchronize);
 	client.addEventListener("change", synchronize);
-	synchronize();
-	return Object.freeze(defaults);
+	return updateDefinitions;
 }

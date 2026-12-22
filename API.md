@@ -13,20 +13,6 @@
 | GET  | `/styles/...`、`/scripts/...` | 返回前端静态文件，不存在时为 404                     |
 | GET  | `/api/hello`                  | 返回 `200` 和 `{"success":true}`，用于基础可达性检查 |
 
-### `GET /api/parameters`
-
-返回以参数名为键的调节定义，打开项目前即可读取。`min` 和 `max` 为含端点的取值范围，`default` 为重置时的中性值，`step` 为手动调节步长。
-
-```json
-{
-  "exposure": { "min": -3, "max": 3, "default": 0, "step": 0.05 },
-  "gamma": { "min": 0.25, "max": 4, "default": 1, "step": 0.01 },
-  "contrast": { "min": -1, "max": 1, "default": 0, "step": 0.01 },
-  "denoising": { "min": 0, "max": 1, "default": 0, "step": 0.01 },
-  "sharpening": { "min": 0, "max": 1, "default": 0, "step": 0.01 }
-}
-```
-
 ### `POST /api/images`
 
 以 `Content-Type: application/octet-stream` 直接发送单张图片的文件字节。文件上限为 50 MiB，图像上限为 48,000,000 像素，单边最多 16,383 像素。
@@ -57,35 +43,6 @@
 | `preview.preview_key` 的值 | 当前编辑结果预览               | `preview.metrics`  |
 
 成功返回 `200` 和 `image/webp`。项目已切换、结果预览尚未就绪或参数摘要已过期时返回 `404`，项目标识格式无效时返回 `422`。
-
-### `GET /api/export/capabilities`
-
-返回当前环境可用的输出格式。`formats` 以格式标识为键，以下仅展示 PNG 和 WebP 条目。
-
-```json
-{
-  "formats": {
-    "PNG": {
-      "display_name": "PNG",
-      "media_type": "image/png",
-      "extension": "png",
-      "bit_depths": [8, 16],
-      "default_quality": null,
-      "accepts_lossless_option": false
-    },
-    "WEBP": {
-      "display_name": "WebP",
-      "media_type": "image/webp",
-      "extension": "webp",
-      "bit_depths": [8],
-      "default_quality": 80,
-      "accepts_lossless_option": true
-    }
-  }
-}
-```
-
-`display_name` 为界面展示名称，`media_type` 和 `extension` 分别为附件媒体类型和扩展名。`bit_depths` 首项为默认位深。`default_quality` 为 `null` 时省略质量选项。`accepts_lossless_option` 表示是否允许切换有损与无损编码。支持 HEVC 编码时返回 `HEIF` 条目，附件扩展名为 `heic`。
 
 ### `POST /api/projects/{project_id}/export`
 
@@ -130,6 +87,57 @@ HEIC 整帧编码时若 x265 初始化失败，服务端会保持原始尺寸重
 ## WebSocket
 
 端点为 `/`，与 HTTP 首页按协议区分，例如 `ws://localhost:6127/`，HTTPS 部署使用 WSS，消息使用 JSON 文本帧。
+
+### 连接初始化事件 `session.initialized`
+
+建立 WebSocket 连接后，服务端首先发送此事件。`payload` 包含以下字段，参数定义与导出格式仅在初始化时发送。
+
+| 字段                    | 内容                                                         |
+| ----------------------- | ------------------------------------------------------------ |
+| `project`               | 与 `project.get_state` 相同的项目快照，未打开项目时为 `null` |
+| `parameter_definitions` | 以参数名为键的调节定义                                       |
+| `export_formats`        | 以格式标识为键的可用编码选项                                 |
+
+#### `parameter_definitions`
+
+`min` 和 `max` 为含端点的取值范围，`default` 为重置时的中性值，`step` 为手动调节步长。
+
+```json
+{
+  "exposure": { "min": -3, "max": 3, "default": 0, "step": 0.05 },
+  "gamma": { "min": 0.25, "max": 4, "default": 1, "step": 0.01 },
+  "contrast": { "min": -1, "max": 1, "default": 0, "step": 0.01 },
+  "denoising": { "min": 0, "max": 1, "default": 0, "step": 0.01 },
+  "sharpening": { "min": 0, "max": 1, "default": 0, "step": 0.01 }
+}
+```
+
+#### `export_formats`
+
+以下仅展示 PNG 和 WebP 条目。
+
+```json
+{
+  "PNG": {
+    "display_name": "PNG",
+    "media_type": "image/png",
+    "extension": "png",
+    "bit_depths": [8, 16],
+    "default_quality": null,
+    "accepts_lossless_option": false
+  },
+  "WEBP": {
+    "display_name": "WebP",
+    "media_type": "image/webp",
+    "extension": "webp",
+    "bit_depths": [8],
+    "default_quality": 80,
+    "accepts_lossless_option": true
+  }
+}
+```
+
+`display_name` 为界面展示名称，`media_type` 和 `extension` 分别为附件媒体类型和扩展名。`bit_depths` 首项为默认位深。`default_quality` 为 `null` 时省略质量选项。`accepts_lossless_option` 表示是否允许切换有损与无损编码。支持 HEVC 编码时返回 `HEIF` 条目，附件扩展名为 `heic`。
 
 ### 请求
 
@@ -269,7 +277,7 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 ### 项目状态事件
 
-连接建立、项目切换、有效编辑、建议计算状态变化或预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
+项目切换、有效编辑、建议计算状态变化或预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
 
 同一版本可收到多次更新。`preview` 为 `null` 时等待预览，若 `preview_failed` 为 `true` 则可调用 `preview.retry`。重试开始时仅向请求方返回响应，渲染结束后广播结果。预览就绪后使用快照中的 `preview_key` 获取图像。
 

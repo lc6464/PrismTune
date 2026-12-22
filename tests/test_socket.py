@@ -15,6 +15,7 @@ from PIL import Image
 from prismtune import project as project_module
 from prismtune.connection import ClientConnection
 from prismtune.editor import ParameterEditor, RevisionConflictError
+from prismtune.image.io import IMAGE_FORMATS, OUTPUT_FORMATS
 from prismtune.models.parameters import ImageParameters, SuggestedParameters
 from prismtune.models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from prismtune.models.socket import SocketRequest
@@ -286,6 +287,26 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         await self.server.handle_connection(websocket)
         await self.wait_for_updates()
         frames = [json.loads(call.args[0]["text"]) for call in send.call_args_list[1:]]
+        initial = frames[0]
+        self.assertEqual(initial["event"], "session.initialized")
+        payload = initial["payload"]
+        self.assertEqual(payload["project"]["project_id"], str(self.project.project_id))
+        self.assertEqual(
+            payload["parameter_definitions"], ImageParameters.definitions()
+        )
+        formats = payload["export_formats"]
+        self.assertEqual(set(formats), OUTPUT_FORMATS)
+        for name, options in formats.items():
+            info = IMAGE_FORMATS[name]
+            self.assertEqual(options["display_name"], info.display_name)
+            self.assertEqual(options["media_type"], info.media_type)
+            self.assertEqual(options["extension"], info.extension)
+            self.assertEqual(options["bit_depths"], list(info.bit_depths))
+            self.assertEqual(options["default_quality"], info.default_quality)
+            self.assertEqual(
+                options["accepts_lossless_option"], info.accepts_lossless_option
+            )
+
         responses = [frame for frame in frames if frame["type"] == "response"]
         self.assertEqual(
             [r["request_id"] for r in responses], ["0", "1", "2", "3", "4"]

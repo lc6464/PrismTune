@@ -33,10 +33,7 @@ retryButton.type = "button";
 retryButton.textContent = "重新生成预览";
 /** @type {Readonly<Record<string, number>> | undefined} */
 let defaults;
-initializeParameters(client, connection).then(values => {
-	defaults = values;
-	renderHistoryPanel(historyPanel, client.snapshot, defaults);
-});
+const updateDefinitions = initializeParameters(client, connection);
 
 const viewer = createPreviewViewer({
 	retryButton,
@@ -188,6 +185,12 @@ connection.addEventListener("statuschange", event => {
 	};
 	serviceStatus.textContent = labels[status];
 	serviceStatus.dataset.state = (status === "disconnected" || status === "closed") ? "offline" : "pending";
+});
+// 先应用本次连接的控件定义，再由首份项目快照统一刷新界面
+client.addEventListener("initialized", event => {
+	const { parameter_definitions, export_formats } = /** @type {CustomEvent} */ (event).detail;
+	defaults = updateDefinitions(parameter_definitions);
+	exporter.updateFormats(export_formats);
 });
 client.addEventListener("change", () => {
 	synchronized = true;
