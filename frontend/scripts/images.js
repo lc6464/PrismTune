@@ -36,6 +36,7 @@ async function readImageError(response, fallback) {
 	switch (response.status) {
 		case 403: return "当前仅支持本机执行此操作";
 		case 404: return "导出结果已过期或项目已切换";
+		case 408: return "上传超时，请重新导入";
 		case 409: return "正在处理其他任务，请稍后重试";
 		case 413: return "图片超过上传大小限制";
 		case 415: return "请以原始文件方式上传图片";

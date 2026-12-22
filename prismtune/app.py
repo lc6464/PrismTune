@@ -18,6 +18,9 @@ from .socket import SocketServer
 
 _EXPORT_CHUNK_BYTES = 64 * 1024
 
+# 上传开始后限制整个请求体的接收时间，避免停滞的连接长期占用导入与导出名额
+_UPLOAD_RECEIVE_TIMEOUT = 120
+
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 
@@ -84,10 +87,11 @@ def create_app() -> FastAPI:
 
             # 申请大小已受文件上限约束，分块上传仍按实际字节数检查
             with BytesIO() as buffer:
-                async for chunk in request.stream():
-                    if buffer.tell() + len(chunk) > pending.size:
-                        raise HTTPException(413, "上传数据超过申请大小")
-                    buffer.write(chunk)
+                async with asyncio.timeout(_UPLOAD_RECEIVE_TIMEOUT):
+                    async for chunk in request.stream():
+                        if buffer.tell() + len(chunk) > pending.size:
+                            raise HTTPException(413, "上传数据超过申请大小")
+                        buffer.write(chunk)
                 if buffer.tell() != pending.size:
                     raise HTTPException(422, "上传文件不完整")
                 data = buffer.getvalue()
@@ -96,6 +100,8 @@ def create_app() -> FastAPI:
                 socket_server.process_import(pending, data)
             )
             return Response(status_code=202)
+        except TimeoutError as error:
+            raise HTTPException(408, "上传超时，请重新导入") from error
         except ClientDisconnect as error:
             raise HTTPException(400, "上传连接已断开") from error
         finally:
