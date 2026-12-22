@@ -74,7 +74,7 @@
 | `parameter_definitions` | 以参数名为键的调节定义                                       |
 | `export_formats`        | 以格式标识为键的可用编码选项                                 |
 | `agent_available`       | 当前连接是否可发起视觉对话                                   |
-| `agent_history_limit`   | 单个浏览器项目最多可保存的对话轮数                           |
+| `agent_history_limit`   | 浏览器中同一原图最多可保存的对话轮数                         |
 | `agent_history_bytes`   | 完整会话回放在控制面中的最大字节数                           |
 | `agent_busy`            | Agent 是否占用项目的参数编辑权                               |
 | `disk_project_id`       | 项目库中的稳定标识，当前项目未绑定时为 `null`                |

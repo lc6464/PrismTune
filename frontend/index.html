@@ -13,6 +13,7 @@
 	<link rel="modulepreload" href="scripts/agent.js" />
 	<link rel="modulepreload" href="scripts/agent-provider.js" />
 	<link rel="modulepreload" href="scripts/agent-store.js" />
+	<link rel="modulepreload" href="scripts/agent-archives.js" />
 	<link rel="modulepreload" href="scripts/agent-transcript.js" />
 	<link rel="modulepreload" href="scripts/analysis.js" />
 	<link rel="modulepreload" href="scripts/export.js" />
@@ -181,6 +182,7 @@
 			</header>
 			<div class="panel-content">
 				<div role="log" aria-label="修图对话记录"></div>
+				<button type="button" data-delete-round hidden>删除末轮</button>
 			</div>
 			<form aria-label="Agent 对话">
 				<details>
@@ -189,14 +191,20 @@
 						<label>接口地址<input name="endpoint" type="url" required /></label>
 						<label>模型名称<input name="model" required /></label>
 						<label>API Key<input name="api_key" type="password" required autocomplete="off" /></label>
+						<button type="button" data-storage>管理本地对话</button>
 					</fieldset>
 				</details>
-				<p>发送时，所选模型服务会收到图像预览、必要指标和对话上下文。</p>
-				<label>修图要求<textarea rows="3" maxlength="2000" required disabled></textarea></label>
-				<button type="submit" disabled>发送</button>
-				<button type="button" hidden>停止</button>
-				<button type="button" data-delete-round disabled>删除末轮</button>
+				<label>修图要求<textarea rows="5" maxlength="2000" placeholder="Enter 发送，Shift+Enter 换行&#10;发送消息时，模型服务会收到当前预览、参数指标&#10;相同原图共享本地对话" required disabled></textarea></label>
+				<footer>
+					<button type="button" disabled>停止</button>
+					<button type="submit" disabled>发送</button>
+				</footer>
 			</form>
+			<dialog aria-label="本地对话">
+				<header><strong>本地对话</strong><button type="button">关闭</button></header>
+				<p role="status"></p>
+				<ul></ul>
+			</dialog>
 		</aside>
 	</div>
 	<footer>

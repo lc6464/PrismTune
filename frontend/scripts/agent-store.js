@@ -2,7 +2,7 @@
 const scope = new URL("./", location.href).pathname;
 let database;
 
-/** 打开浏览器对话库，按项目和轮次编号保存记录 */
+/** 按原图和轮次编号保存记录，沿用原有的 project 键字段 */
 function openDatabase() {
 	database ??= new Promise((resolve, reject) => {
 		const request = indexedDB.open(`PrismTune:${scope}:agent`, 1);
@@ -25,7 +25,7 @@ async function storeRounds(mode, operation) {
 	});
 }
 
-/** 当前项目的完整轮次键范围 */
+/** 同一原图的完整轮次键范围 */
 function roundKeys(project) {
 	return IDBKeyRange.bound([project, 0], [project, Number.MAX_SAFE_INTEGER]);
 }
@@ -91,7 +91,7 @@ export async function saveRound(round) {
 	}
 }
 
-/** 原子删除项目末轮，确认期间末轮变化时保持原记录 */
+/** 原子删除对话末轮，确认期间末轮变化时保持原记录 */
 export function removeLastRound(project, id) {
 	return storeRounds("readwrite", (store, done) => {
 		const request = store.openCursor(roundKeys(project), "prev");
@@ -107,17 +107,62 @@ export function removeLastRound(project, id) {
 	});
 }
 
-/** 在同一项目的浏览器锁内运行操作，持锁至操作完成 */
+/** 在同一原图的浏览器锁内运行操作，持锁至操作完成 */
 export function withAgentSession(project, operation) {
 	if (!navigator.locks) {
 		return operation();
 	}
 	return navigator.locks.request(`PrismTune:${scope}:agent:${project}`, { ifAvailable: true }, lock => {
 		if (!lock) {
-			throw new Error("此项目的对话正在另一个标签页中使用");
+			throw new Error("此图片的对话正在另一个标签页中使用");
 		}
 		return operation();
 	});
+}
+
+/**
+ * 按原图汇总归档轮数和序列化大小
+ *
+ * 仅在打开管理界面时逐轮读取，避免将所有图片的预览同时载入内存。
+ */
+export function listArchives() {
+	return storeRounds("readonly", (store, done) => {
+		const archives = [];
+		const request = store.openCursor();
+		request.onsuccess = () => {
+			const cursor = request.result;
+			if (!cursor) {
+				done(archives);
+				return;
+			}
+			const round = cursor.value;
+			let archive = archives.at(-1);
+			if (archive?.project !== round.project) {
+				archive = { project: round.project, prompt: round.prompt.slice(0, 40), count: 0, bytes: 0 };
+				archives.push(archive);
+			}
+			archive.count++;
+			archive.bytes += new Blob([JSON.stringify(round)]).size;
+			archive.lastId = round.id;
+			cursor.continue();
+		};
+	});
+}
+
+/** 清理已确认的整份归档，其他标签页发送或删除末轮后须重新确认 */
+export function removeArchive({ project, lastId }) {
+	return withAgentSession(project, () => storeRounds("readwrite", (store, done) => {
+		const keys = roundKeys(project);
+		const request = store.openCursor(keys, "prev");
+		request.onsuccess = () => {
+			if (request.result?.value.id !== lastId) {
+				done(false);
+				return;
+			}
+			store.delete(keys);
+			done(true);
+		};
+	}));
 }
 
 /**

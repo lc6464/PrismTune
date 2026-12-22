@@ -137,7 +137,7 @@ body>nav {
 	display: grid;
 	flex: 1;
 	min-height: 0;
-	grid-template-columns: 184px minmax(0, 1fr) 276px 310px;
+	grid-template-columns: 184px minmax(0, 1fr) 276px 360px;
 }
 
 .workbench>aside {
@@ -295,7 +295,7 @@ main section>header {
 	overflow-wrap: anywhere;
 }
 
-#export-dialog {
+dialog {
 	width: min(360px, calc(100vw - 24px));
 	padding: 0;
 	border: 1px solid var(--border);
@@ -310,11 +310,14 @@ main section>header {
 	border-top: 0;
 }
 
-#export-dialog::backdrop {
+dialog::backdrop {
 	background: rgb(0 0 0 / 45%);
 }
 
-#export-dialog header {
+dialog header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
 	padding: 12px 16px;
 	border-bottom: 1px solid var(--border);
 }
@@ -741,15 +744,62 @@ fieldset small button:disabled {
 	border-right: 0;
 }
 
-#agent article+article {
+#agent [role="log"]>div {
+	display: grid;
+	gap: 6px;
+	overflow-wrap: anywhere;
+}
+
+#agent [role="log"] details {
+	color: var(--muted);
+	font-size: 12px;
+}
+
+#agent summary {
+	cursor: pointer;
+}
+
+#agent dl {
+	display: grid;
+	grid-template-columns: 1fr auto;
+	gap: 4px;
+	margin: 6px 0 0 14px;
+	font-variant-numeric: tabular-nums;
+}
+
+#agent [data-error] {
+	color: var(--red);
+}
+
+#agent [data-delete-round] {
 	margin-top: 12px;
+}
+
+#agent dialog p,
+#agent dialog ul {
+	margin: 12px 16px;
+	padding: 0;
+}
+
+#agent dialog li {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 8px 0;
+	border-top: 1px solid var(--border);
+}
+
+#agent dialog span {
+	flex: 1;
+	white-space: pre-line;
+	overflow-wrap: anywhere;
 }
 
 #agent [role="log"]>div+div {
 	margin-top: 16px;
 }
 
-#agent details fieldset {
+#agent form fieldset {
 	display: grid;
 	gap: 6px;
 	margin: 8px 0 0;
@@ -757,13 +807,15 @@ fieldset small button:disabled {
 	border: 0;
 }
 
-#agent details input {
+#agent form input {
 	display: block;
 	width: 100%;
 }
 
 #agent article p {
 	margin: 4px 0 0;
+	color: var(--text);
+	font-size: 13px;
 	overflow-wrap: anywhere;
 	white-space: pre-wrap;
 }
@@ -796,8 +848,15 @@ textarea {
 	background: var(--surface);
 }
 
-form button {
-	justify-self: end;
+textarea:focus {
+	border-color: var(--blue);
+	outline: 1px solid var(--blue);
+}
+
+#agent form footer {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
 }
 
 body>footer {
@@ -813,7 +872,7 @@ body>footer {
 
 @media (max-width: 1350px) and (min-width: 901px) {
 	.workbench {
-		grid-template-columns: 160px minmax(0, 1fr) 246px 280px;
+		grid-template-columns: 160px minmax(0, 1fr) 246px clamp(280px, 26vw, 320px);
 	}
 }
 
