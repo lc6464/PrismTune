@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 
+from ..image.io import IMAGE_FORMATS
 from ..image.metrics import ImageMetrics
 from .parameters import ImageParameters
 from .project import ProjectSnapshot, SourceFormat, SourceImageInfo
@@ -143,7 +144,8 @@ class ProjectFile(_FileModel):
     schema_version: int
     # 磁盘项目标识跨会话保持稳定，ImageProject.project_id 则在每次打开时重新分配
     project_id: UUID
-    source_path: str
+    name: str
+    created_at: _UtcDatetime
     source_format: SourceFormat
     source_image: SourceImageInfo
     original_metrics: ImageMetrics
@@ -153,6 +155,11 @@ class ProjectFile(_FileModel):
     # 生成时间随建议保留，updated_at 随项目保存更新，两者均表示绝对时刻
     suggestion_metadata: SuggestionMetadata | None
     updated_at: _UtcDatetime
+
+    @property
+    def source_filename(self) -> str:
+        """项目目录与项目包中按原图格式固定的文件名"""
+        return f"original.{IMAGE_FORMATS[self.source_format].extension}"
 
     @field_validator("schema_version")
     @classmethod
@@ -165,27 +172,14 @@ class ProjectFile(_FileModel):
             )
         return value
 
-    @field_validator("source_path")
+    @field_validator("name")
     @classmethod
-    def _validate_source_path(cls, value: str) -> str:
-        """校验原始图像相对路径，限制为项目目录内的规范相对文件路径"""
-        if not value or value.strip() != value:
-            raise ValueError("原始图像路径不能为空或包含首尾空白")
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError as error:
-            raise ValueError("原始图像路径包含无法编码为 UTF-8 的字符") from error
-        if "\\" in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-            raise ValueError("原始图像路径包含非法分隔符或控制字符")
-        if value.startswith("/") or value.endswith("/"):
-            raise ValueError("原始图像路径必须是项目内的相对文件路径")
-
-        parts = value.split("/")
-        if ":" in parts[0]:
-            raise ValueError("原始图像路径不能包含盘符")
-        if any(part in ("", ".", "..") for part in parts):
-            raise ValueError("原始图像路径不能包含空路径段或上级目录引用")
-        return value
+    def _validate_name(cls, value: str) -> str:
+        """去除项目名称首尾空白并校验显示文本"""
+        name = value.strip()
+        if not 1 <= len(name) <= 128 or not name.isprintable():
+            raise ValueError("项目名称须为 1 至 128 个可打印字符")
+        return name
 
     @field_validator("source_image", "original_metrics", "neutral_parameters")
     @classmethod
@@ -268,13 +262,15 @@ class ProjectFile(_FileModel):
         snapshot: ProjectSnapshot,
         *,
         project_id: UUID,
-        source_path: str,
+        name: str,
+        created_at: datetime | None = None,
         suggestion_metadata: SuggestionMetadata | None = None,
         updated_at: datetime | None = None,
     ) -> Self:
         """从活动项目快照构造项目文件模型
 
-        调用方传入磁盘项目的稳定 project_id。原图格式取自解码结果，HEIC 统一记为 HEIF。
+        新建时创建时间默认为本次保存时间，更新时沿用磁盘项目的 project_id 和 created_at。
+        原图格式取自解码结果，HEIC 统一记为 HEIF。
         已有建议时须传入对应的 suggestion_metadata，后续编辑沿用原记录，直至重新生成建议。
         updated_at 省略时使用当前 UTC 时间，传入带时区的时间时统一换算为 UTC。
         """
@@ -286,7 +282,8 @@ class ProjectFile(_FileModel):
             {
                 "schema_version": PROJECT_FILE_SCHEMA_VERSION,
                 "project_id": project_id,
-                "source_path": source_path,
+                "name": name,
+                "created_at": created_at if created_at is not None else timestamp,
                 "source_format": snapshot.source_format,
                 "source_image": snapshot.source_image,
                 "original_metrics": snapshot.original_metrics,

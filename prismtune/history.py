@@ -7,6 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .models.parameters import ImageParameters
 
+# 新建项目默认使用最大历史容量，基线单独保留
+MAX_HISTORY_ENTRIES = 100
+
 
 class HistoryEntry(BaseModel):
     """具有稳定标识的参数快照"""
@@ -31,7 +34,8 @@ class ParameterHistory(BaseModel):
     baseline: HistoryEntry
     entries: tuple[HistoryEntry, ...]
     cursor: int = Field(ge=0)
-    limit: int = Field(ge=1)
+    # 历史容量也限制预览缓存的条目数，恢复空历史时同样需要约束上限
+    limit: int = Field(ge=1, le=MAX_HISTORY_ENTRIES)
 
     @model_validator(mode="after")
     def validate_bounds(self) -> Self:

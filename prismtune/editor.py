@@ -2,7 +2,7 @@
 
 from uuid import uuid4
 
-from .history import HistoryEntry, ParameterHistory
+from .history import MAX_HISTORY_ENTRIES, HistoryEntry, ParameterHistory
 from .models.parameters import ImageParameters, SuggestedParameters
 from .models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from .models.snapshot import ParameterSnapshot
@@ -23,7 +23,10 @@ class ParameterEditor:
     """统一提交图像参数变更并维护操作历史与版本的编辑器"""
 
     def __init__(
-        self, history_limit: int = 100, *, snapshot: ParameterSnapshot | None = None
+        self,
+        history_limit: int = MAX_HISTORY_ENTRIES,
+        *,
+        snapshot: ParameterSnapshot | None = None,
     ) -> None:
         """创建参数编辑器或从快照恢复编辑状态
 
