@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from prismtune import project_storage as storage
 from prismtune.history import MAX_HISTORY_ENTRIES
 from prismtune.models.parameters import SuggestedParameters
-from prismtune.models.persistence import ProjectFile, SuggestionMetadata
+from prismtune.models.persistence import ProjectFile
 from prismtune.models.requests import ParameterUpdate, RevisionRequest
 from prismtune.project import ImageProject
 
@@ -25,6 +25,7 @@ from prismtune.project import ImageProject
 class ProjectStorageTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(TemporaryDirectory())) / "projects"
+        self.storage = storage.ProjectStorage(self.root)
         with Image.new("RGB", (96, 64), "red") as image, BytesIO() as buffer:
             image.save(buffer, "PNG")
             self.source = buffer.getvalue()
@@ -45,7 +46,9 @@ class ProjectStorageTests(unittest.TestCase):
         )
 
     def test_reopen_preserves_source_history_and_suggestions(self) -> None:
-        storage.create_project(self.root, self.initial, self.source)
+        self.project.disk_project = self.storage.create_project(
+            self.initial, self.source
+        )
         self.assertEqual(self.original.read_bytes(), self.source)
         self.assertEqual(
             json.loads(self.state.read_bytes()), self.initial.model_dump(mode="json")
@@ -61,28 +64,17 @@ class ProjectStorageTests(unittest.TestCase):
         suggestions = SuggestedParameters(
             exposure=0.5, gamma=1.1, contrast=0.2, denoising=None, sharpening=0.1
         )
-        editor.set_suggestions(suggestions)
-        metadata = SuggestionMetadata(
-            source_sha256=self.initial.source_image.sha256,
-            algorithm_version="test-1",
-            generated_at=self.initial.updated_at,
-        )
-        updated = ProjectFile.from_project_snapshot(
-            self.project.snapshot,
-            project_id=self.disk_id,
-            name=self.initial.name,
-            created_at=self.initial.created_at,
-            suggestion_metadata=metadata,
-        )
-        storage.save_project(self.root, updated)
-        saved, source = storage.load_project(self.root, self.disk_id)
+        self.project.set_suggestions(suggestions)
+        updated = self.project.capture_file()
+        self.storage.save_project(updated)
+        saved, source = self.storage.load_project(self.disk_id)
         self.assertEqual(saved.project_id, self.disk_id)
-        self.assertEqual(saved.suggestion_metadata, metadata)
+        self.assertEqual(saved.suggestion_metadata, updated.suggestion_metadata)
         self.assertEqual(source, self.source)
         self.assertTrue(os.path.samestat(original_stat, self.original.stat()))
         self.assertEqual(original_stat.st_mtime_ns, self.original.stat().st_mtime_ns)
 
-        reopened = ImageProject(source, parameter_snapshot=saved.parameters)
+        reopened = ImageProject.from_file(saved, source)
         self.assertNotEqual(reopened.project_id, self.project.project_id)
         self.assertEqual(reopened.editor.snapshot, editor.snapshot)
         self.assertEqual(
@@ -90,6 +82,51 @@ class ProjectStorageTests(unittest.TestCase):
         )
         redone = reopened.editor.redo(RevisionRequest(expected_revision=3))
         self.assertEqual(redone.current_parameters, latest.current_parameters)
+        self.assertEqual(
+            reopened.capture_file().suggestion_metadata, updated.suggestion_metadata
+        )
+
+    def test_library_preserves_names_across_pending_saves(self) -> None:
+        with patch.object(storage, "MAX_PROJECTS", 2):
+            first = self.storage.create_project(self.initial, self.source)
+            second = self.project.create_file(" sample ")
+            with self.assertRaises(FileExistsError):
+                self.storage.create_project(second, self.source)
+            second = self.project.create_file("另一版")
+            self.storage.create_project(second, self.source)
+            library = self.storage.list_projects()
+            self.assertEqual(
+                library.matching_source(first.source_image.sha256), library.projects
+            )
+            self.assertEqual(len(library.projects), 2)
+            with self.assertRaises(ValueError):
+                self.storage.create_project(
+                    self.project.create_file("第三版"), self.source
+                )
+
+            with self.assertRaises(FileExistsError):
+                self.storage.rename_project(second.project_id, first.name)
+            self.storage.rename_project(first.project_id, "原始版本")
+            self.storage.save_project(self.changed)
+            saved, _ = self.storage.load_project(first.project_id)
+            self.assertEqual(saved.name, "原始版本")
+            self.storage.delete_project(second.project_id)
+            self.assertEqual(self.storage.list_projects().projects, (saved.summary,))
+            self.storage.create_project(second, self.source)
+
+    def test_unavailable_project_does_not_hide_healthy_projects(self) -> None:
+        self.storage.create_project(self.initial, self.source)
+        broken = uuid4()
+        (self.root / str(broken)).mkdir()
+        extra = self.directory / "note.txt"
+        extra.write_text("保留", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.storage.delete_project(self.disk_id)
+        self.assertTrue(extra.exists())
+        # 外部新增的损坏目录在服务重启重建索引时发现
+        library = storage.ProjectStorage(self.root).list_projects()
+        self.assertEqual(library.unavailable, (broken,))
+        self.assertEqual(library.projects, (self.initial.summary,))
 
     def test_creation_uses_fixed_filename_and_checks_digest(self) -> None:
         for kind, extension in (
@@ -102,29 +139,29 @@ class ProjectStorageTests(unittest.TestCase):
                 project = self.initial.model_copy(update={"source_format": kind})
                 self.assertEqual(project.source_filename, f"original.{extension}")
         with self.assertRaises(ValueError):
-            storage.create_project(self.root, self.initial, self.source + b"x")
+            self.storage.create_project(self.initial, self.source + b"x")
         self.assertFalse(self.directory.exists())
 
     def test_duplicate_creation_preserves_even_an_empty_directory(self) -> None:
         self.directory.mkdir(parents=True)
         with self.assertRaises(FileExistsError):
-            storage.create_project(self.root, self.initial, self.source)
+            self.storage.create_project(self.initial, self.source)
         self.assertEqual(list(self.directory.iterdir()), [])
         self.directory.rmdir()
-        storage.create_project(self.root, self.initial, self.source)
+        self.storage.create_project(self.initial, self.source)
         # 目标已存在时，即使磁盘无法写入，也应直接报告项目冲突
         with (
             patch.object(os, "fsync", side_effect=PermissionError),
             self.assertRaises(FileExistsError),
         ):
-            storage.create_project(self.root, self.changed, self.source)
-        saved, _ = storage.load_project(self.root, self.disk_id)
+            self.storage.create_project(self.changed, self.source)
+        saved, _ = self.storage.load_project(self.disk_id)
         self.assertEqual(saved, self.initial)
         self.assertEqual(list(self.root.iterdir()), [self.directory])
 
     def test_save_preserves_creation_time_and_source_binding(self) -> None:
-        storage.create_project(self.root, self.initial, self.source)
-        saved, _ = storage.load_project(self.root, self.disk_id)
+        self.storage.create_project(self.initial, self.source)
+        saved, _ = self.storage.load_project(self.disk_id)
         before = self.state.read_bytes()
         other = saved.source_image.model_copy(update={"sha256": "0" * 64})
         for field, value in (
@@ -134,21 +171,19 @@ class ProjectStorageTests(unittest.TestCase):
         ):
             with self.subTest(field=field):
                 with self.assertRaises(ValueError):
-                    storage.save_project(
-                        self.root, saved.model_copy(update={field: value})
-                    )
+                    self.storage.save_project(saved.model_copy(update={field: value}))
                 self.assertEqual(self.state.read_bytes(), before)
 
     def test_invalid_copy_cannot_overwrite_valid_state(self) -> None:
-        storage.create_project(self.root, self.initial, self.source)
+        self.storage.create_project(self.initial, self.source)
         # model_copy 可以跳过字段校验，保存前仍须发现嵌套快照中的非法值
         snapshot = self.changed.parameters
         invalid = snapshot.current_parameters.model_copy(update={"gamma": 0.0})
         parameters = snapshot.model_copy(update={"current_parameters": invalid})
         broken = self.changed.model_copy(update={"parameters": parameters})
         with self.assertRaises(ValidationError):
-            storage.save_project(self.root, broken)
-        saved, _ = storage.load_project(self.root, self.disk_id)
+            self.storage.save_project(broken)
+        saved, _ = self.storage.load_project(self.disk_id)
         self.assertEqual(saved, self.initial)
 
     def test_inconsistent_history_cannot_be_published(self) -> None:
@@ -169,19 +204,18 @@ class ProjectStorageTests(unittest.TestCase):
                     self.changed.model_dump() | {"parameters": parameters}
                 )
                 root = self.root / reason
+                library = storage.ProjectStorage(root)
                 with self.assertRaises(ValueError):
-                    storage.create_project(root, broken, self.source)
+                    library.create_project(broken, self.source)
                 self.assertFalse((root / str(self.disk_id)).exists())
 
-                storage.create_project(root, self.initial, self.source)
+                library.create_project(self.initial, self.source)
                 with self.assertRaises(ValueError):
-                    storage.save_project(root, broken)
-                self.assertEqual(
-                    storage.load_project(root, self.disk_id)[0], self.initial
-                )
+                    library.save_project(broken)
+                self.assertEqual(library.load_project(self.disk_id)[0], self.initial)
 
     def test_load_and_update_reject_invalid_existing_project(self) -> None:
-        storage.create_project(self.root, self.initial, self.source)
+        self.storage.create_project(self.initial, self.source)
         data = json.loads(self.state.read_bytes())
         for reason, damaged in (
             ("损坏", b"{"),
@@ -192,24 +226,24 @@ class ProjectStorageTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.state.write_bytes(damaged)
                 with self.assertRaises(ValueError):
-                    storage.load_project(self.root, self.disk_id)
+                    self.storage.load_project(self.disk_id)
                 with self.assertRaises(ValueError):
-                    storage.save_project(self.root, self.changed)
+                    self.storage.save_project(self.changed)
                 self.assertEqual(self.state.read_bytes(), damaged)
 
     def test_missing_or_changed_source_is_not_loaded(self) -> None:
-        storage.create_project(self.root, self.initial, self.source)
+        self.storage.create_project(self.initial, self.source)
         self.original.write_bytes(self.source[:-1] + b"x")
         with self.assertRaises(ValueError):
-            storage.load_project(self.root, self.disk_id)
+            self.storage.load_project(self.disk_id)
         self.original.unlink()
         with self.assertRaises(FileNotFoundError):
-            storage.load_project(self.root, self.disk_id)
+            self.storage.load_project(self.disk_id)
         with self.assertRaises(FileNotFoundError):
-            storage.save_project(self.root, self.changed)
+            self.storage.save_project(self.changed)
 
     def test_invalid_resources_cannot_be_read_or_updated(self) -> None:
-        storage.create_project(self.root, self.initial, self.source)
+        self.storage.create_project(self.initial, self.source)
         for path in (self.state, self.original):
             with self.subTest(path=path):
                 outside = self.root / "other"
@@ -230,12 +264,12 @@ class ProjectStorageTests(unittest.TestCase):
 
     def _assert_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            storage.load_project(self.root, self.disk_id)
+            self.storage.load_project(self.disk_id)
         with self.assertRaises(ValueError):
-            storage.save_project(self.root, self.changed)
+            self.storage.save_project(self.changed)
 
     def test_hardlinked_resources_are_rejected(self) -> None:
-        storage.create_project(self.root, self.initial, self.source)
+        self.storage.create_project(self.initial, self.source)
         alias = self.root / "alias"
         for path in (self.state, self.original):
             with self.subTest(path=path):
@@ -252,7 +286,7 @@ class ProjectStorageTests(unittest.TestCase):
                     raise
                 self._assert_rejected()
                 alias.unlink()
-        self.assertEqual(storage.load_project(self.root, self.disk_id)[0], self.initial)
+        self.assertEqual(self.storage.load_project(self.disk_id)[0], self.initial)
 
     def test_byte_limits_apply_before_publication_and_on_read(self) -> None:
         # 用样本自身的字节数作边界，不在每次回归中分配大图
@@ -264,44 +298,44 @@ class ProjectStorageTests(unittest.TestCase):
         ):
             with self.subTest(resource=name), patch.object(storage, name, size - 1):
                 with self.assertRaises(ValueError):
-                    storage.create_project(self.root, self.initial, self.source)
+                    self.storage.create_project(self.initial, self.source)
                 self.assertFalse(self.directory.exists())
 
         with (
             patch.object(storage, "MAX_INPUT_BYTES", source_size),
             patch.object(storage, "_MAX_PROJECT_JSON_BYTES", json_size),
         ):
-            storage.create_project(self.root, self.initial, self.source)
-            saved, _ = storage.load_project(self.root, self.disk_id)
+            self.storage.create_project(self.initial, self.source)
+            saved, _ = self.storage.load_project(self.disk_id)
             self.assertEqual(saved, self.initial)
             # 比原文件多出小数秒，旧文件仍符合上限
             larger = self.initial.model_copy(
                 update={"updated_at": self.initial.updated_at.replace(microsecond=1)}
             )
             with self.assertRaises(ValueError):
-                storage.save_project(self.root, larger)
-            saved, _ = storage.load_project(self.root, self.disk_id)
+                self.storage.save_project(larger)
+            saved, _ = self.storage.load_project(self.disk_id)
             self.assertEqual(saved, self.initial)
             self.state.write_bytes(self.state.read_bytes() + b" ")
             with self.assertRaises(ValueError):
-                storage.load_project(self.root, self.disk_id)
+                self.storage.load_project(self.disk_id)
             self.state.write_bytes(self.initial.model_dump_json().encode())
             self.original.write_bytes(self.source + b"x")
             with self.assertRaises(ValueError):
-                storage.save_project(self.root, self.initial)
+                self.storage.save_project(self.initial)
             with self.assertRaises(ValueError):
-                storage.load_project(self.root, self.disk_id)
+                self.storage.load_project(self.disk_id)
 
     def test_history_capacity_is_bounded_even_for_an_empty_history(self) -> None:
-        storage.create_project(self.root, self.initial, self.source)
-        saved, source = storage.load_project(self.root, self.disk_id)
+        self.storage.create_project(self.initial, self.source)
+        saved, source = self.storage.load_project(self.disk_id)
         reopened = ImageProject(source, parameter_snapshot=saved.parameters)
         self.assertEqual(reopened.editor.snapshot.history.limit, MAX_HISTORY_ENTRIES)
         payload = json.loads(self.state.read_bytes())
         payload["parameters"]["history"]["limit"] = MAX_HISTORY_ENTRIES + 1
         self.state.write_text(json.dumps(payload), encoding="utf-8")
         with self.assertRaises(ValueError):
-            storage.load_project(self.root, self.disk_id)
+            self.storage.load_project(self.disk_id)
 
     def test_failed_creation_leaves_no_partial_project_and_can_retry(self) -> None:
         for operation in (
@@ -309,20 +343,20 @@ class ProjectStorageTests(unittest.TestCase):
             patch.object(Path, "rename", side_effect=OSError),
         ):
             with operation, self.assertRaises(OSError):
-                storage.create_project(self.root, self.initial, self.source)
+                self.storage.create_project(self.initial, self.source)
             self.assertEqual(list(self.root.iterdir()), [])
-        storage.create_project(self.root, self.initial, self.source)
-        saved, _ = storage.load_project(self.root, self.disk_id)
+        self.storage.create_project(self.initial, self.source)
+        saved, _ = self.storage.load_project(self.disk_id)
         self.assertEqual(saved, self.initial)
 
     def test_failed_update_preserves_previous_file_and_can_retry(self) -> None:
-        storage.create_project(self.root, self.initial, self.source)
+        self.storage.create_project(self.initial, self.source)
         before = self.state.read_bytes()
         for operation in ("fsync", "replace"):
             with self.subTest(operation=operation):
                 with patch.object(os, operation, side_effect=OSError):
                     with self.assertRaises(OSError) as caught:
-                        storage.save_project(self.root, self.changed)
+                        self.storage.save_project(self.changed)
                 self.assertNotIsInstance(
                     caught.exception, storage.ProjectDurabilityError
                 )
@@ -330,10 +364,10 @@ class ProjectStorageTests(unittest.TestCase):
                 self.assertEqual(
                     set(self.directory.iterdir()), {self.original, self.state}
                 )
-                saved, _ = storage.load_project(self.root, self.disk_id)
+                saved, _ = self.storage.load_project(self.disk_id)
                 self.assertEqual(saved, self.initial)
-        storage.save_project(self.root, self.changed)
-        self.assertEqual(storage.load_project(self.root, self.disk_id)[0], self.changed)
+        self.storage.save_project(self.changed)
+        self.assertEqual(self.storage.load_project(self.disk_id)[0], self.changed)
 
     def test_directory_sync_failure_reports_already_published_state(self) -> None:
         def fail_root_sync(path: Path) -> None:
@@ -342,9 +376,10 @@ class ProjectStorageTests(unittest.TestCase):
 
         with patch.object(storage, "_sync_directory", fail_root_sync):
             with self.assertRaises(storage.ProjectDurabilityError):
-                storage.create_project(self.root, self.initial, self.source)
-        self.assertEqual(storage.load_project(self.root, self.disk_id)[0], self.initial)
+                self.storage.create_project(self.initial, self.source)
+        self.assertEqual(self.storage.load_project(self.disk_id)[0], self.initial)
         with patch.object(storage, "_sync_directory", side_effect=OSError):
             with self.assertRaises(storage.ProjectDurabilityError):
-                storage.save_project(self.root, self.changed)
-        self.assertEqual(storage.load_project(self.root, self.disk_id)[0], self.changed)
+                self.storage.save_project(self.changed)
+        self.assertEqual(self.storage.load_project(self.disk_id)[0], self.changed)
+        self.assertEqual(self.storage.list_projects().projects, (self.changed.summary,))

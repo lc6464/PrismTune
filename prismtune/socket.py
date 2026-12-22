@@ -6,6 +6,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from functools import partial
+from pathlib import Path
 from threading import Event
 from uuid import UUID, uuid4
 
@@ -24,6 +25,7 @@ from .image.io import (
     ImageEncoder,
 )
 from .models.parameters import ImageParameters
+from .models.persistence import ProjectFile
 from .models.requests import (
     ExportRequest,
     HistoryRestore,
@@ -33,9 +35,10 @@ from .models.requests import (
 from .models.snapshot import ParameterSnapshot
 from .models.socket import SocketEvent, SocketRequest
 from .project import ImageProject
+from .project_storage import ProjectStorage
 
 type SocketHandler = Callable[[ClientConnection, SocketRequest], Awaitable[None]]
-type AutosaveScheduler = Callable[[ImageProject, ParameterSnapshot], None]
+type AutosaveScheduler = Callable[[ProjectFile], None]
 
 # 向单个客户端发送后台事件的最长等待时间，单位为秒
 _NOTIFY_TIMEOUT = 5
@@ -68,6 +71,7 @@ class SocketServer:
     def __init__(
         self,
         *,
+        storage: ProjectStorage | None = None,
         schedule_autosave: AutosaveScheduler | None = None,
     ) -> None:
         # 参数定义与可用编码器在服务启动时确定，所有连接共用
@@ -90,6 +94,9 @@ class SocketServer:
         self.exports = ExportManager(self._notify)
         self.connections: set[ClientConnection] = set()
         self.active_project: ImageProject | None = None
+        self.storage = (
+            storage if storage is not None else ProjectStorage(Path("data/projects"))
+        )
         self._schedule_autosave = schedule_autosave
         self._suggestion_task: asyncio.Task[None] | None = None
 
@@ -108,6 +115,7 @@ class SocketServer:
             ),
             "export.cancel": self.handle_export_cancel,
             "project.get_state": self.handle_project_get_state,
+            "project.list": self.handle_project_list,
             "parameters.set": self._edit_handler(
                 ParameterUpdate, ParameterEditor.commit
             ),
@@ -283,8 +291,8 @@ class SocketServer:
                     if project is not self.active_project:
                         continue
                     project.suggestion_status = "idle"
-                    snapshot = project.editor.set_suggestions(suggestions)
-                    self._notify_autosave(project, snapshot)
+                    project.set_suggestions(suggestions)
+                    self._notify_autosave(project)
                 self._schedule_broadcast()
                 return
         finally:
@@ -325,7 +333,7 @@ class SocketServer:
         if current is previous:
             return current
 
-        self._notify_autosave(project, current)
+        self._notify_autosave(project)
         # 缓存命中时快照已包含预览，未命中时先发布参数与历史
         self._schedule_broadcast()
         if self._preview_cancel is not None:
@@ -333,16 +341,16 @@ class SocketServer:
         self.schedule_preview()
         return current
 
-    def _notify_autosave(
-        self, project: ImageProject, snapshot: ParameterSnapshot
-    ) -> None:
-        """登记编辑或建议更新后的快照，由持久化层防抖写入"""
-        if self._schedule_autosave is not None:
-            try:
-                self._schedule_autosave(project, snapshot)
-            except Exception:
-                # 快照已生效，登记失败时仍需向客户端同步状态
-                logging.getLogger(__name__).exception("登记项目自动保存任务失败")
+    def _notify_autosave(self, project: ImageProject) -> None:
+        """登记已绑定项目的文件快照，由持久化层防抖写入"""
+        if self._schedule_autosave is None or project.disk_project is None:
+            return
+        try:
+            # 同一编辑版本可能先后收到不同建议，登记时一并固定建议元数据
+            self._schedule_autosave(project.capture_file())
+        except Exception:
+            # 快照已生效，登记失败时仍需向客户端同步状态
+            logging.getLogger(__name__).exception("登记项目自动保存任务失败")
 
     def schedule_preview(self) -> None:
         """为当前缺失的预览启动渲染，也可在渲染失败后重新调度"""
@@ -502,6 +510,33 @@ class SocketServer:
             if isinstance(result, ParameterSnapshot):
                 result = {"revision": result.revision}
             await connection.send_response(request.id, result)
+
+    async def handle_project_list(
+        self, connection: ClientConnection, request: SocketRequest
+    ) -> None:
+        """向获准访问本地项目库的客户端返回项目列表"""
+        if connection not in self.connections or not can_write_project(
+            connection.websocket
+        ):
+            await connection.send_failure(
+                request.id, "FORBIDDEN", "当前仅支持本机访问项目库"
+            )
+            return
+        try:
+            library = await asyncio.to_thread(self.storage.list_projects)
+        except OSError:
+            logging.getLogger(__name__).exception("读取项目库失败")
+            await connection.send_failure(
+                request.id, "LIBRARY_UNAVAILABLE", "无法读取项目库"
+            )
+            return
+
+        # 扫描期间可能切换项目，响应时再读取当前绑定的磁盘标识
+        active = self.active_project
+        disk = active.disk_project if active is not None else None
+        payload = library.model_dump(mode="json")
+        payload["active_project_id"] = str(disk.project_id) if disk else None
+        await connection.send_response(request.id, payload)
 
     async def handle_project_get_state(
         self, connection: ClientConnection, request: SocketRequest

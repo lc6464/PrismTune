@@ -130,7 +130,41 @@ class ParameterBounds(_FileModel):
         )
 
 
-class ProjectFile(_FileModel):
+class ProjectSummary(_FileModel):
+    """项目库中用于显示、按名称查重和匹配原图的磁盘项目摘要"""
+
+    project_id: UUID
+    name: str
+    created_at: _UtcDatetime
+    updated_at: _UtcDatetime
+    source_format: SourceFormat
+    source_image: SourceImageInfo
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        """去除项目名称首尾空白并校验显示文本"""
+        name = value.strip()
+        if not 1 <= len(name) <= 128 or not name.isprintable():
+            raise ValueError("项目名称须为 1 至 128 个可打印字符")
+        return name
+
+
+class ProjectLibrary(_FileModel):
+    """按修改时间降序排列的项目摘要及无法读取的项目标识"""
+
+    projects: tuple[ProjectSummary, ...]
+    unavailable: tuple[UUID, ...]
+    limit: int
+
+    def matching_source(self, digest: str) -> tuple[ProjectSummary, ...]:
+        """从本次列表中找出使用同一份原图的项目"""
+        return tuple(
+            item for item in self.projects if item.source_image.sha256 == digest
+        )
+
+
+class ProjectFile(ProjectSummary):
     """记录原图信息、编辑状态与建议生成信息的 project.json 文件模型
 
     每个字段都须显式保存。尚无建议时，parameters.suggested_parameters 和 suggestion_metadata 均为 null。
@@ -138,23 +172,22 @@ class ProjectFile(_FileModel):
     原图指标记录保存时的分析结果，打开项目时由 ImageProject 重新计算。
 
     解析文件时校验字段及其关联约束。写入磁盘和恢复编辑器时还须核对历史标识唯一性及当前参数与游标的一致性。
-    恢复时可将 parameters 直接传给 ImageProject 的 parameter_snapshot 参数。
+    磁盘项目标识跨会话保持稳定，ImageProject.project_id 则在每次打开时重新分配。
     """
 
     schema_version: int
-    # 磁盘项目标识跨会话保持稳定，ImageProject.project_id 则在每次打开时重新分配
-    project_id: UUID
-    name: str
-    created_at: _UtcDatetime
-    source_format: SourceFormat
-    source_image: SourceImageInfo
     original_metrics: ImageMetrics
     neutral_parameters: ImageParameters
     parameter_bounds: ParameterBounds
     parameters: ParameterSnapshot
     # 生成时间随建议保留，updated_at 随项目保存更新，两者均表示绝对时刻
     suggestion_metadata: SuggestionMetadata | None
-    updated_at: _UtcDatetime
+
+    @property
+    def summary(self) -> ProjectSummary:
+        """用于项目列表和运行时绑定的摘要，省去历史和统计数据"""
+        fields = self.model_dump(include=set(ProjectSummary.model_fields))
+        return ProjectSummary.model_validate(fields)
 
     @property
     def source_filename(self) -> str:
@@ -171,15 +204,6 @@ class ProjectFile(_FileModel):
                 f"不支持的项目文件格式版本：{value}（当前支持版本：{PROJECT_FILE_SCHEMA_VERSION}）"
             )
         return value
-
-    @field_validator("name")
-    @classmethod
-    def _validate_name(cls, value: str) -> str:
-        """去除项目名称首尾空白并校验显示文本"""
-        name = value.strip()
-        if not 1 <= len(name) <= 128 or not name.isprintable():
-            raise ValueError("项目名称须为 1 至 128 个可打印字符")
-        return name
 
     @field_validator("source_image", "original_metrics", "neutral_parameters")
     @classmethod

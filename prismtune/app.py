@@ -1,5 +1,7 @@
 import asyncio
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from uuid import UUID
@@ -31,12 +33,21 @@ class FrontendFiles(StaticFiles):
 
 
 def create_app() -> FastAPI:
-    """创建 PrismTune Web 应用"""
-    app = FastAPI(title="PrismTune")
-    frontend = FrontendFiles(directory=FRONTEND_DIR, html=True)
-
-    # 每个应用实例独立持有连接集合与活动项目
+    """创建共享同一活动项目和项目库的 HTTP 与 WebSocket 应用"""
     socket_server = SocketServer()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+        """启动时在工作线程建立项目库索引"""
+        try:
+            await asyncio.to_thread(socket_server.storage.list_projects)
+        except OSError:
+            # 目录暂时不可读时仍可编辑内存项目，下次访问项目库时重试
+            logging.getLogger(__name__).exception("初始化项目库失败")
+        yield
+
+    app = FastAPI(title="PrismTune", lifespan=lifespan)
+    frontend = FrontendFiles(directory=FRONTEND_DIR, html=True)
     app.state.socket_server = socket_server
 
     # 路由按 ASGI 协议类型匹配，根 WebSocket 与 HTTP 首页共用路径

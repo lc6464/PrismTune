@@ -3,9 +3,10 @@
 import asyncio
 import json
 from collections import OrderedDict
+from datetime import datetime, timezone
 from hashlib import sha256
 from threading import Event
-from typing import NamedTuple
+from typing import NamedTuple, Self
 from uuid import UUID, uuid4
 
 import numpy as np
@@ -17,6 +18,7 @@ from .image.pipeline import render_image
 from .image.preview import prepare_preview_from_bytes
 from .image.suggestions.pipeline import suggest_parameters
 from .models.parameters import ImageParameters, SuggestedParameters
+from .models.persistence import ProjectFile, ProjectSummary, SuggestionMetadata
 from .models.project import (
     PreviewSnapshot,
     ProjectSnapshot,
@@ -29,6 +31,8 @@ from .models.snapshot import ParameterSnapshot
 _NEUTRAL_PARAMETERS = ImageParameters()
 # 插入新预览前，历史预览的 WebP 数据最多保留 50 MiB
 _PREVIEW_CACHE_BYTE_LIMIT = 50 * 1024 * 1024
+# 标识生成建议的算法组合，既有项目沿用生成时记录的版本
+_SUGGESTION_VERSION = "1"
 
 
 class PreviewResult(NamedTuple):
@@ -53,6 +57,9 @@ class ImageProject:
         self.editor = ParameterEditor(snapshot=parameter_snapshot)
         self._project_id = uuid4()
         self.suggestion_status: SuggestionStatus = "idle"
+        self._suggestion_metadata: SuggestionMetadata | None = None
+        # 上传预览可独立于磁盘项目存在，首次创建或重新打开后才绑定
+        self.disk_project: ProjectSummary | None = None
 
         # 从原始文件逐通道缩图，省去全分辨率三通道浮点数组
         # 保留只读预览源图，后续调节均从同一份像素数据开始
@@ -86,6 +93,52 @@ class ImageProject:
                 raise RuntimeError("恢复项目时未生成当前参数预览")
             self._preview_cache[parameters] = initial
         self._failed_preview_revision: int | None = None
+
+    @classmethod
+    def from_file(cls, project_file: ProjectFile, data: bytes) -> Self:
+        """从磁盘项目恢复编辑状态和建议来源，重新生成首帧与原图指标"""
+        project = cls(data, parameter_snapshot=project_file.parameters)
+        if (
+            project._source_format != project_file.source_format
+            or project._source_image != project_file.source_image
+        ):
+            raise ValueError("原图信息与项目文件不一致")
+        project.disk_project = project_file.summary
+        project._suggestion_metadata = project_file.suggestion_metadata
+        return project
+
+    def create_file(self, name: str) -> ProjectFile:
+        """为新项目分配磁盘标识并生成首次写入的文件快照"""
+        if self.disk_project is not None:
+            raise ValueError("当前项目已绑定磁盘项目")
+        return ProjectFile.from_project_snapshot(
+            self.snapshot,
+            project_id=uuid4(),
+            name=name,
+            suggestion_metadata=self._suggestion_metadata,
+        )
+
+    def capture_file(self) -> ProjectFile:
+        """在同一次编辑提交中捕获磁盘身份、参数和对应的建议生成信息"""
+        disk = self.disk_project
+        if disk is None:
+            raise ValueError("当前项目尚未绑定磁盘项目")
+        return ProjectFile.from_project_snapshot(
+            self.snapshot,
+            project_id=disk.project_id,
+            name=disk.name,
+            created_at=disk.created_at,
+            suggestion_metadata=self._suggestion_metadata,
+        )
+
+    def set_suggestions(self, suggestions: SuggestedParameters) -> None:
+        """接收当前原图的建议结果并记录生成时间与算法版本"""
+        self._suggestion_metadata = SuggestionMetadata(
+            source_sha256=self._source_image.sha256,
+            algorithm_version=_SUGGESTION_VERSION,
+            generated_at=datetime.now(timezone.utc),
+        )
+        self.editor.set_suggestions(suggestions)
 
     @property
     def project_id(self) -> UUID:
