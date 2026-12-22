@@ -6,8 +6,9 @@ from colour.models import eotf_sRGB
 
 from .validation import validate_image
 
-# 从线性 sRGB -> XYZ 矩阵取 Y 行，统一两种计算的通道权重
-_LUMINANCE_WEIGHTS = RGB_COLOURSPACES["sRGB"].matrix_RGB_to_XYZ[1].astype(np.float32)
+# 从线性 sRGB -> XYZ 矩阵取 Y 行，灰度、相对亮度与饱和度调节共用通道权重
+LUMINANCE_WEIGHTS = RGB_COLOURSPACES["sRGB"].matrix_RGB_to_XYZ[1].astype(np.float32)
+LUMINANCE_WEIGHTS.flags.writeable = False
 
 
 def srgb_to_luma(image: np.ndarray, *, validate: bool = True) -> np.ndarray:
@@ -22,7 +23,7 @@ def srgb_to_luma(image: np.ndarray, *, validate: bool = True) -> np.ndarray:
         validate_image(image)
 
     # 直接对 sRGB 编码通道加权，计算灰度图
-    return np.matmul(image, _LUMINANCE_WEIGHTS)
+    return np.matmul(image, LUMINANCE_WEIGHTS)
 
 
 def srgb_to_luminance(image: np.ndarray, *, validate: bool = True) -> np.ndarray:
@@ -39,4 +40,4 @@ def srgb_to_luminance(image: np.ndarray, *, validate: bool = True) -> np.ndarray
     # 使用标准 sRGB 传递函数将输入解码为线性 sRGB
     linear_rgb = eotf_sRGB(image)
     # 对线性 sRGB 通道加权，计算线性相对亮度图
-    return np.matmul(linear_rgb, _LUMINANCE_WEIGHTS).astype(np.float32)
+    return np.matmul(linear_rgb, LUMINANCE_WEIGHTS).astype(np.float32)

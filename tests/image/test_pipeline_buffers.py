@@ -1,4 +1,4 @@
-"""图像算法与管线的工作缓冲区、入口校验和分块数值测试"""
+"""图像算法与管线的工作缓冲区、入口校验和并行变换数值测试"""
 
 import unittest
 from contextlib import ExitStack
@@ -19,6 +19,7 @@ from prismtune.image.algorithms import (
     gaussian_blur,
     unsharp_mask,
 )
+from prismtune.image.core import srgb_to_luma
 from prismtune.models.parameters import ImageParameters
 
 
@@ -121,8 +122,11 @@ class PipelineBufferTests(unittest.TestCase):
                     self.assertIs(output, image)
                     np.testing.assert_array_equal(output, reference)
 
-    def test_tone_blocks_match_whole_array_colour_transforms(self) -> None:
+    def test_parallel_tone_matches_colour_and_luma_transforms(self) -> None:
         source = np.linspace(-0.2, 1.4, 9 * 5 * 3, dtype=np.float32).reshape(9, 5, 3)
+        # 覆盖 Colour 的编码域分段点及其两侧的相邻 float32 值
+        threshold = np.float32(0.0031308 * 12.92)
+        source[0, 0] = np.nextafter(threshold, np.array([0, threshold, 1], dtype=np.float32))
         linear = eotf_sRGB(source)
         balanced = eotf_inverse_sRGB(linear * [0.5, 1, 2]).astype(np.float32)
         linear *= 2.0
@@ -130,22 +134,30 @@ class PipelineBufferTests(unittest.TestCase):
         gamma = gamma_function(
             source, exponent=0.5, negative_number_handling="Mirror"
         ).astype(np.float32)
-        with patch("prismtune.image.algorithms.tone._TRANSFORM_BLOCK_PIXELS", 12):
-            for operation, reference in (
-                (lambda image: adjust_exposure(image, 1.0, output_buffer=image), exposure),
-                (lambda image: adjust_gamma(image, 2.0, output_buffer=image), gamma),
-                (
-                    lambda image: adjust_white_balance(image, 0.5, 1, 2, output_buffer=image),
-                    balanced,
-                ),
-                (
-                    lambda image: adjust_saturation(image, 1.5, output_buffer=image),
-                    adjust_saturation(source, 1.5),
-                ),
-            ):
-                image = source.copy()
-                self.assertIs(operation(image), image)
-                np.testing.assert_array_equal(image, reference)
+        luma = srgb_to_luma(source, validate=False)[..., None]
+        saturated = luma + np.float32(1.5) * (source - luma)
+        for operation, reference in (
+            (lambda image: adjust_exposure(image, 1.0, output_buffer=image), exposure),
+            (lambda image: adjust_gamma(image, 2.0, output_buffer=image), gamma),
+            (
+                lambda image: adjust_white_balance(image, 0.5, 1, 2, output_buffer=image),
+                balanced,
+            ),
+            (
+                lambda image: adjust_saturation(image, 1.5, output_buffer=image),
+                saturated,
+            ),
+        ):
+            image = source.copy()
+            self.assertIs(operation(image), image)
+            np.testing.assert_array_equal(image, reference)
+
+    def test_parallel_tone_reports_float32_overflow(self) -> None:
+        source = np.zeros((32, 8, 3), dtype=np.float32)
+        source[15, 3, 0] = np.finfo(np.float32).max
+        for operation, value in ((adjust_exposure, 1.0), (adjust_gamma, 0.5)):
+            with self.subTest(operation=operation.__name__), self.assertRaises(FloatingPointError):
+                operation(source, value)
 
     def test_render_image_in_place_rejects_invalid_type_and_readonly_source(
         self,

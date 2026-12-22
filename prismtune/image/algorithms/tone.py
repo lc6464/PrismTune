@@ -3,12 +3,14 @@
 import math
 
 import numpy as np
-from colour.models import eotf_inverse_sRGB, eotf_sRGB, gamma_function
+from numba import jit, prange
 
-from ..core import copy_image, prepare_output_buffer, srgb_to_luma
+from ..core import copy_image, prepare_output_buffer
+from ..core.luminance import LUMINANCE_WEIGHTS
 
-# Colour 转换保留 float64 计算精度，按行分块限制其临时数组规模
-_TRANSFORM_BLOCK_PIXELS = 65_536
+# 沿用 Colour 的 sRGB 分段点，编码域阈值由线性域阈值换算
+_LINEAR_THRESHOLD = 0.0031308
+_ENCODED_THRESHOLD = 12.92 * _LINEAR_THRESHOLD
 
 
 def validate_exposure_parameters(exposure: float) -> None:
@@ -55,22 +57,81 @@ def validate_saturation_parameters(saturation: float) -> None:
         raise ValueError("saturation 必须非负且为有限值")
 
 
+@jit(nogil=True, cache=True, parallel=True)
 def _apply_linear_gain(
     image: np.ndarray,
-    gain: float | tuple[float, float, float],
+    gains: tuple[float, float, float],
     output_buffer: np.ndarray,
 ) -> np.ndarray:
-    """在线性 sRGB 域应用统一曝光倍率或按 RGB 顺序分别缩放三个通道"""
-    block_rows = max(1, _TRANSFORM_BLOCK_PIXELS // image.shape[1])
-    # 每块独立解码、缩放、编码，完成后即可覆盖对应输入行
-    with np.errstate(over="raise", invalid="raise"):
-        for start_row in range(0, image.shape[0], block_rows):
-            image_block = image[start_row : start_row + block_rows]
-            linear_rgb = eotf_sRGB(image_block)
-            np.multiply(linear_rgb, gain, out=linear_rgb)
-            output_buffer[start_row : start_row + block_rows] = eotf_inverse_sRGB(
-                linear_rgb
-            ).astype(np.float32)
+    """按行并行应用线性 RGB 增益，曝光补偿时三个通道使用同一倍率
+
+    每个通道以 float64 完成 sRGB 解码、缩放和编码，写回时转换为 float32。
+    负值沿用传递函数的线性段，越界高光仍可由后续调节恢复。
+    """
+    overflow_count = 0
+    for y in prange(image.shape[0]):
+        for x in range(image.shape[1]):
+            for channel in range(3):
+                value = np.float64(image[y, x, channel])
+                if value <= _ENCODED_THRESHOLD:
+                    linear = value / 12.92
+                else:
+                    linear = ((value + 0.055) / 1.055) ** 2.4
+
+                linear *= gains[channel]
+                if linear <= _LINEAR_THRESHOLD:
+                    encoded = linear * 12.92
+                else:
+                    encoded = 1.055 * linear ** (1.0 / 2.4) - 0.055
+
+                result = np.float32(encoded)
+                output_buffer[y, x, channel] = result
+                overflow_count += int(not math.isfinite(result))
+
+    # 在并行循环外统一报告溢出，避免额外扫描整幅图像
+    if overflow_count > 0:
+        raise FloatingPointError("线性增益调节结果超出 float32 有限范围")
+    return output_buffer
+
+
+@jit(nogil=True, cache=True, parallel=True)
+def _apply_gamma(
+    image: np.ndarray, exponent: float, output_buffer: np.ndarray
+) -> np.ndarray:
+    """按行计算带符号的幂函数，保持 Colour 的镜像负值扩展"""
+    overflow_count = 0
+    for y in prange(image.shape[0]):
+        for x in range(image.shape[1]):
+            for channel in range(3):
+                value = np.float64(image[y, x, channel])
+                result = np.float32(math.copysign(abs(value) ** exponent, value))
+                output_buffer[y, x, channel] = result
+                overflow_count += int(not math.isfinite(result))
+
+    if overflow_count:
+        raise FloatingPointError("Gamma 调节结果超出 float32 有限范围")
+    return output_buffer
+
+
+@jit(nogil=True, cache=True, parallel=True)
+def _apply_saturation(
+    image: np.ndarray, saturation: np.float32, output_buffer: np.ndarray
+) -> np.ndarray:
+    """按像素缩放各通道与加权灰度的差值，复用灰度转换的通道权重"""
+    for y in prange(image.shape[0]):
+        for x in range(image.shape[1]):
+            # 原地处理时须在覆盖任何通道前算出该像素的加权灰度 Y′
+            luma = (
+                image[y, x, 0] * LUMINANCE_WEIGHTS[0]
+                + image[y, x, 1] * LUMINANCE_WEIGHTS[1]
+                + image[y, x, 2] * LUMINANCE_WEIGHTS[2]
+            )
+            for channel in range(3):
+                value = image[y, x, channel]
+                # 零倍率直接写灰度，避免极端越界输入在求差时溢出
+                output_buffer[y, x, channel] = (
+                    luma if saturation == 0 else luma + saturation * (value - luma)
+                )
     return output_buffer
 
 
@@ -96,7 +157,9 @@ def adjust_white_balance(
     if red_gain == green_gain == blue_gain == 1:
         return copy_image(image, output_buffer)
 
-    return _apply_linear_gain(image, (red_gain, green_gain, blue_gain), output_buffer)
+    # 统一整数与浮点实参的类型，与曝光补偿共用同一个编译签名
+    gains = (float(red_gain), float(green_gain), float(blue_gain))
+    return _apply_linear_gain(image, gains, output_buffer)
 
 
 def adjust_saturation(
@@ -119,19 +182,7 @@ def adjust_saturation(
     if saturation == 1:
         return copy_image(image, output_buffer)
 
-    # 覆盖输入前先计算整块的加权灰度 Y′，按通道广播 Y′ + s(C − Y′)
-    block_rows = max(1, _TRANSFORM_BLOCK_PIXELS // image.shape[1])
-    for start_row in range(0, image.shape[0], block_rows):
-        rows = slice(start_row, start_row + block_rows)
-        luma = srgb_to_luma(image[rows], validate=False)[..., None]
-        block = output_buffer[rows]
-        if saturation == 0:
-            block[:] = luma
-        else:
-            np.subtract(image[rows], luma, out=block)
-            np.multiply(block, saturation, out=block)
-            np.add(block, luma, out=block)
-    return output_buffer
+    return _apply_saturation(image, np.float32(saturation), output_buffer)
 
 
 def adjust_exposure(
@@ -145,7 +196,7 @@ def adjust_exposure(
 
     image 为有限的 (H, W, 3) float32 sRGB 编码数组，允许包含越界中间值。
     exposure 以 EV 为单位，正值提亮，负值压暗，0 为中性值。
-    使用 Colour 将图像解码到线性 sRGB 域，乘以 2^exposure 后重新编码。
+    将图像解码到线性 sRGB 域，乘以 2^exposure 后重新编码。
     负值沿用 Colour 的 sRGB 传递函数扩展，输出保留高光越界值。
     output_buffer 缺省时创建新数组，指定时须为同形状的可写 float32 数组。
     输出缓冲区可与 image 完全重合或相互独立，函数返回实际写入的数组。
@@ -158,7 +209,8 @@ def adjust_exposure(
     if exposure == 0:
         return copy_image(image, output_buffer)
 
-    return _apply_linear_gain(image, math.exp2(exposure), output_buffer)
+    gain = math.exp2(exposure)
+    return _apply_linear_gain(image, (gain, gain, gain), output_buffer)
 
 
 def adjust_gamma(
@@ -172,7 +224,7 @@ def adjust_gamma(
 
     image 为有限的 (H, W, 3) float32 sRGB 编码数组，允许包含越界中间值。
     gamma 为有限正数，中性值为 1。对 (0, 1) 内的通道值，增大 gamma 提亮，减小 gamma 压暗。
-    在 sRGB 编码域通过 Colour 计算 sign(x) * abs(x)^(1/gamma)，保留负值和高光越界值。
+    在 sRGB 编码域计算 sign(x) * abs(x)^(1/gamma)，保留负值和高光越界值。
     output_buffer 缺省时创建新数组，指定时须为同形状的可写 float32 数组。
     输出缓冲区可与 image 完全重合或相互独立，函数返回实际写入的数组。
     validate 默认校验参数、图像和缓冲区，关闭时由调用方保证这些输入有效。
@@ -184,14 +236,4 @@ def adjust_gamma(
     if gamma == 1:
         return copy_image(image, output_buffer)
 
-    exponent = 1.0 / gamma
-    block_rows = max(1, _TRANSFORM_BLOCK_PIXELS // image.shape[1])
-    # 保留 Colour 的负值扩展和 float64 精度，缩小每次转换的临时数组
-    with np.errstate(over="raise", invalid="raise"):
-        for start_row in range(0, image.shape[0], block_rows):
-            output_buffer[start_row : start_row + block_rows] = gamma_function(
-                image[start_row : start_row + block_rows],
-                exponent=exponent,
-                negative_number_handling="Mirror",
-            ).astype(np.float32)
-    return output_buffer
+    return _apply_gamma(image, 1.0 / gamma, output_buffer)
