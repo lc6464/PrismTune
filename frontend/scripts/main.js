@@ -52,6 +52,7 @@ const viewer = createPreviewViewer({
 });
 
 const exporter = initializeExport({
+	connection,
 	canExport: () => synchronized && !importing && viewer.isResultReadyFor(client.snapshot),
 	getMode: viewer.getMode,
 	onStateChange: updateActionButtons,
@@ -63,7 +64,7 @@ function syncDerivedUi() {
 	syncAnalysisPanel();
 }
 
-/** 在预览、连接或下载状态变化后统一更新操作按钮 */
+/** 在预览、连接或导出状态变化后统一更新操作按钮 */
 function updateActionButtons() {
 	importButton.disabled = !synchronized || importing || exporter.isExporting();
 	importButton.textContent = importing ? "正在导入" : "导入图片";

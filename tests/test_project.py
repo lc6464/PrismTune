@@ -1,19 +1,18 @@
 """图像项目的源图、预览资源与参数版本测试"""
 
 import asyncio
-import threading
 import unittest
 from contextlib import ExitStack
 from io import BytesIO
 from unittest.mock import PropertyMock, patch
-from uuid import uuid4
 
 import imagecodecs
 import numpy as np
 from PIL import Image
 
+import prismtune.exports as exports
 import prismtune.project as project_module
-from prismtune.editor import ParameterEditor, RevisionConflictError
+from prismtune.editor import ParameterEditor
 from prismtune.image.algorithms import (
     adjust_contrast,
     adjust_exposure,
@@ -302,7 +301,7 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         grid_b = ((grid_r.astype(np.uint32) + grid_g.astype(np.uint32)) // 2).astype(
             np.uint16
         )
-        # 加入细小纹理和阶跃，使漏掉降噪或锐化能在预览像素中观察到。
+        # 加入细小纹理和阶跃，使漏掉降噪或锐化能在预览像素中观察到
         grid_b[:, width // 2 :] //= 2
         grid_b ^= np.random.default_rng(73).integers(
             0, 2048, grid_b.shape, dtype=np.uint16
@@ -336,25 +335,16 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
                 side_effect=AssertionError("导出不得读取预览源图"),
             ),
             patch.object(
-                project_module,
+                exports,
                 "render_image",
-                wraps=project_module.render_image,
+                wraps=exports.render_image,
             ) as mocked_render,
         ):
-            exported = await project.export_image(
-                state.project_id,
-                state.parameters.revision,
-                ImageEncoder("PNG", bit_depth=16),
-            )
+            job = exports.ExportJob(project, ImageEncoder("PNG", bit_depth=16))
+            exported = await asyncio.to_thread(job.render)
 
         assert exported is not None
-        self.assertEqual((exported.width, exported.height), (width, height))
-        self.assertEqual(exported.format, "PNG")
-        self.assertEqual(exported.bit_depth, 16)
-        self.assertEqual(exported.media_type, "image/png")
-        self.assertIn(state.project_id.hex[:8], exported.filename)
-        self.assertIn(f"-r{state.parameters.revision}.png", exported.filename)
-        self.assertEqual(exported.data[24], 16)
+        self.assertEqual(exported[24], 16)
 
         # 验证导出调用统一管线的参数与预期一致，且输出像素与独立全分辨率渲染完全吻合
         mocked_render.assert_called_once()
@@ -362,7 +352,7 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             mocked_render.call_args.args[1], state.parameters.current_parameters
         )
 
-        # 逐步调用独立算子作为对照，避免预览和导出同时漏掉相同的处理阶段。
+        # 逐步调用独立算子作为对照，避免预览和导出同时漏掉相同的处理阶段
         def reference(source: np.ndarray) -> np.ndarray:
             result = bilateral_filter(
                 source, radius=2, sigma_space=2.0, sigma_color=0.2 * 0.2
@@ -375,11 +365,9 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
 
         expected = reference(raw_pixels.astype(np.float32) / 65535)
         expected_u16 = np.rint(expected.astype(np.float64) * 65535).astype(np.uint16)
-        np.testing.assert_array_equal(
-            imagecodecs.png_decode(exported.data), expected_u16
-        )
+        np.testing.assert_array_equal(imagecodecs.png_decode(exported), expected_u16)
 
-        # 在有损压缩前逐像素核对，再检查缓存实际交付的 WebP。
+        # 在有损压缩前逐像素核对，再检查缓存实际交付的 WebP
         expected_preview = reference(project.source_preview)
         self.assertEqual(expected_preview.shape, (192, 1280, 3))
         encode.assert_called_once()
@@ -400,7 +388,7 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         # 原始存储 1600x200，EXIF Orientation=6 旋转后应为 200x1600
         exif = Image.Exif()
         exif[274] = 6
-        # 四个象限亮度互异，单靠长宽互换无法区分旋转方向和镜像。
+        # 四个象限亮度互异，单靠长宽互换无法区分旋转方向和镜像
         quadrants = np.array([[32, 96], [160, 224]], dtype=np.uint8)
         gray = quadrants.repeat(100, axis=0).repeat(800, axis=1)
         pixels = np.repeat(gray[:, :, None], 3, axis=2)
@@ -426,15 +414,13 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
 
         for fmt, kwargs, expected_mime in formats:
             with self.subTest(format=fmt):
-                result = await project.export_image(
-                    state.project_id,
-                    state.parameters.revision,
-                    ImageEncoder(fmt, **kwargs),
+                encoder = ImageEncoder(fmt, **kwargs)
+                result = await asyncio.to_thread(
+                    exports.ExportJob(project, encoder).render
                 )
                 assert result is not None
-                self.assertEqual(result.media_type, expected_mime)
-                self.assertEqual((result.width, result.height), (200, 1600))
-                with Image.open(BytesIO(result.data)) as output:
+                self.assertEqual(encoder.media_type, expected_mime)
+                with Image.open(BytesIO(result)) as output:
                     self.assertEqual(output.size, (200, 1600))
                     self.assertEqual(output.getexif().get(274, 1), 1)
                     decoded = np.asarray(output)
@@ -447,45 +433,16 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
                         np.rot90(quadrants, k=-1) // 64,
                     )
 
-    async def test_export_freezes_snapshot_and_rejects_stale_revision_or_project(
-        self,
-    ) -> None:
+    async def test_export_freezes_parameters_before_queueing(self) -> None:
         project = ImageProject(self.data)
-        initial = project.snapshot
-
-        # 项目标识不匹配返回 None，版本过期抛 RevisionConflictError
-        self.assertIsNone(await project.export_image(uuid4(), 0, ImageEncoder("PNG")))
-        with self.assertRaises(RevisionConflictError):
-            await project.export_image(initial.project_id, 1, ImageEncoder("PNG"))
-
-        # 导出启动后修改参数，已启动的导出必须继续使用开始时冻结的 revision=0 中性参数
-        started = asyncio.Event()
-        release = threading.Event()
-        loop = asyncio.get_running_loop()
-        original_render = project_module._render_export_bytes
-
-        def blocked_render(*args, **kwargs):
-            loop.call_soon_threadsafe(started.set)
-            self.assertTrue(release.wait(timeout=5.0))
-            return original_render(*args, **kwargs)
-
-        with patch.object(
-            project_module, "_render_export_bytes", side_effect=blocked_render
-        ):
-            task = asyncio.create_task(
-                project.export_image(initial.project_id, 0, ImageEncoder("PNG"))
-            )
-            await asyncio.wait_for(started.wait(), timeout=5.0)
-            project.editor.commit(
-                ParameterUpdate(expected_revision=0, parameters={"exposure": -2.0})
-            )
-            release.set()
-            exported = await task
-
+        job = exports.ExportJob(project, ImageEncoder("PNG"))
+        project.editor.commit(
+            ParameterUpdate(expected_revision=0, parameters={"exposure": -2.0})
+        )
+        exported = await asyncio.to_thread(job.render)
         assert exported is not None
-        self.assertEqual(exported.revision, 0)
         # 初始纯白图在中性参数下导出仍为全白 255，未混入后续 -2.0 曝光修改
-        decoded = imagecodecs.png_decode(exported.data)
+        decoded = imagecodecs.png_decode(exported)
         self.assertTrue(np.all(decoded == 255))
         # 项目状态保持 revision=1 不受导出影响
         self.assertEqual(project.snapshot.parameters.revision, 1)
@@ -497,23 +454,23 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
         before_cache_keys = list(project._preview_cache.keys())
 
         with patch.object(
-            project_module,
+            exports,
             "decode_image",
             side_effect=ImageDecodeError("模拟解码失败"),
         ):
             with self.assertRaises(ImageDecodeError):
-                await project.export_image(
-                    before_snapshot.project_id, 0, ImageEncoder("PNG")
+                await asyncio.to_thread(
+                    exports.ExportJob(project, ImageEncoder("PNG")).render
                 )
 
         with patch.object(
-            project_module.ImageEncoder,
+            exports.ImageEncoder,
             "encode",
             side_effect=RuntimeError("模拟编码失败"),
         ):
             with self.assertRaises(RuntimeError):
-                await project.export_image(
-                    before_snapshot.project_id, 0, ImageEncoder("PNG")
+                await asyncio.to_thread(
+                    exports.ExportJob(project, ImageEncoder("PNG")).render
                 )
 
         self.assertEqual(project.source_bytes, before_bytes)

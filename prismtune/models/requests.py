@@ -1,4 +1,4 @@
-"""参数修改与历史恢复的请求模型"""
+"""项目操作的请求模型"""
 
 from uuid import UUID
 
@@ -24,3 +24,12 @@ class HistoryRestore(RevisionRequest):
 
     # WebSocket 消息解码后，历史项标识以 UUID 字符串传入
     target_id: UUID = Field(strict=False)
+
+
+class ExportRequest(RevisionRequest):
+    """按指定参数版本导出原始分辨率图像的请求"""
+
+    format: str
+    quality: int | None = None
+    lossless: bool | None = None
+    bit_depth: int | None = None

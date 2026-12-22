@@ -442,6 +442,11 @@ class ImageEncoder:
         return self._bit_depth
 
     @property
+    def encoding_key(self) -> tuple[str, int, int | None, bool]:
+        """用于复用编码结果的格式、位深、质量与无损选项"""
+        return self._format, self._bit_depth, self._quality, self._lossless
+
+    @property
     def media_type(self) -> str:
         """导出附件的媒体类型"""
         return self._info.media_type

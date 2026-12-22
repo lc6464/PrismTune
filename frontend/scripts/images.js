@@ -1,5 +1,3 @@
-/** @typedef {{revision: number, format: string, quality?: number, lossless?: boolean, bit_depth?: number}} ExportRequest */
-
 /**
  * @typedef {object} ExportFormat
  * @property {string} display_name
@@ -9,14 +7,6 @@
  * @property {number | null} default_quality - null 表示该格式不接受质量参数
  * @property {boolean} accepts_lossless_option
  */
-
-const EXPORT_FIELDS = {
-	revision: "项目版本",
-	format: "输出格式",
-	quality: "压缩质量",
-	lossless: "无损选项",
-	bit_depth: "输出位深",
-};
 
 /**
  * 提取响应的媒体类型，忽略大小写及字符集等参数
@@ -34,33 +24,19 @@ function mediaType(response) {
  */
 async function readImageError(response, fallback) {
 	// 仅解析接口约定的业务错误，代理错误页面按状态码提示
-	if ((response.status === 409 || response.status === 422 || response.status === 503) &&
+	if ((response.status === 409 || response.status === 422 || response.status === 404) &&
 		mediaType(response) === "application/json") {
 		const body = await response.json().catch(() => null);
 		const detail = body?.detail;
 		if (typeof detail === "string" && detail.trim()) {
 			return detail;
 		}
-
-		// FastAPI 对同一字段可能返回多条校验错误
-		if (Array.isArray(detail)) {
-			const fields = new Set();
-			for (const error of detail) {
-				const field = Array.isArray(error?.loc) ? error.loc.at(-1) : null;
-				if (typeof field === "string" && Object.hasOwn(EXPORT_FIELDS, field)) {
-					fields.add(EXPORT_FIELDS[field]);
-				}
-			}
-			if (fields.size) {
-				return `导出参数无效，请检查${[...fields].join("、")}`;
-			}
-		}
 	}
 
 	switch (response.status) {
 		case 403: return "当前仅支持本机执行此操作";
-		case 404: return "当前项目不存在或已切换";
-		case 409: return "项目版本已变化或后台正在处理其他任务，请稍后重试";
+		case 404: return "导出结果已过期或项目已切换";
+		case 409: return "正在处理其他任务，请稍后重试";
 		case 413: return "图片超过上传大小限制";
 		case 415: return "请以原始文件方式上传图片";
 		case 422: return fallback;
@@ -97,22 +73,16 @@ export function previewUrl(projectId, previewKey) {
 }
 
 /**
- * 按确认的项目版本获取原始分辨率图像和下载文件名
- * @param {string} projectId - 项目标识
- * @param {ExportRequest} payload - 导出参数
- * @param {string} extension - 默认下载文件扩展名
- * @param {AbortSignal} [signal] - 下载取消信号
- * @returns {Promise<{blob: Blob, filename: string}>}
+ * 下载已完成的原始分辨率图像
+ * @param {string} projectId - 导出时的项目标识
+ * @param {string} exportId - 导出结果标识
+ * @param {AbortSignal} signal - 下载取消信号
+ * @returns {Promise<Blob>}
  */
-export async function exportProjectImage(projectId, payload, extension, signal) {
-	const response = await fetch(`api/projects/${projectId}/export`, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify(payload),
-		signal,
-	});
+export async function downloadExport(projectId, exportId, signal) {
+	const response = await fetch(`api/projects/${projectId}/exports/${exportId}`, { signal });
 	if (!response.ok) {
-		throw new Error(await readImageError(response, "导出参数无效，请检查格式和选项"));
+		throw new Error(await readImageError(response, "无法下载导出结果"));
 	}
 
 	// 反向代理可能以成功状态返回登录页或错误页
@@ -126,10 +96,5 @@ export async function exportProjectImage(projectId, payload, extension, signal) 
 	if (response.status !== 200 || !blob.size || (length !== null && !response.headers.has("Content-Encoding") && blob.size !== Number(length))) {
 		throw new Error("导出文件不完整，请稍后重试");
 	}
-
-	// 代理未转发附件名时按项目和版本生成
-	const disposition = response.headers.get("Content-Disposition");
-	const filename = disposition?.match(/(?:^|;)\s*filename="([a-z0-9_-]+\.[a-z0-9]+)"/i)?.[1]
-		?? `prismtune-${projectId.slice(0, 8)}-r${payload.revision}.${extension}`;
-	return { blob, filename };
+	return blob;
 }

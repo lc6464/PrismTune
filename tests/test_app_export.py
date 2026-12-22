@@ -1,21 +1,21 @@
-"""原始分辨率导出 HTTP 接口、并发互斥、取消恢复与异常映射测试"""
+"""异步图像导出、附件下载与导入互斥测试"""
 
 import asyncio
-import json
 import threading
 import unittest
 from collections.abc import Awaitable, Callable
-from unittest.mock import patch
-from uuid import uuid4
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import UUID, uuid4
 
 import imagecodecs
 import numpy as np
-from PIL import Image
 
 from prismtune import app as app_module
-from prismtune import project as project_module
-from prismtune.image import io as image_io
-from prismtune.models.requests import ParameterUpdate
+from prismtune import exports
+from prismtune.connection import ClientConnection
+from prismtune.image.io import EncoderInitializationError
+from prismtune.models.requests import ParameterUpdate, RevisionRequest
+from prismtune.models.socket import SocketRequest
 
 
 async def _asgi_request(
@@ -27,7 +27,6 @@ async def _asgi_request(
     headers: dict[str, str] | None = None,
     client: tuple[str, int] = ("127.0.0.1", 50000),
     on_body: Callable[[], Awaitable[None]] | None = None,
-    disconnect: asyncio.Event | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """直接调用 ASGI 应用，避免引入额外 HTTP 测试依赖"""
     raw_headers = [
@@ -38,7 +37,7 @@ async def _asgi_request(
         "type": "http",
         "asgi": {
             "version": "3.0",
-            "spec_version": "2.3" if disconnect is not None else "2.4",
+            "spec_version": "2.4",
         },
         "http_version": "1.1",
         "method": method.upper(),
@@ -57,8 +56,6 @@ async def _asgi_request(
         if not sent:
             sent = True
             return {"type": "http.request", "body": body, "more_body": False}
-        if disconnect is not None:
-            await disconnect.wait()
         return {"type": "http.disconnect"}
 
     status_code = 500
@@ -110,29 +107,75 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
             headers={"content-type": "application/octet-stream"},
         )
         self.assertEqual(status, 204)
+        if suggestions := app.state.socket_server._suggestion_task:
+            await suggestions
+        if broadcast := app.state.socket_server._broadcast_task:
+            await broadcast
         project = app.state.socket_server.active_project
         assert project is not None
         return app, project
 
+    def _connect(self, app, host="127.0.0.1"):
+        """将该连接收到的响应和事件按发送顺序交给测试读取"""
+        messages = asyncio.Queue()
+
+        socket = Mock()
+        socket.client.host = host
+        socket.send_json = AsyncMock(side_effect=messages.put)
+        connection = ClientConnection(socket)
+        app.state.socket_server.connections.add(connection)
+        return connection, messages
+
+    async def _request(self, app, client, method="export.start", **fields):
+        server = app.state.socket_server
+        connection, messages = client
+        if method == "export.start":
+            fields = {
+                "project_id": str(server.active_project.project_id),
+                "expected_revision": 0,
+                "format": "PNG",
+                **fields,
+            }
+        request = SocketRequest(type="request", id="1", method=method, payload=fields)
+        await server.handlers[method](connection, request)
+        return messages.get_nowait()
+
     async def test_png16_export_headers_and_pixels(self) -> None:
         app, project = await self._create_app_with_project()
-
         project_id = project.project_id
-        payload = json.dumps({"revision": 0, "format": "PNG", "bit_depth": 16}).encode()
-        status, headers, content = await _asgi_request(
-            app,
-            "POST",
-            f"/api/projects/{project_id}/export",
-            body=payload,
-            headers={"content-type": "application/json"},
+        client = self._connect(app)
+        response = await self._request(app, client, bit_depth=16)
+        self.assertEqual(response["payload"]["status"], "running")
+        export_id = response["payload"]["export_id"]
+        event = await asyncio.wait_for(client[1].get(), 5)
+        self.assertEqual(event["event"], "export.updated")
+        self.assertEqual(
+            event["payload"], {"export_id": export_id, "status": "completed"}
         )
 
+        path = f"/api/projects/{project_id}/exports/{export_id}"
+        self.assertEqual(
+            (await _asgi_request(app, "GET", path, client=("192.0.2.1", 1)))[0], 403
+        )
+
+        # 模拟附件分块发送中切换项目，旧下载仍应完整
+        async def switch():
+            if app.state.socket_server.active_project is project:
+                await app.state.socket_server.activate_project(
+                    app_module.ImageProject(self.png16_bytes)
+                )
+
+        with patch.object(app_module, "_EXPORT_CHUNK_BYTES", 1024):
+            status, headers, content = await _asgi_request(
+                app, "GET", path, on_body=switch
+            )
+        self.assertEqual((await _asgi_request(app, "GET", path))[0], 404)
         self.assertEqual(status, 200)
         self.assertEqual(headers["content-type"], "image/png")
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertIn("attachment;", headers["content-disposition"])
         self.assertIn(
-            f"prismtune-{project_id.hex[:8]}-r0.png", headers["content-disposition"]
+            f"prismtune-{project_id.hex[:8]}.png", headers["content-disposition"]
         )
         self.assertTrue(content.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(content[24], 16)
@@ -141,496 +184,144 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
             imagecodecs.png_decode(content), self.png16_pixels
         )
 
-    async def test_jpeg_default_and_explicit_bit_depth(self) -> None:
+    async def test_export_validation_and_worker_failure(self) -> None:
         app, project = await self._create_app_with_project()
-        for options in ({}, {"bit_depth": None, "lossless": None}, {"bit_depth": 8}):
-            with self.subTest(options=options):
-                status, headers, _ = await _asgi_request(
-                    app,
-                    "POST",
-                    f"/api/projects/{project.project_id}/export",
-                    body=json.dumps(
-                        {"revision": 0, "format": "JPEG", **options}
-                    ).encode(),
-                    headers={"content-type": "application/json"},
-                )
-                self.assertEqual(status, 200)
-                self.assertEqual(headers["content-type"], "image/jpeg")
-
-    async def test_permission_project_revision_validation_and_error_mapping(
-        self,
-    ) -> None:
-        app, project = await self._create_app_with_project()
-        project_id = project.project_id
-        json_headers = {"content-type": "application/json"}
-
-        # 远程客户端返回 403
-        status, _, _ = await _asgi_request(
-            app,
-            "POST",
-            f"/api/projects/{project_id}/export",
-            body=json.dumps({"revision": 0, "format": "PNG"}).encode(),
-            headers=json_headers,
-            client=("192.168.1.20", 50000),
-        )
-        self.assertEqual(status, 403)
-
-        # 不存在的项目返回 404
-        status, _, _ = await _asgi_request(
-            app,
-            "POST",
-            f"/api/projects/{uuid4()}/export",
-            body=json.dumps({"revision": 0, "format": "PNG"}).encode(),
-            headers=json_headers,
-        )
-        self.assertEqual(status, 404)
-
-        # 额外字段或字段类型错误由 FastAPI/Pydantic 返回 422，业务选项冲突返回中文 detail 的 422
-        for bad_payload, expected_chinese in (
-            ({"revision": 0, "format": "PNG", "output_path": "/tmp/evil.png"}, None),
-            ({"revision": True, "format": "PNG"}, None),
-            ({"revision": 0, "format": "PNG", "png_bit_depth": 8}, None),
-            ({"revision": 0, "format": "JPEG", "bit_depth": 16}, "JPEG 仅支持 8 位"),
-            ({"revision": 0, "format": "PNG", "quality": 90}, "PNG 不接受 quality"),
-            ({"revision": 0, "format": "PNG", "bit_depth": 12}, "仅支持 8 或 16"),
-            ({"revision": 0, "format": "GIF"}, "不支持的输出格式"),
+        remote = self._connect(app, "192.0.2.1")
+        self.assertEqual((await self._request(app, remote))["code"], "FORBIDDEN")
+        client = self._connect(app)
+        for fields, code in [
+            ({"project_id": str(uuid4())}, "PROJECT_CHANGED"),
+            ({"expected_revision": 1}, "REVISION_CONFLICT"),
+            ({"expected_revision": True}, "INVALID_PARAMS"),
+            ({"quality": 90}, "INVALID_PARAMS"),
+            ({"format": "JPEG", "quality": float("inf")}, "INVALID_PARAMS"),
+            ({"format": "JPEG", "bit_depth": 16}, "INVALID_PARAMS"),
+            ({"format": "unknown"}, "INVALID_PARAMS"),
+        ]:
+            self.assertEqual((await self._request(app, client, **fields))["code"], code)
+        with patch.object(
+            exports.ExportJob,
+            "render",
+            side_effect=EncoderInitializationError("编码失败"),
         ):
-            with self.subTest(payload=bad_payload):
-                status, _, body = await _asgi_request(
-                    app,
-                    "POST",
-                    f"/api/projects/{project_id}/export",
-                    body=json.dumps(bad_payload).encode(),
-                    headers=json_headers,
-                )
-                self.assertEqual(status, 422)
-                parsed = json.loads(body)
-                self.assertIn("detail", parsed)
-                if expected_chinese is not None:
-                    self.assertIsInstance(parsed["detail"], str)
-                    self.assertIn(expected_chinese, parsed["detail"])
-                else:
-                    self.assertIsInstance(parsed["detail"], list)
-                    self.assertGreater(len(parsed["detail"]), 0)
+            await self._request(app, client)
+            failure = (await asyncio.wait_for(client[1].get(), 5))["payload"]
+        self.assertEqual(failure["status"], "failed")
+        self.assertEqual(failure["code"], "ENCODER_INITIALIZATION_FAILED")
+        self.assertFalse(app.state.socket_server.exports.busy)
 
-        # 版本过期返回 409
+    async def test_share_queue_disconnect_and_reuse_after_undo(self) -> None:
+        app, project = await self._create_app_with_project()
+        server = app.state.socket_server
+        a, b, c, d = (self._connect(app) for _ in range(4))
+        # 在工作线程启动前受理所有请求，固定运行与排队的先后顺序
+        first = (await self._request(app, a, format="jpg"))["payload"]
+        shared = (await self._request(app, b, format="JPEG", bit_depth=8))["payload"]
+        self.assertEqual(first, shared)
+        queued = (await self._request(app, c))["payload"]
+        self.assertEqual(queued["status"], "queued")
+        self.assertEqual(
+            (await self._request(app, d, bit_depth=16))["code"], "EXPORT_QUEUE_FULL"
+        )
+        self.assertEqual((await self._request(app, a))["code"], "EXPORT_PENDING")
+        server.exports.disconnect(a[0])
+        server.exports.disconnect(c[0])
+        cancelled = await self._request(
+            app, b, "export.cancel", export_id=first["export_id"]
+        )
+        self.assertEqual(cancelled["payload"]["status"], "cancelled")
+        self.assertEqual((await self._request(app, d))["payload"], queued)
         project.editor.commit(
-            ParameterUpdate(expected_revision=0, parameters={"exposure": 0.5})
+            ParameterUpdate(expected_revision=0, parameters={"gamma": 1.2})
         )
-        status, _, body = await _asgi_request(
-            app,
-            "POST",
-            f"/api/projects/{project_id}/export",
-            body=json.dumps({"revision": 0, "format": "PNG"}).encode(),
-            headers=json_headers,
-        )
-        self.assertEqual(status, 409)
-        self.assertIn("版本", json.loads(body)["detail"])
+        for status in ("running", "completed"):
+            event = await asyncio.wait_for(d[1].get(), 5)
+            self.assertEqual(event["payload"]["status"], status)
+        self.assertTrue(all(client[1].empty() for client in (a, b, c)))
+        project.editor.undo(RevisionRequest(expected_revision=1))
+        hit = await self._request(app, d, expected_revision=2, format="JPEG")
+        self.assertEqual(hit["payload"], {**first, "status": "completed"})
 
-        # HEVC 不可用时返回 503
-        with patch.object(
-            image_io, "OUTPUT_FORMATS", image_io.OUTPUT_FORMATS - {"HEIF"}
-        ):
-            status, _, body = await _asgi_request(
-                app,
-                "POST",
-                f"/api/projects/{project_id}/export",
-                body=json.dumps({"revision": 1, "format": "HEIC"}).encode(),
-                headers=json_headers,
-            )
-            self.assertEqual(status, 503)
-            self.assertIn("HEVC", json.loads(body)["detail"])
-
-        # 内部编码失败返回 500 且不泄露内部路径或堆栈
-        with patch.object(
-            project_module.ImageEncoder,
-            "encode",
-            side_effect=RuntimeError("/secret/internal/path crash"),
-        ):
-            status, _, body = await _asgi_request(
-                app,
-                "POST",
-                f"/api/projects/{project_id}/export",
-                body=json.dumps({"revision": 1, "format": "PNG"}).encode(),
-                headers=json_headers,
-            )
-            self.assertEqual(status, 500)
-            detail = json.loads(body)["detail"]
-            self.assertNotIn("/secret", detail)
-            self.assertNotIn("Traceback", detail)
-
-        # 编码器可用时，整帧和分块初始化均失败才返回 422
-        with (
-            patch.object(
-                image_io, "OUTPUT_FORMATS", image_io.OUTPUT_FORMATS | {"HEIF"}
-            ),
-            patch.object(
-                Image.Image,
-                "save",
-                side_effect=RuntimeError("x265 encoder could not be opened"),
-            ),
-        ):
-            status, _, body = await _asgi_request(
-                app,
-                "POST",
-                f"/api/projects/{project_id}/export",
-                body=b'{"revision":1,"format":"HEIC"}',
-                headers=json_headers,
-            )
-            self.assertEqual(status, 422)
-            height, width = self.png16_pixels.shape[:2]
-            detail = json.loads(body)["detail"]
-            self.assertIn("初始化失败", detail)
-            self.assertIn(f"{width}x{height}", detail)
-
-        # 异常后名额正确释放，后续重试可成功导出
-        status, _, _ = await _asgi_request(
-            app,
-            "POST",
-            f"/api/projects/{project_id}/export",
-            body=json.dumps({"revision": 1, "format": "JPEG", "quality": 90}).encode(),
-            headers=json_headers,
-        )
-        self.assertEqual(status, 200)
-
-    async def test_overflowing_json_numbers_return_serializable_field_errors(
-        self,
-    ) -> None:
+    async def test_slow_notification_does_not_block_next_export(self) -> None:
         app, project = await self._create_app_with_project()
-        path = f"/api/projects/{project.project_id}/export"
-        headers = {"content-type": "application/json"}
-        # 保留 JSON 数字原文，避免在构造请求时先将它转换为 Infinity。
-        for field, value in (
-            ("quality", "1e400"),
-            ("bit_depth", "-1e400"),
-            ("revision", "1e400"),
-            ("extra", "[1e400]"),
-        ):
-            with self.subTest(field=field):
-                payload = {"revision": 0, "format": "JPEG", field: "number"}
-                body = json.dumps(payload).replace('"number"', value).encode()
-                status, _, data = await _asgi_request(
-                    app, "POST", path, body=body, headers=headers
-                )
-                self.assertEqual(status, 422)
-                error = json.loads(data)["detail"][0]
-                self.assertEqual(error["loc"], ["body", field])
-                self.assertNotIn("input", error)
+        first, second = self._connect(app), self._connect(app)
+        release = asyncio.Event()
 
-        status, _, data = await _asgi_request(
-            app, "POST", path, body=b'{"revision":true,"format":"PNG"}', headers=headers
-        )
-        self.assertEqual(status, 422)
-        self.assertIs(json.loads(data)["detail"][0]["input"], True)
+        async def send(message):
+            await release.wait()
+            await first[1].put(message)
 
-    async def test_invalid_format_strings_return_safe_errors_and_allow_retry(
-        self,
-    ) -> None:
+        await self._request(app, first)
+        first[0].websocket.send_json.side_effect = send
+        await self._request(app, second, bit_depth=16)
+        try:
+            for status in ("running", "completed"):
+                event = await asyncio.wait_for(second[1].get(), 5)
+                self.assertEqual(event["payload"]["status"], status)
+        finally:
+            release.set()
+        event = await asyncio.wait_for(first[1].get(), 5)
+        self.assertEqual(event["payload"]["status"], "completed")
+
+    async def test_result_eviction_and_idle_expiry(self) -> None:
         app, project = await self._create_app_with_project()
-        path = f"/api/projects/{project.project_id}/export"
-        snapshot = project.snapshot
-        for value in ("\ud800", "\udfff", "BMP", "", "未知格式"):
-            with self.subTest(format=ascii(value)):
-                try:
-                    status, _, data = await _asgi_request(
-                        app,
-                        "POST",
-                        path,
-                        body=json.dumps({"revision": 0, "format": value}).encode(),
-                        headers={"content-type": "application/json"},
-                    )
-                except UnicodeEncodeError:
-                    self.fail("错误响应无法编码为 UTF-8")
-                self.assertEqual(status, 422)
-                detail = json.loads(data.decode("utf-8"))["detail"]
-                self.assertIsInstance(detail, str)
-                self.assertIn("不支持的输出格式", detail)
-                self.assertEqual(project.snapshot, snapshot)
-                status, _, _ = await _asgi_request(
-                    app,
-                    "POST",
-                    path,
-                    body=b'{"revision":0,"format":"PNG"}',
-                    headers={"content-type": "application/json"},
-                )
-                self.assertEqual(status, 200)
+        manager = app.state.socket_server.exports
+        client = self._connect(app)
 
-    async def test_abnormal_error_inputs_and_field_names_are_serializable(self) -> None:
+        async def export(quality):
+            await self._request(app, client, format="JPEG", quality=quality)
+            event = await asyncio.wait_for(client[1].get(), 5)
+            return UUID(event["payload"]["export_id"])
+
+        with patch.object(exports.ExportJob, "render", return_value=b"abc"):
+            first, second, third = await export(1), await export(2), await export(3)
+            self.assertIsNotNone(manager.get_result(project.project_id, first))
+            await export(4)
+            self.assertIsNone(manager.get_result(project.project_id, second))
+            self.assertIsNotNone(manager.get_result(project.project_id, third))
+            # 最新单项即使超限也应能取得，空闲到期后主动释放
+            with patch.object(exports, "_CACHE_BYTE_LIMIT", 2):
+                latest = await export(5)
+                self.assertIsNone(manager.get_result(project.project_id, first))
+                with patch.object(exports, "_CACHE_IDLE_SECONDS", 0):
+                    self.assertIsNotNone(manager.get_result(project.project_id, latest))
+                await asyncio.sleep(0.01)
+                self.assertIsNone(manager.get_result(project.project_id, latest))
+
+    async def test_cancel_holds_slot_until_worker_finishes(self) -> None:
         app, project = await self._create_app_with_project()
-        for extra in (
-            {"extra": {"bad": [float("inf")]}},
-            {"\ud800": 1},
-            {"extra": "\udfff"},
-            {"quality": "\ud800"},
-        ):
-            with self.subTest(extra=ascii(extra)):
-                status, _, data = await _asgi_request(
-                    app,
-                    "POST",
-                    f"/api/projects/{project.project_id}/export",
-                    body=json.dumps({"revision": 0, "format": "PNG", **extra}).encode(),
-                    headers={"content-type": "application/json"},
-                )
-                self.assertEqual(status, 422)
-                self.assertIsInstance(json.loads(data.decode("utf-8"))["detail"], list)
+        server = app.state.socket_server
+        a, b = self._connect(app), self._connect(app)
+        started, release = threading.Event(), threading.Event()
 
-    async def test_streamed_png_preserves_bytes_and_holds_slot(self) -> None:
-        app, project = await self._create_app_with_project()
-        path = f"/api/projects/{project.project_id}/export"
-        sent = 0
+        def render():
+            started.set()
+            release.wait(5)
+            return b"late"
 
-        async def count_messages() -> None:
-            nonlocal sent
-            sent += 1
-            if sent == 2:
-                status, _, _ = await _asgi_request(
-                    app,
-                    "POST",
-                    path,
-                    body=b'{"revision":0,"format":"JPEG"}',
-                    headers={"content-type": "application/json"},
-                )
-                self.assertEqual(status, 409)
-
-        # 缩小分块尺寸，用现有样本覆盖多个数据块和最后一个不足整块的尾部。
-        with patch.object(app_module, "_EXPORT_CHUNK_BYTES", 1024):
-            status, headers, data = await _asgi_request(
-                app,
-                "POST",
-                path,
-                body=b'{"revision":0,"format":"PNG","bit_depth":16}',
-                headers={"content-type": "application/json"},
-                on_body=count_messages,
-            )
-
-        self.assertEqual(status, 200)
-        self.assertEqual(int(headers["content-length"]), len(data))
-        self.assertGreater(sent, 2)
-        np.testing.assert_array_equal(imagecodecs.png_decode(data), self.png16_pixels)
-
-    async def test_asgi_23_disconnect_during_stream_releases_slot(self) -> None:
-        app, project = await self._create_app_with_project()
-        path = f"/api/projects/{project.project_id}/export"
-        options = {
-            "body": b'{"revision":0,"format":"PNG","bit_depth":16}',
-            "headers": {"content-type": "application/json"},
-        }
-        disconnect = asyncio.Event()
-        cancelled = asyncio.Event()
-        sent = 0
-
-        async def block_second_chunk() -> None:
-            nonlocal sent
-            sent += 1
-            if sent == 2:
-                status, _, _ = await _asgi_request(app, "POST", path, **options)
-                self.assertEqual(status, 409)
-                # 模拟慢客户端在收到第一块后断开，发送协程应被断线监听协程取消。
-                disconnect.set()
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    cancelled.set()
-                    raise
-
-        with patch.object(app_module, "_EXPORT_CHUNK_BYTES", 1024):
-            status, headers, data = await asyncio.wait_for(
-                _asgi_request(
-                    app,
-                    "POST",
-                    path,
-                    **options,
-                    on_body=block_second_chunk,
-                    disconnect=disconnect,
-                ),
-                timeout=5.0,
-            )
-
-        self.assertEqual(status, 200)
-        self.assertTrue(cancelled.is_set())
-        self.assertEqual(len(data), 1024)
-        self.assertGreater(int(headers["content-length"]), len(data))
-        status, _, data = await _asgi_request(app, "POST", path, **options)
-        self.assertEqual(status, 200)
-        np.testing.assert_array_equal(imagecodecs.png_decode(data), self.png16_pixels)
-
-    async def test_slot_is_held_until_response_send_exits(self) -> None:
-        app, project = await self._create_app_with_project()
-        path = f"/api/projects/{project.project_id}/export"
-        options = {
-            "body": b'{"revision":0,"format":"PNG"}',
-            "headers": {"content-type": "application/json"},
-        }
-
-        # 在 ASGI 实际发送响应体时发起下一次请求，避免用休眠猜测发送时机。
-        async def check_busy() -> None:
-            status, _, _ = await _asgi_request(app, "POST", path, **options)
-            self.assertEqual(status, 409)
-            status, _, _ = await _asgi_request(
-                app,
-                "POST",
-                "/api/images",
-                body=self.png16_bytes,
-                headers={"content-type": "application/octet-stream"},
-            )
-            self.assertEqual(status, 409)
-
-        async def fail_send() -> None:
-            await check_busy()
-            raise OSError("模拟发送失败")
-
-        async def cancel_send() -> None:
-            await check_busy()
-            raise asyncio.CancelledError
-
-        with self.assertRaisesRegex(OSError, "模拟发送失败"):
-            await _asgi_request(app, "POST", path, on_body=fail_send, **options)
-        with self.assertRaises(asyncio.CancelledError):
-            await _asgi_request(app, "POST", path, on_body=cancel_send, **options)
-        status, _, _ = await _asgi_request(
-            app, "POST", path, on_body=check_busy, **options
-        )
-        self.assertEqual(status, 200)
-        status, _, _ = await _asgi_request(app, "POST", path, **options)
-        self.assertEqual(status, 200)
-        self.assertIs(app.state.socket_server.active_project, project)
-
-    async def test_cancelled_export_consumes_late_worker_error(self) -> None:
-        app, project = await self._create_app_with_project()
-        path = f"/api/projects/{project.project_id}/export"
-        loop = asyncio.get_running_loop()
-        entered = asyncio.Event()
-        logged = asyncio.Event()
-        release = threading.Event()
-
-        def fail_render(*args, **kwargs):
-            loop.call_soon_threadsafe(entered.set)
-            self.assertTrue(release.wait(timeout=5.0))
-            raise RuntimeError("模拟后台异常 /private/example.png")
-
-        async def export():
-            return await _asgi_request(
-                app,
-                "POST",
-                path,
-                body=b'{"revision":0,"format":"PNG"}',
-                headers={"content-type": "application/json"},
-            )
-
-        with (
-            patch.object(project_module, "_render_export_bytes", new=fail_render),
-            patch.object(
-                app_module._logger, "warning", side_effect=lambda *_: logged.set()
-            ) as warning,
-        ):
-            first = asyncio.create_task(export())
+        with patch.object(exports.ExportJob, "render", side_effect=render):
+            first = (await self._request(app, a))["payload"]
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            second = (await self._request(app, b, bit_depth=16))["payload"]
             try:
-                await asyncio.wait_for(entered.wait(), timeout=5.0)
-                first.cancel()
-                with self.assertRaises(asyncio.CancelledError):
-                    await first
-                self.assertEqual((await export())[0], 409)
+                for client, item in [(b, second), (a, first)]:
+                    await self._request(
+                        app, client, "export.cancel", export_id=item["export_id"]
+                    )
+                status, _, _ = await _asgi_request(
+                    app,
+                    "POST",
+                    "/api/images",
+                    body=self.png16_bytes,
+                    headers={"content-type": "application/octet-stream"},
+                )
+                self.assertEqual(status, 409)
             finally:
                 release.set()
-            await asyncio.wait_for(logged.wait(), timeout=5.0)
-            warning.assert_called_once()
-            self.assertIn("RuntimeError", str(warning.call_args))
-            self.assertNotIn("/private", str(warning.call_args))
-
-        self.assertEqual((await export())[0], 200)
-
-    async def test_concurrency_guard_event_loop_responsiveness_and_cancel_recovery(
-        self,
-    ) -> None:
-        app, project = await self._create_app_with_project()
-        project_id = project.project_id
-        json_headers = {"content-type": "application/json"}
-
-        loop = asyncio.get_running_loop()
-        entered = asyncio.Event()
-        release = threading.Event()
-        original_render = project_module._render_export_bytes
-        original_create_task = app_module.asyncio.create_task
-        worker_tasks: list[asyncio.Task[object]] = []
-
-        def capture_task(coro):
-            task = original_create_task(coro)
-            worker_tasks.append(task)
-            return task
-
-        def blocked_render(*args, **kwargs):
-            loop.call_soon_threadsafe(entered.set)
-            self.assertTrue(release.wait(timeout=5.0))
-            return original_render(*args, **kwargs)
-
-        with (
-            patch.object(
-                project_module, "_render_export_bytes", side_effect=blocked_render
-            ),
-            patch.object(app_module.asyncio, "create_task", side_effect=capture_task),
-        ):
-            first = original_create_task(
-                _asgi_request(
-                    app,
-                    "POST",
-                    f"/api/projects/{project_id}/export",
-                    body=json.dumps({"revision": 0, "format": "PNG"}).encode(),
-                    headers=json_headers,
-                )
-            )
-            await asyncio.wait_for(entered.wait(), timeout=5.0)
-
-            # 工作线程阻塞期间，事件循环仍可正常响应健康检查
-            hello_status, _, hello_body = await _asgi_request(app, "GET", "/api/hello")
-            self.assertEqual(hello_status, 200)
-            self.assertEqual(json.loads(hello_body), {"success": True})
-
-            # 并发导出与并发导入均被 409 快速拒绝
-            busy_export, _, _ = await _asgi_request(
-                app,
-                "POST",
-                f"/api/projects/{project_id}/export",
-                body=json.dumps({"revision": 0, "format": "JPEG"}).encode(),
-                headers=json_headers,
-            )
-            self.assertEqual(busy_export, 409)
-
-            busy_import, _, _ = await _asgi_request(
-                app,
-                "POST",
-                "/api/images",
-                body=self.png16_bytes,
-                headers={"content-type": "application/octet-stream"},
-            )
-            self.assertEqual(busy_import, 409)
-
-            # 取消第一个外部请求，但工作线程尚未退出前名额不得提前释放
-            first.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await first
-
-            still_busy, _, _ = await _asgi_request(
-                app,
-                "POST",
-                f"/api/projects/{project_id}/export",
-                body=json.dumps({"revision": 0, "format": "PNG"}).encode(),
-                headers=json_headers,
-            )
-            self.assertEqual(still_busy, 409)
-
-            # 放行工作线程并等待实际后台任务与释放回调完成，随后重试恢复正常
-            release.set()
-            await asyncio.wait_for(worker_tasks[-1], timeout=5.0)
-            await asyncio.sleep(0)
-
-        retry_status, _, _ = await _asgi_request(
-            app,
-            "POST",
-            f"/api/projects/{project_id}/export",
-            body=json.dumps({"revision": 0, "format": "PNG"}).encode(),
-            headers=json_headers,
-        )
-        self.assertEqual(retry_status, 200)
+                await server.exports._worker
+        self.assertFalse(server.exports.busy)
+        self.assertTrue(a[1].empty() and b[1].empty())
+        self.assertFalse(server.exports._cache)
 
     async def test_import_cancellation_holds_slot_until_worker_finishes(self) -> None:
         app = app_module.create_app()

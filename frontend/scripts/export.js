@@ -1,4 +1,4 @@
-import { exportProjectImage } from "./images.js";
+import { downloadExport } from "./images.js";
 
 const exportButton = /** @type {HTMLButtonElement} */ (document.querySelector("#export-image"));
 const cancelExportButton = /** @type {HTMLButtonElement} */ (document.querySelector("#cancel-export"));
@@ -37,23 +37,24 @@ function downloadImage(blob, filename) {
 
 /**
  * 绑定导出弹窗，按用户确认的项目与版本跟踪下载
- * @param {{canExport: () => boolean, getMode: () => string, onStateChange: () => void}} actions
+ * @param {{connection: import("./socket.js").SocketConnection, canExport: () => boolean, getMode: () => string, onStateChange: () => void}} actions
  */
-export function initializeExport({ canExport, getMode, onStateChange }) {
+export function initializeExport({ connection, canExport, getMode, onStateChange }) {
 	/** @type {import("./project.js").ProjectSnapshot | null} */
 	let currentProject = null;
-	/** @type {AbortController | null} */
-	let activeDownload = null;
+	/** @type {{projectId: string, revision: number, extension: string, id: string | null, cancelling: boolean, download: AbortController | null} | null} */
+	let active = null;
 	/** @type {Record<string, import("./images.js").ExportFormat> | null} */
 	let formats = null;
 
 	/** 同步导出和取消按钮的可用状态 */
 	function updateButtons() {
-		const exporting = activeDownload !== null;
+		const exporting = active !== null;
 		exportButton.disabled = exporting || !canExport();
-		exportButton.textContent = exporting ? "正在导出" : "导出图像";
+		exportButton.textContent = active?.download ? "正在下载" : exporting ? "正在导出" : "导出图像";
 		cancelExportButton.hidden = !exporting;
-		cancelExportButton.disabled = !exporting;
+		cancelExportButton.disabled = !active?.id || active.cancelling;
+		cancelExportButton.textContent = active?.download ? "取消下载" : "取消导出";
 	}
 
 	/** 根据实际输出位深提示量化和精度限制 */
@@ -126,7 +127,7 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 	exportLossless.addEventListener("change", updateQualityLabel);
 
 	exportButton.addEventListener("click", () => {
-		if (activeDownload || !currentProject || !canExport()) {
+		if (active || !currentProject || !canExport()) {
 			return;
 		}
 		prepareExport();
@@ -136,17 +137,110 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 	});
 
 	exportCancel.addEventListener("click", () => exportDialog.close());
-	cancelExportButton.addEventListener("click", () => activeDownload?.abort());
+
+	/**
+	 * 结束本次等待或下载，恢复操作按钮
+	 * @param {string} message - 导出结果提示
+	 * @param {boolean} failed - 是否以错误样式展示
+	 */
+	function finish(message, failed = false) {
+		active = null;
+		exportStatus.textContent = message;
+		if (failed) {
+			exportStatus.setAttribute("data-error", "");
+		}
+		onStateChange();
+	}
+
+	/**
+	 * 处理受理响应与后续推送，缓存命中时直接开始下载
+	 * @param {{status: string, message?: string}} result - 本次导出的状态
+	 */
+	async function updateExport(result) {
+		const task = active;
+		if (!task || task.cancelling || task.download) {
+			return;
+		}
+		if (result.status === "failed") {
+			finish(result.message, true);
+			return;
+		}
+		if (result.status !== "completed") {
+			const label = result.status === "queued" ? "等待导出" : "正在按原图分辨率导出";
+			exportStatus.textContent = `${label}（版本 r${task.revision}）`;
+			updateButtons();
+			return;
+		}
+
+		// 共享附件只包含图像数据，版本号始终取自本次确认的快照
+		task.download = new AbortController();
+		onStateChange();
+		const filename = `prismtune-${task.projectId.slice(0, 8)}-r${task.revision}.${task.extension}`;
+		exportStatus.textContent = `正在下载 ${filename}`;
+		try {
+			const blob = await downloadExport(task.projectId, task.id, task.download.signal);
+			if (task === active) {
+				downloadImage(blob, filename);
+				finish(`已开始下载 ${filename}`);
+			}
+		} catch (error) {
+			if (task === active) {
+				finish(error instanceof TypeError ? "下载中断，请检查服务连接" : error.message, true);
+			}
+		}
+	}
+
+	connection.addEventListener("message", event => {
+		const message = /** @type {MessageEvent} */ (event).data;
+		if (message.event === "export.updated" && active?.id === message.payload.export_id) {
+			updateExport(message.payload);
+		}
+	});
+	connection.addEventListener("statuschange", () => {
+		// 断线后已受理的任务继续执行，独立的 HTTP 下载也可以继续
+		if (active && !active.download) {
+			finish("连接已断开，重连后可重新导出以复用结果", true);
+		}
+	});
+
+	/** 计算阶段撤销本连接的等待，下载阶段仅中断 HTTP 请求 */
+	async function cancelExport() {
+		const task = active;
+		if (!task?.id || task.cancelling) {
+			return;
+		}
+		if (task.download) {
+			task.download.abort();
+			finish("已取消下载");
+			return;
+		}
+		task.cancelling = true;
+		updateButtons();
+		try {
+			await connection.request("export.cancel", { export_id: task.id });
+		} catch (error) {
+			// 任务恰好完成时仍按用户意愿放弃下载
+			if (task === active && error.cause?.code !== "EXPORT_NOT_PENDING") {
+				finish(error.message, true);
+				return;
+			}
+		}
+		if (task === active) {
+			finish("已取消本次导出");
+		}
+	}
+
+	cancelExportButton.addEventListener("click", cancelExport);
 	document.addEventListener("keydown", event => {
-		if (event.key === "Escape" && activeDownload) {
+		if (event.key === "Escape" && active) {
 			event.preventDefault();
-			activeDownload.abort();
+			cancelExport();
 		}
 	});
 
 	exportForm.addEventListener("submit", async event => {
 		event.preventDefault();
-		if (!exportDialog.open || !currentProject || activeDownload || !canExport()) {
+		if (!exportDialog.open || !currentProject || active || !canExport()) {
 			return;
 		}
 
@@ -157,8 +251,7 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 		const info = formats[format];
 
 		// 仅提交适用的选项，质量留空时沿用编码器默认值
-		/** @type {import("./images.js").ExportRequest} */
-		const request = { revision, format };
+		const request = { project_id: projectId, expected_revision: revision, format };
 		if (!exportBitDepth.disabled) {
 			request.bit_depth = Number(exportBitDepth.value);
 		}
@@ -169,47 +262,33 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 			request.lossless = exportLossless.checked;
 		}
 		exportDialog.close();
-		const controller = new AbortController();
-		activeDownload = controller;
+		const task = { projectId, revision, extension: info.extension, id: null, cancelling: false, download: null };
+		active = task;
 		onStateChange();
 		exportStatus.removeAttribute("data-error");
-		exportStatus.textContent = `正在按原图分辨率导出（版本 r${revision}）…`;
-
+		exportStatus.textContent = `正在提交导出请求（版本 r${revision}）`;
 		try {
-			const { blob, filename } = await exportProjectImage(projectId, request, info.extension, controller.signal);
-			controller.signal.throwIfAborted();
-			downloadImage(blob, filename);
-			exportStatus.textContent = `已开始下载 ${filename}（版本 r${revision}）`;
+			const result = await connection.request("export.start", request);
+			if (active === task) {
+				task.id = result.export_id;
+				updateExport(result);
+			}
 		} catch (error) {
-			// 切换项目后，旧请求的结束通知由新项目状态取代
-			if (activeDownload !== controller) {
-				return;
-			}
-			if (controller.signal.aborted) {
-				exportStatus.textContent = "已取消下载，服务端可能仍在处理，请稍后重试";
-			} else {
-				exportStatus.setAttribute("data-error", "");
-				exportStatus.textContent = error instanceof TypeError ? "导出中断，请检查服务连接" : error.message;
-			}
-		} finally {
-			if (activeDownload === controller) {
-				activeDownload = null;
-				onStateChange();
+			if (active === task) {
+				finish(error.message, true);
 			}
 		}
 	});
 
 	/**
-	 * 切换项目时中止旧下载，待确认的版本变化时关闭弹窗
+	 * 项目或版本变化时关闭待确认的弹窗，已开始的下载继续使用原版本
 	 * @param {import("./project.js").ProjectSnapshot | null} project - 当前项目快照
 	 */
 	function updateProject(project) {
 		const projectChanged = currentProject?.project_id !== project?.project_id;
 		const revisionChanged = currentProject?.parameters.revision !== project?.parameters.revision;
 		currentProject = project;
-		if (projectChanged) {
-			activeDownload?.abort();
-			activeDownload = null;
+		if (projectChanged && !active) {
 			exportStatus.removeAttribute("data-error");
 			exportStatus.textContent = "";
 		}
@@ -221,5 +300,5 @@ export function initializeExport({ canExport, getMode, onStateChange }) {
 		updateButtons();
 	}
 
-	return { updateButtons, updateFormats, updateProject, isExporting: () => activeDownload !== null };
+	return { updateButtons, updateFormats, updateProject, isExporting: () => active !== null && !active.download };
 }

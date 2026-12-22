@@ -23,13 +23,13 @@
 
 导入成功返回 `204`，服务端通过 WebSocket 向所有已连接客户端发送 `project.state`。导入失败保留原项目。
 
-| 状态码 | 条件                                 |
-| ------ | ------------------------------------ |
-| 403    | 客户端地址不符合本机限制             |
-| 409    | 已有导入、导出或导出附件发送正在进行 |
-| 413    | 文件超过大小限制                     |
-| 415    | 请求的 Content-Type 不符合要求       |
-| 422    | 无法解码或图像不符合导入要求         |
+| 状态码 | 条件                           |
+| ------ | ------------------------------ |
+| 403    | 客户端地址不符合本机限制       |
+| 409    | 已有导入或导出任务正在处理     |
+| 413    | 文件超过大小限制               |
+| 415    | 请求的 Content-Type 不符合要求 |
+| 422    | 无法解码或图像不符合导入要求   |
 
 以上错误的响应体为 `{"detail":"错误说明"}`。
 
@@ -44,45 +44,17 @@
 
 成功返回 `200` 和 `image/webp`。项目已切换、结果预览尚未就绪或参数摘要已过期时返回 `404`，项目标识格式无效时返回 `422`。
 
-### `POST /api/projects/{project_id}/export`
+### `GET /api/projects/{project_id}/exports/{export_id}`
 
-按当前活动项目及客户端已确认的 `revision`，从不可变原始文件重新解码、执行统一渲染管线并导出原始分辨率图像。请求体为严格 JSON，禁止额外字段：
+通过 WebSocket 取得 `completed` 状态后下载附件。仅允许本机访问。成功返回 `200`、对应格式的图像数据、`Content-Disposition: attachment`、`Content-Length` 与 `Cache-Control: no-store`。浏览器按确认导出时的版本命名为 `prismtune-<项目 ID 前 8 位>-r<版本>.<扩展名>`。
 
-```json
-{
-  "revision": 0,
-  "format": "PNG",
-  "bit_depth": 16
-}
-```
+| 状态码 | 条件                             |
+| ------ | -------------------------------- |
+| 403    | 客户端地址不符合本机限制         |
+| 404    | 项目已切换、结果尚未生成或已过期 |
+| 422    | 项目或导出标识格式无效           |
 
-- `format` 支持 `PNG`、`JPEG`（别名 `JPG`）、`WEBP`、`HEIF`（别名 `HEIC`），大小写不敏感；
-- `bit_depth` 按所选格式的 `bit_depths` 取值，所有格式支持 `8`，PNG 另支持 `16`；
-- `quality`（1–100 整数）适用于 `JPEG`、`WEBP`、`HEIC`，`PNG` 不接受 `quality`；
-- `lossless`（布尔值）仅适用于 `WEBP`。
-
-`revision` 和 `format` 必填且不能为 `null`。服务端将 `quality`、`lossless`、`bit_depth` 的显式 `null` 视为省略，包括不适用该选项的格式；上述格式限制针对非 `null` 值。默认质量为 JPEG 92、WebP 80、HEIC 85，WebP 默认使用有损编码，无损模式下 `quality` 控制压缩工作量。
-
-未知格式返回可安全编码的中文错误说明，不回显原始格式字符串。
-
-当前沿用与图像导入一致的本机访问限制（仅允许 `127.0.0.1` 或 `::1`）。单进程内同时仅允许一个高内存导入或导出任务执行。导出占用名额直至应用发送完响应或发送失败。若请求取消时工作线程仍在运行，名额在线程结束后释放。
-
-成功返回 `200` 与对应二进制图像（`Content-Type` 为 `image/png`、`image/jpeg`、`image/webp` 或 `image/heic`），并附带 `Content-Disposition: attachment; filename="prismtune-<project_prefix>-r<revision>.<ext>"` 与 `Cache-Control: no-store`。
-
-| 状态码 | 条件                                                                                       |
-| ------ | ------------------------------------------------------------------------------------------ |
-| 403    | 客户端地址不符合本机限制                                                                   |
-| 404    | 无活动项目或 `project_id` 与当前活动项目不匹配                                             |
-| 409    | `revision` 与服务端当前版本不一致，或已有导入/导出任务正在进行                             |
-| 422    | 请求体字段非法、包含未知字段、格式与编码参数组合不合法，或 HEIC 整帧和分块编码均初始化失败 |
-| 503    | 请求导出 HEIC/HEIF，但当前运行环境缺少 HEVC 编码器                                         |
-| 500    | 服务端内部解码、渲染或编码失败                                                             |
-
-业务错误返回 `{"detail":"错误说明"}`。路径或请求体未通过 FastAPI 校验时，`422` 的 `detail` 为校验错误数组，例如 `{"detail":[{"type":"int_type","loc":["body","revision"],"msg":"Input should be a valid integer","input":true}]}`。客户端可根据 `loc` 提示出错字段。
-
-若原始输入无法序列化为 JSON（例如指数过大的数字），校验错误仍返回 `422`，数组项保留 `type`、`loc` 和 `msg`，省略 `input`。
-
-HEIC 整帧编码时若 x265 初始化失败，服务端会保持原始尺寸重试分块编码。两次初始化均失败时返回 `422` 并提示图像尺寸，其他内部编码故障返回 `500`。
+下载期间可导入新图。切换项目后已开始的下载继续传输，旧项目的下载地址失效。
 
 ## WebSocket
 
@@ -238,6 +210,42 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 | `denoising`  | 0 至 1         | 0      |
 | `sharpening` | 0 至 1         | 0      |
 
+#### `export.start`
+
+本机客户端按当前项目和参数版本发起原始分辨率导出。示例载荷如下。
+
+```json
+{
+  "project_id": "08e61c59-3ec1-47ca-93d0-dfdf93399c1f",
+  "expected_revision": 27,
+  "format": "PNG",
+  "bit_depth": 16
+}
+```
+
+- 必填 `project_id`、`expected_revision` 和 `format`。格式取自 `session.initialized` 的 `export_formats`，大小写不敏感，支持别名 `JPG` 和 `HEIC`。
+- 可选 `bit_depth`、`quality`、`lossless`，传入 `null` 等同于省略。位深和质量默认值见 `export_formats`。质量为 1 到 100 的整数，WebP 默认有损，选择无损时质量控制压缩工作量。
+
+成功立即返回 `{"export_id":"<UUID>","status":"running"}`。状态为 `queued`（排队）、`running`（运行）或 `completed`（可直接下载）。
+
+服务端同时受理一个运行任务和一个等待任务。每条连接最多等待一项导出。相同项目、图像参数与有效编码选项共享任务或结果，后续编辑保留已受理的参数快照。断线后任务继续执行，重连后可按当前版本再次请求，复用相同任务或结果。
+
+结果按最近使用顺序缓存，最多 3 项、128 MiB，单个超限结果单独保留。空闲 5 分钟后过期。
+
+#### `export.cancel`
+
+参数为 `{"export_id":"<UUID>"}`。成功返回 `{"export_id":"<UUID>","status":"cancelled"}`，仅撤销当前连接的等待。更换任务时先取消再提交。所有请求均主动取消后，等待任务立即移除，运行任务在处理阶段之间停止，工作线程结束后释放名额。
+
+### 导出状态事件 `export.updated`
+
+仅向等待此任务的连接推送。载荷包含 `export_id` 与 `status`。排队转为运行时发送 `running`，成功发送 `completed`，失败发送 `failed` 并附带 `code` 与 `message`。
+
+| code                            | 条件                                        |
+| ------------------------------- | ------------------------------------------- |
+| `DECODE_FAILED`                 | 原图重新解码失败                            |
+| `ENCODER_INITIALIZATION_FAILED` | HEIC 整帧及原尺寸分块重试均无法初始化编码器 |
+| `EXPORT_FAILED`                 | 其他渲染或编码错误                          |
+
 ### 成功响应
 
 ```json
@@ -268,12 +276,17 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 `request_id` 对应请求的 `id`，`payload` 为业务失败的附加数据，视具体失败原因而定。
 
-| code                | 条件                                                    |
-| ------------------- | ------------------------------------------------------- |
-| `INVALID_PARAMS`    | 必要参数缺失、类型或取值不符合方法要求                  |
-| `FORBIDDEN`         | 客户端无项目写入权限                                    |
-| `PROJECT_CHANGED`   | 无活动项目或项目标识已变化                              |
-| `REVISION_CONFLICT` | 预期版本与当前版本不一致，`payload.revision` 为当前版本 |
+| code                  | 条件                                                    |
+| --------------------- | ------------------------------------------------------- |
+| `INVALID_PARAMS`      | 必要参数缺失、类型或取值不符合方法要求                  |
+| `FORBIDDEN`           | 客户端无项目写入权限                                    |
+| `PROJECT_CHANGED`     | 无活动项目或项目标识已变化                              |
+| `REVISION_CONFLICT`   | 预期版本与当前版本不一致，`payload.revision` 为当前版本 |
+| `IMPORT_IN_PROGRESS`  | 正在导入图像                                            |
+| `ENCODER_UNAVAILABLE` | 当前环境缺少所需编码器                                  |
+| `EXPORT_PENDING`      | 本连接正在等待另一项导出                                |
+| `EXPORT_QUEUE_FULL`   | 运行和等待名额均已占用                                  |
+| `EXPORT_NOT_PENDING`  | 取消时本连接未等待指定任务                              |
 
 ### 项目状态事件
 

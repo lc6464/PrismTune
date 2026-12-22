@@ -34,13 +34,21 @@ class Control extends EventTarget {
     removeAttribute() {}
 }
 globalThis.document = new Control();
-const downloads = [], posts = [];
+const downloads = [], requests = [], transfers = [];
 document.createElement = () => ({click() { downloads.push(this.download); }});
 globalThis.fetch = (url, options) => new Promise(resolve => {
-    posts.push({url, body: JSON.parse(options.body), signal: options.signal, resolve});
+    transfers.push({url, signal: options.signal, resolve});
 });
+const connection = new EventTarget();
+connection.request = (method, body) => new Promise((resolve, reject) => {
+    requests.push({method, body, resolve, reject});
+});
+const update = (status, export_id = "id") => connection.dispatchEvent(new MessageEvent("message", {
+    data: {event: "export.updated", payload: {status, export_id}},
+}));
 const { initializeExport } = await import("./export.js");
 const ui = initializeExport({
+    connection,
     canExport: () => true, getMode: () => "result", onStateChange: () => ui.updateButtons(),
 });
 const showProject = (project_id, revision, bit_depth = 8, source_format = "PNG") =>
@@ -79,38 +87,9 @@ class FrontendExportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
-    def test_attachment_names_and_transfer_lengths(self) -> None:
-        result = self._run_module("""
-import { exportProjectImage } from "./images.js";
-const results = [];
-for (const [format, mime, name, extra] of [
-    ["PNG", "image/png", "edited.png", {"Content-Length": "3"}],
-    ["JPEG", "image/jpeg", "../unsafe.jpg", {}],
-    ["WEBP", "image/webp", "other.png", {"Content-Encoding": "gzip", "Content-Length": "23"}],
-    ["HEIC", "image/heic", null, {}],
-]) {
-    const headers = new Headers({"Content-Type": mime, ...extra});
-    if (name) headers.set("Content-Disposition", 'attachment; filename="' + name + '"');
-    globalThis.fetch = async () => new Response("abc", {headers});
-    const extension = format === "JPEG" ? "jpg" : format.toLowerCase();
-    const {blob, filename} = await exportProjectImage("12345678-abcd", {revision: 3, format}, extension);
-    results.push([filename, blob.size]);
-}
-process.stdout.write(JSON.stringify(results));
-""")
-        self.assertEqual(
-            result,
-            [
-                ["edited.png", 3],
-                ["prismtune-12345678-r3.jpg", 3],
-                ["other.png", 3],
-                ["prismtune-12345678-r3.heic", 3],
-            ],
-        )
-
     def test_rejects_invalid_responses_and_reports_api_errors(self) -> None:
         result = self._run_module("""
-import { exportProjectImage } from "./images.js";
+import { downloadExport } from "./images.js";
 const headers = {"Content-Type": "image/png"};
 const messages = [];
 for (const response of [
@@ -118,13 +97,11 @@ for (const response of [
     new Response("<html>proxy</html>", {headers: {"Content-Type": "text/html"}}),
     new Response(null, {headers}),
     new Response("abc", {headers: {...headers, "Content-Length": "4"}}),
-    new Response("<html>proxy</html>", {status: 422}),
-    Response.json({detail: "项目版本已变化"}, {status: 409}),
-    Response.json({detail: ["quality", "quality", "format"].map(key => ({loc: ["body", key]}))}, {status: 422}),
+    Response.json({detail: "导出结果已过期"}, {status: 404}),
 ]) {
     globalThis.fetch = async () => response;
     try {
-        await exportProjectImage("project", {revision: 1, format: "PNG"}, "png");
+        await downloadExport("project", "id");
         messages.push(null);
     } catch (error) {
         messages.push(error.message);
@@ -136,10 +113,7 @@ process.stdout.write(JSON.stringify(messages));
         self.assertIn("网页", result[1])
         for message in result[2:4]:
             self.assertIn("不完整", message)
-        self.assertIn("导出参数无效", result[4])
-        self.assertEqual(result[5], "项目版本已变化")
-        self.assertIn("压缩质量、输出格式", result[6])
-        self.assertEqual(result[6].count("压缩质量"), 1)
+        self.assertEqual(result[4], "导出结果已过期")
 
     def test_reconnect_refreshes_formats_and_closes_dialog(self) -> None:
         result = self._run_module(_EXPORT_DIALOG + """
@@ -155,11 +129,23 @@ change("JPEG");
 const quality = control("#export-quality");
 quality.value = "95";
 submit();
-process.stdout.write(JSON.stringify([closed, format.options.length, quality.placeholder, posts.map(post => post.body)]));
+process.stdout.write(JSON.stringify([closed, format.options.length, quality.placeholder, requests.map(post => post.body)]));
 """)
         self.assertEqual(
             result,
-            [True, 3, "87", [{"revision": 0, "format": "JPEG", "quality": 95}]],
+            [
+                True,
+                3,
+                "87",
+                [
+                    {
+                        "project_id": "project",
+                        "expected_revision": 0,
+                        "format": "JPEG",
+                        "quality": 95,
+                    }
+                ],
+            ],
         )
 
     def test_heic_submission_and_recovery(self) -> None:
@@ -170,14 +156,14 @@ change("HEIF");
 control("#export-quality").value = "91";
 submit();
 submit();
-const busy = [ui.isExporting(), control("#export-image").disabled, posts.length];
-posts[0].resolve(Response.json({detail: "HEIC 不可用"}, {status: 503}));
+const busy = [ui.isExporting(), control("#export-image").disabled, requests.length];
+requests[0].reject(new Error("HEIC 不可用"));
 await tick();
 const recovered = [ui.isExporting(), control("#export-image").disabled, control("#export-status").textContent];
 click("#export-image");
 change("JPEG");
 submit();
-const requests = posts.map(({url, body}) => ({url, body}));
+
 process.stdout.write(JSON.stringify({busy, recovered, requests}));
 """)
         self.assertEqual(result["busy"], [True, True, 1])
@@ -187,12 +173,21 @@ process.stdout.write(JSON.stringify({busy, recovered, requests}));
             result["requests"],
             [
                 {
-                    "url": "api/projects/project/export",
-                    "body": {"revision": 7, "format": "HEIF", "quality": 91},
+                    "method": "export.start",
+                    "body": {
+                        "project_id": "project",
+                        "expected_revision": 7,
+                        "format": "HEIF",
+                        "quality": 91,
+                    },
                 },
                 {
-                    "url": "api/projects/project/export",
-                    "body": {"revision": 7, "format": "JPEG"},
+                    "method": "export.start",
+                    "body": {
+                        "project_id": "project",
+                        "expected_revision": 7,
+                        "format": "JPEG",
+                    },
                 },
             ],
         )
@@ -209,12 +204,20 @@ lossless.checked = true;
 lossless.dispatchEvent(new Event("change"));
 submit();
 process.stdout.write(JSON.stringify([
-    initial, depth.disabled, control("#export-quality-label").textContent, posts[0].body,
+    initial, depth.disabled, control("#export-quality-label").textContent, requests[0].body,
 ]));
 """)
         self.assertEqual(result[:2], ["16", True])
         self.assertIn("压缩工作量", result[2])
-        self.assertEqual(result[3], {"revision": 4, "format": "WEBP", "lossless": True})
+        self.assertEqual(
+            result[3],
+            {
+                "project_id": "project",
+                "expected_revision": 4,
+                "format": "WEBP",
+                "lossless": True,
+            },
+        )
 
     def test_source_format_and_missing_encoder_fallback(self) -> None:
         result = self._run_module(_EXPORT_DIALOG + """
@@ -241,46 +244,61 @@ const closed = !control("#export-dialog").open;
 click("#export-image");
 submit();
 showProject("project", 9, 10);
-posts[0].resolve(new Response("abc", {headers: {"Content-Type": "image/png"}}));
+requests[0].resolve({status: "queued", export_id: "id"});
 await tick();
-process.stdout.write(JSON.stringify([closed, posts[0].body, downloads]));
+update("running");
+update("completed", "stale");
+update("completed");
+showProject("other", 0);
+transfers[0].resolve(new Response("abc", {headers: {"Content-Type": "image/png"}}));
+await tick();
+process.stdout.write(JSON.stringify([closed, requests[0].body, downloads]));
 """)
         self.assertEqual(
             result,
             [
                 True,
-                {"revision": 8, "format": "PNG", "bit_depth": 16},
+                {
+                    "project_id": "project",
+                    "expected_revision": 8,
+                    "format": "PNG",
+                    "bit_depth": 16,
+                },
                 ["prismtune-project-r8.png"],
             ],
         )
 
-    def test_cancel_and_switch_ignore_late_downloads(self) -> None:
+    def test_cancel_disconnect_and_cached_download(self) -> None:
         result = self._run_module(_EXPORT_DIALOG + """
-const response = () => new Response("abc", {headers: {"Content-Type": "image/jpeg"}});
 showProject("first", 0);
 click("#export-image");
-change("JPEG");
 submit();
+requests[0].resolve({status: "running", export_id: "id"});
+await tick();
 click("#cancel-export");
-posts[0].resolve(response());
+update("completed");
+requests[1].resolve({status: "cancelled"});
 await tick();
-const cancelled = [posts[0].signal.aborted, ui.isExporting()];
 click("#export-image");
 submit();
-showProject("second", 0, 8, "JPEG");
+requests[2].resolve({status: "queued", export_id: "other"});
+await tick();
+connection.dispatchEvent(new Event("statuschange"));
+update("completed", "other");
 click("#export-image");
 submit();
-posts[1].resolve(response());
+requests[3].resolve({status: "completed", export_id: "other"});
 await tick();
-const switched = [posts[1].signal.aborted, ui.isExporting(), control("#export-status").textContent];
-posts[2].resolve(response());
+click("#cancel-export");
+transfers[0].resolve(new Response("abc"));
 await tick();
-process.stdout.write(JSON.stringify([cancelled, switched, downloads]));
+process.stdout.write(JSON.stringify([requests.map(r => r.method), transfers.map(t => [t.url, t.signal.aborted]), downloads]));
 """)
-        self.assertEqual(result[0], [True, False])
-        self.assertEqual(result[1][:2], [True, True])
-        self.assertIn("正在", result[1][2])
-        self.assertEqual(result[2], ["prismtune-second-r0.jpg"])
+        self.assertEqual(
+            result[0], ["export.start", "export.cancel", "export.start", "export.start"]
+        )
+        self.assertEqual(result[1], [["api/projects/first/exports/other", True]])
+        self.assertEqual(result[2], [])
 
     def test_history_does_not_infer_origin_from_neutral_parameters(self) -> None:
         editor = ParameterEditor(history_limit=1)

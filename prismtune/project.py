@@ -10,8 +10,8 @@ from uuid import UUID, uuid4
 
 import numpy as np
 
-from .editor import ParameterEditor, RevisionConflictError
-from .image.io import ImageEncoder, decode_image, encode_image
+from .editor import ParameterEditor
+from .image.io import encode_image
 from .image.metrics import compute_image_metrics
 from .image.pipeline import render_image
 from .image.preview import prepare_preview_from_bytes
@@ -36,48 +36,6 @@ class _PreviewResult(NamedTuple):
 
     snapshot: PreviewSnapshot
     data: bytes
-
-
-class ExportResult(NamedTuple):
-    """原始分辨率导出的文件字节与输出元数据"""
-
-    data: bytes
-    media_type: str
-    filename: str
-    format: str
-    bit_depth: int
-    revision: int
-    width: int
-    height: int
-
-
-def _render_export_bytes(
-    source_bytes: bytes,
-    parameters: ImageParameters,
-    encoder: ImageEncoder,
-    filename: str,
-    revision: int,
-) -> ExportResult:
-    """在工作线程中重新解码原始文件，按参数快照渲染全分辨率图像并生成附件"""
-    # 导出任务独占解码数组，复用预览的处理管线并原地渲染
-    # 48 MP 的 float32 RGB 数组约占 549 MiB，原地处理可省去同尺寸的副本
-    image, _ = decode_image(source_bytes)
-    image = render_image(image, parameters, validate_input=False, in_place=True)
-
-    height, width, _ = image.shape
-    # 管线已校验最终图像，量化前跳过重复的整图扫描
-    data = encoder.encode(image, validate_input=False)
-
-    return ExportResult(
-        data=data,
-        media_type=encoder.media_type,
-        filename=filename,
-        format=encoder.format,
-        bit_depth=encoder.bit_depth,
-        revision=revision,
-        width=width,
-        height=height,
-    )
 
 
 class ImageProject:
@@ -299,41 +257,3 @@ class ImageProject:
         if preview is None or preview.snapshot.preview_key != preview_key:
             return None
         return preview.data
-
-    async def export_image(
-        self,
-        project_id: UUID,
-        expected_revision: int,
-        encoder: ImageEncoder,
-    ) -> ExportResult | None:
-        """按已确认的项目与参数版本导出原始分辨率图像
-
-        项目标识不匹配时返回 None，版本过期时抛出 RevisionConflictError。
-        在事件循环内核对项目和版本，将不可变的原始文件字节、当前参数快照和已配置的编码器交给工作线程。
-        后续编辑不影响本次导出的图像和附件名中的版本号。
-        """
-        if project_id != self._project_id:
-            return None
-        if isinstance(expected_revision, bool) or not isinstance(
-            expected_revision, int
-        ):
-            raise TypeError("expected_revision 必须是整数")
-        if expected_revision < 0:
-            raise ValueError("expected_revision 不能为负数")
-
-        state = self.editor.snapshot
-        if state.revision != expected_revision:
-            raise RevisionConflictError(expected_revision, state.revision)
-
-        filename = (
-            f"prismtune-{project_id.hex[:8]}-r{state.revision}.{encoder.extension}"
-        )
-
-        return await asyncio.to_thread(
-            _render_export_bytes,
-            self._source_bytes,
-            state.current_parameters,
-            encoder,
-            filename,
-            state.revision,
-        )

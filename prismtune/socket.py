@@ -14,9 +14,20 @@ from pydantic import TypeAdapter, ValidationError
 
 from .connection import ClientConnection, can_write_project
 from .editor import ParameterEditor, RevisionConflictError
-from .image.io import IMAGE_FORMATS, OUTPUT_FORMATS
+from .exports import ExportError, ExportJob, ExportManager
+from .image.io import (
+    IMAGE_FORMATS,
+    OUTPUT_FORMATS,
+    EncoderUnavailableError,
+    ImageEncoder,
+)
 from .models.parameters import ImageParameters
-from .models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
+from .models.requests import (
+    ExportRequest,
+    HistoryRestore,
+    ParameterUpdate,
+    RevisionRequest,
+)
 from .models.snapshot import ParameterSnapshot
 from .models.socket import SocketEvent, SocketRequest
 from .project import ImageProject
@@ -24,10 +35,10 @@ from .project import ImageProject
 type SocketHandler = Callable[[ClientConnection, SocketRequest], Awaitable[None]]
 type AutosaveScheduler = Callable[[ImageProject, ParameterSnapshot], None]
 
-# 单个客户端发送项目快照的最长等待时间，单位为秒
-_BROADCAST_TIMEOUT = 5
+# 向单个客户端发送后台事件的最长等待时间，单位为秒
+_NOTIFY_TIMEOUT = 5
 
-# 将消息载荷中的项目标识解析为 UUID
+# 将消息载荷中的标识解析为 UUID
 _UUID_ADAPTER = TypeAdapter(UUID)
 
 
@@ -57,6 +68,9 @@ class SocketServer:
             if name in OUTPUT_FORMATS
         }
 
+        # 从接收原图到首帧发布结束，导入与全分辨率导出互斥
+        self.importing = False
+        self.exports = ExportManager(self._notify)
         self.connections: set[ClientConnection] = set()
         self.active_project: ImageProject | None = None
         self._schedule_autosave = schedule_autosave
@@ -71,6 +85,10 @@ class SocketServer:
         self._state_changed = False
 
         self.handlers: dict[str, SocketHandler] = {
+            "export.start": partial(
+                self.handle_project_operation, ExportRequest, self.start_export
+            ),
+            "export.cancel": self.handle_export_cancel,
             "project.get_state": self.handle_project_get_state,
             "parameters.set": self._edit_handler(
                 ParameterUpdate, ParameterEditor.commit
@@ -92,6 +110,9 @@ class SocketServer:
 
     async def activate_project(self, project: ImageProject) -> None:
         """切换到已生成首帧的项目并向客户端发布状态"""
+        if self.exports.busy:
+            raise RuntimeError("导出期间无法切换项目")
+        self.exports.clear()
         if self._preview_cancel is not None:
             self._preview_cancel.set()
         # 换图后旧任务的结果会被丢弃，解除原项目的等待状态
@@ -102,6 +123,40 @@ class SocketServer:
         if project.editor.snapshot.suggested_parameters is None:
             self.schedule_suggestions()
         await asyncio.shield(self._schedule_broadcast())
+
+    def start_export(
+        self, connection: ClientConnection, project_id: UUID, request: ExportRequest
+    ) -> dict:
+        """在事件循环中核对项目和版本，按当前参数受理导出"""
+        project = self._get_writable_project(connection, project_id)
+        project.editor.get_snapshot_at_revision(request.expected_revision)
+        if self.importing:
+            raise ExportError("IMPORT_IN_PROGRESS", "正在导入图像，请稍后重试")
+        encoder = ImageEncoder(
+            request.format,
+            quality=request.quality,
+            lossless=request.lossless,
+            bit_depth=request.bit_depth,
+        )
+        return self.exports.start(connection, ExportJob(project, encoder))
+
+    async def handle_export_cancel(
+        self, connection: ClientConnection, request: SocketRequest
+    ) -> None:
+        """撤销当前连接对指定导出的请求"""
+        try:
+            export_id = _UUID_ADAPTER.validate_python(
+                (request.payload or {}).get("export_id")
+            )
+            self.exports.cancel(connection, export_id)
+        except ValidationError:
+            await connection.send_failure(request.id, "INVALID_PARAMS", "导出标识无效")
+        except ExportError as error:
+            await connection.send_failure(request.id, error.code, str(error))
+        else:
+            await connection.send_response(
+                request.id, {"export_id": str(export_id), "status": "cancelled"}
+            )
 
     def recalculate_suggestions(
         self, connection: ClientConnection, project_id: UUID, request: RevisionRequest
@@ -294,19 +349,22 @@ class SocketServer:
         )
 
         # 各连接独立发送，单个客户端断开或超时不影响其他客户端接收新项目
-        async def notify(connection: ClientConnection) -> None:
-            try:
-                async with asyncio.timeout(_BROADCAST_TIMEOUT):
-                    await connection.send(event)
-            except TimeoutError:
-                # 通知客户端重新连接并获取最新快照，避免连接仍在线却漏掉后续更新
-                self.connections.discard(connection)
-                with suppress(WebSocketDisconnect, OSError, RuntimeError):
-                    await connection.websocket.close(code=1013)
-            except (WebSocketDisconnect, OSError, RuntimeError):
-                self.connections.discard(connection)
+        await asyncio.gather(
+            *(self._notify(client, event) for client in self.connections)
+        )
 
-        await asyncio.gather(*(notify(connection) for connection in self.connections))
+    async def _notify(self, connection: ClientConnection, event: SocketEvent) -> None:
+        """向单个客户端发送后台事件，超时后断开连接以便重新同步"""
+        try:
+            async with asyncio.timeout(_NOTIFY_TIMEOUT):
+                await connection.send(event)
+        except TimeoutError:
+            # 通知客户端重新连接并获取最新快照，避免连接仍在线却漏掉后续更新
+            self.connections.discard(connection)
+            with suppress(WebSocketDisconnect, OSError, RuntimeError):
+                await connection.websocket.close(code=1013)
+        except (WebSocketDisconnect, OSError, RuntimeError):
+            self.connections.discard(connection)
 
     def _edit_handler[T: RevisionRequest](
         self,
@@ -320,18 +378,18 @@ class SocketServer:
     async def handle_project_operation[T: RevisionRequest](
         self,
         model: type[T],
-        operation: Callable[[ClientConnection, UUID, T], ParameterSnapshot],
+        operation: Callable[[ClientConnection, UUID, T], ParameterSnapshot | dict],
         connection: ClientConnection,
         request: SocketRequest,
     ) -> None:
-        """解析带版本的项目操作并向请求方确认操作后的版本"""
+        """解析带版本的项目操作并发送处理结果"""
         payload = request.payload or {}
         try:
             # 仅提取方法声明的字段，参数补丁中的名称与取值由编辑器统一校验
             project_id = _UUID_ADAPTER.validate_python(payload.get("project_id"))
             fields = {key: payload[key] for key in model.model_fields if key in payload}
             command = model.model_validate(fields)
-            state = operation(connection, project_id, command)
+            result = operation(connection, project_id, command)
         except ValidationError:
             await connection.send_failure(
                 request.id, "INVALID_PARAMS", "请求参数不符合要求"
@@ -347,11 +405,17 @@ class SocketServer:
                 str(error),
                 {"revision": error.current_revision},
             )
+        except ExportError as error:
+            await connection.send_failure(request.id, error.code, str(error))
+        except EncoderUnavailableError as error:
+            await connection.send_failure(request.id, "ENCODER_UNAVAILABLE", str(error))
         except ValueError as error:
             await connection.send_failure(request.id, "INVALID_PARAMS", str(error))
         else:
             # 预览可能仍在渲染，完整状态通过 project.state 同步
-            await connection.send_response(request.id, {"revision": state.revision})
+            if isinstance(result, ParameterSnapshot):
+                result = {"revision": result.revision}
+            await connection.send_response(request.id, result)
 
     async def handle_project_get_state(
         self, connection: ClientConnection, request: SocketRequest
@@ -427,3 +491,4 @@ class SocketServer:
             pass
         finally:
             self.connections.discard(connection)
+            self.exports.disconnect(connection)
