@@ -74,10 +74,29 @@ export class ProjectClient extends EventTarget {
 	/** 切换前等待已登记的编辑，失败或换图时由调用方取消本次切换 */
 	async waitForEdits() {
 		const session = this.#session;
-		await session?.pending;
-		if (session !== this.#session) {
-			throw new Error("项目已切换或连接已断开");
+		if (!session) {
+			await undefined;
+			if (this.#session !== null) {
+				throw new Error("项目已切换或连接已断开");
+			}
+			return;
 		}
+		await this.#drainEdits(session);
+	}
+
+	/** 依次排空当前会话已排队的编辑提交，先前编辑失败时向调用方传播错误 */
+	async #drainEdits(session) {
+		while (session === this.#session) {
+			const pending = session.pending;
+			await pending;
+			if (session !== this.#session) {
+				throw new Error("项目已切换或连接已断开");
+			}
+			if (session.pending === pending) {
+				return;
+			}
+		}
+		throw new Error("项目已切换或连接已断开");
 	}
 
 	/** 首连、广播和冲突恢复共用完整状态，保存进度独立于编辑版本 */
@@ -133,7 +152,9 @@ export class ProjectClient extends EventTarget {
 				expected_revision: session.revision,
 				...fields,
 			});
-			session.revision = Math.max(session.revision, result.revision);
+			if (typeof result?.revision === "number") {
+				session.revision = Math.max(session.revision, result.revision);
+			}
 		} catch (error) {
 			if (session === this.#session && ["PROJECT_CHANGED", "REVISION_CONFLICT"].includes(error.cause?.code)) {
 				const state = await this.#connection.request("project.get_state");
@@ -179,5 +200,17 @@ export class ProjectClient extends EventTarget {
 	/** 请求重新生成当前预览 */
 	retryPreview() {
 		return this.#submit("preview.retry");
+	}
+
+	/**
+	 * 等待当前会话已排队的编辑完成后立即手动保存，不阻塞也不连带丢弃后续独立编辑
+	 */
+	async saveProject() {
+		const session = this.#session;
+		if (!session) {
+			throw new Error("当前没有已同步的项目");
+		}
+		await this.#drainEdits(session);
+		return this.#send(session, "project.save", {});
 	}
 }

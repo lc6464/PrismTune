@@ -28,8 +28,9 @@
 	<header>
 		<a href="./">PrismTune</a>
 		<p id="project-status">未打开项目</p>
+		<p id="save-status" role="status" aria-live="polite" hidden></p>
 		<p id="service-status" role="status" aria-live="polite" data-state="pending">正在连接服务</p>
-		<button type="button" disabled title="项目保存尚未接入">保存项目</button>
+		<button type="button" id="save-project" aria-keyshortcuts="Control+S" title="Ctrl+S" disabled>保存项目</button>
 	</header>
 	<p id="save-error" role="alert"></p>
 	<p id="creation-warning" role="alert"></p>
@@ -48,7 +49,7 @@
 				<section aria-label="项目操作">
 					<h3>项目</h3>
 					<div class="file-actions">
-						<button type="button" disabled title="项目读取尚未接入">打开项目</button>
+						<button type="button" id="open-project" disabled>打开项目</button>
 						<input type="file"
 							accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif,.hif" hidden />
 						<button type="button" id="import-image" disabled>导入图片</button>
@@ -197,12 +198,87 @@
 				<label>项目名称<input id="project-name" required autocomplete="off" autofocus /></label>
 				<p id="name-hint"></p>
 				<p id="name-error" role="alert"></p>
+				<section id="name-matches-section" aria-label="已有同源项目" hidden>
+					<h3>已有同源项目</h3>
+					<ul id="name-matches"></ul>
+					<template id="name-match-template">
+						<li>
+							<div class="project-item-info">
+								<strong></strong>
+								<small></small>
+							</div>
+							<div class="project-item-actions">
+								<span class="project-current-badge" hidden>当前项目</span>
+								<button type="button" data-match-action="restore">恢复</button>
+								<button type="button" data-match-action="overwrite" class="danger-button">覆盖</button>
+							</div>
+						</li>
+					</template>
+				</section>
 			</div>
 			<footer>
 				<button type="button" id="name-cancel">取消</button>
 				<button type="submit" id="name-confirm">创建项目</button>
 			</footer>
 		</form>
+	</dialog>
+	<dialog id="projects-dialog" aria-labelledby="projects-title">
+		<div class="projects-panel">
+			<header>
+				<h2 id="projects-title">项目管理</h2>
+				<button type="button" id="projects-refresh">刷新</button>
+			</header>
+			<div class="projects-body">
+				<p id="projects-summary" role="status"></p>
+				<p id="projects-error" role="alert"></p>
+				<p id="projects-empty" hidden>暂无已保存的项目</p>
+				<ul id="projects-list" hidden></ul>
+				<template id="project-item-template">
+					<li>
+						<div class="project-item-info">
+							<strong></strong>
+							<small></small>
+						</div>
+						<div class="project-item-actions">
+							<span class="project-current-badge" hidden>当前项目</span>
+							<button type="button" data-project-action="open">打开</button>
+							<button type="button" data-project-action="rename">重命名</button>
+							<button type="button" data-project-action="delete" class="danger-button">删除</button>
+						</div>
+					</li>
+				</template>
+			</div>
+			<footer>
+				<button type="button" id="projects-close">关闭</button>
+			</footer>
+		</div>
+	</dialog>
+	<dialog id="rename-dialog" aria-labelledby="rename-title">
+		<form id="rename-form">
+			<header><h2 id="rename-title">重命名项目</h2></header>
+			<div class="name-fields">
+				<label>项目名称<input id="rename-input" required autocomplete="off" autofocus /></label>
+				<p id="rename-error" role="alert"></p>
+			</div>
+			<footer>
+				<button type="button" id="rename-cancel">取消</button>
+				<button type="submit" id="rename-confirm">保存名称</button>
+			</footer>
+		</form>
+	</dialog>
+	<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+		<div class="confirm-panel">
+			<header><h2 id="confirm-title">确认操作</h2></header>
+			<div class="confirm-body">
+				<p id="confirm-target" class="confirm-target"></p>
+				<p id="confirm-description"></p>
+				<p id="confirm-error" role="alert"></p>
+			</div>
+			<footer>
+				<button type="button" id="confirm-back">返回</button>
+				<button type="button" id="confirm-submit" class="danger-button">确认</button>
+			</footer>
+		</div>
 	</dialog>
 	<dialog id="export-dialog" aria-labelledby="export-dialog-title">
 		<form id="export-form" method="dialog">

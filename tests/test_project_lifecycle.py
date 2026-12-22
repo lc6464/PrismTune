@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from prismtune import app as app_module
+from prismtune import autosave as autosave_module
+from prismtune import exports
 from prismtune import imports as imports_module
 from prismtune.editor import ParameterEditor
 from prismtune.models.requests import ParameterUpdate, RevisionRequest
@@ -618,6 +620,765 @@ class ProjectLifecycleTests(AppTestCase):
         self.assertEqual(source, self.png16_bytes)
         self.assertEqual(file.parameters, project.editor.snapshot)
         self.assertIsNotNone(file.suggestion_metadata)
+
+    async def test_open_project_restores_disk_state_across_restart_and_full_library(
+        self,
+    ) -> None:
+        app = app_module.create_app(project_root=self.root)
+        server = app.state.socket_server
+        client = self._connect(app)
+        import_id = await self._begin_naming(app, client)
+        task = server.imports.active.task
+        await self._confirm(app, client, import_id, "重启恢复")
+        await asyncio.wait_for(task, 5)
+        if server._suggestion_task:
+            await asyncio.wait_for(server._suggestion_task, 5)
+
+        original = server.active_project
+        disk_id = original.disk_project.project_id
+        old_runtime_id = original.project_id
+        generated_at = original._suggestion_metadata.generated_at
+        server.apply_edit(
+            ParameterEditor.commit,
+            client[0],
+            old_runtime_id,
+            ParameterUpdate(
+                expected_revision=0,
+                parameters={"red_gain": 1.15, "saturation": 0.0},
+            ),
+        )
+        server.apply_edit(
+            ParameterEditor.commit,
+            client[0],
+            old_runtime_id,
+            ParameterUpdate(expected_revision=1, parameters={"exposure": 0.4}),
+        )
+        expected_snapshot = server.apply_edit(
+            ParameterEditor.undo,
+            client[0],
+            old_runtime_id,
+            RevisionRequest(expected_revision=2),
+        )
+        await server.close()
+
+        # 模拟服务重启，并在项目库已满时从列表打开恢复
+        restarted = app_module.create_app(project_root=self.root)
+        restarted_server = restarted.state.socket_server
+        peer = self._connect(restarted)
+        opener = self._connect(restarted)
+        with (
+            patch("prismtune.project_storage.MAX_PROJECTS", 1),
+            patch.object(ImageProject, "compute_suggestions") as recompute,
+        ):
+            response = await self._request(
+                restarted, opener, "project.open", disk_project_id=str(disk_id)
+            )
+            self.assertTrue(response["success"], response)
+            self.assertEqual(response["payload"]["status"], "accepted")
+            open_id = response["payload"]["open_id"]
+            await asyncio.wait_for(restarted_server._opening_task, 5)
+            recompute.assert_not_called()
+
+        events = []
+        while not opener[1].empty():
+            events.append(opener[1].get_nowait())
+        self.assertEqual(events[0]["event"], "project.state")
+        open_event = next(e for e in events if e["event"] == "project.open_updated")
+        reopened = restarted_server.active_project
+        self.assertEqual(
+            open_event["payload"],
+            {
+                "open_id": open_id,
+                "status": "completed",
+                "project_id": str(reopened.project_id),
+            },
+        )
+        # 广播先于打开完成通知，所有连接都能同步恢复后的项目
+        self.assertEqual(peer[1].get_nowait()["event"], "project.state")
+        self.assertEqual(reopened.disk_project.project_id, disk_id)
+        self.assertNotEqual(reopened.project_id, old_runtime_id)
+        self.assertEqual(reopened.source_bytes, self.png16_bytes)
+        self.assertEqual(reopened.editor.snapshot, expected_snapshot)
+        self.assertEqual(reopened.editor.snapshot.current_parameters.red_gain, 1.15)
+        self.assertEqual(reopened.editor.snapshot.current_parameters.saturation, 0.0)
+        self.assertEqual(reopened._suggestion_metadata.generated_at, generated_at)
+        self.assertIsNone(restarted_server._opening_task)
+
+        redone = restarted_server.apply_edit(
+            ParameterEditor.redo,
+            opener[0],
+            reopened.project_id,
+            RevisionRequest(expected_revision=expected_snapshot.revision),
+        )
+        self.assertEqual(redone.current_parameters.exposure, 0.4)
+        await restarted_server.close()
+
+    async def test_open_current_project_keeps_state_without_reload(self) -> None:
+        app, project = await self._create_app_with_project()
+        server = app.state.socket_server
+        initial = project.create_file("当前项")
+        project.disk_project = server.storage.create_project(
+            initial, project.source_bytes
+        )
+        client = self._connect(app)
+        with (
+            patch.object(server.storage, "load_project") as load_disk,
+            patch.object(ImageProject, "from_file") as restore,
+        ):
+            response = await self._request(
+                app,
+                client,
+                "project.open",
+                disk_project_id=str(initial.project_id),
+            )
+            load_disk.assert_not_called()
+            restore.assert_not_called()
+        self.assertTrue(response["success"], response)
+        self.assertEqual(
+            response["payload"],
+            {"status": "already_open", "project_id": str(project.project_id)},
+        )
+        self.assertIs(server.active_project, project)
+        self.assertIsNone(server._opening_task)
+        self.assertTrue(client[1].empty())
+        await server.close()
+
+    async def test_open_shares_slot_with_import_and_export(self) -> None:
+        app, old = await self._create_app_with_project()
+        server = app.state.socket_server
+        first = old.create_file("项目一")
+        old.disk_project = server.storage.create_project(first, old.source_bytes)
+        second_project = ImageProject(self.png16_bytes)
+        second = second_project.create_file("项目二")
+        server.storage.create_project(second, second_project.source_bytes)
+
+        client = self._connect(app)
+        remote = self._connect(app, "192.0.2.1")
+        denied = await self._request(
+            app, remote, "project.open", disk_project_id=str(second.project_id)
+        )
+        self.assertEqual(denied["code"], "FORBIDDEN")
+        for bad_id in (None, 123, "not-a-uuid"):
+            bad = await self._request(
+                app, client, "project.open", disk_project_id=bad_id
+            )
+            self.assertEqual(bad["code"], "INVALID_PARAMS")
+
+        entered, release = threading.Event(), threading.Event()
+        load = server.storage.load_project
+
+        def blocking_load(disk_id):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return load(disk_id)
+
+        with patch.object(server.storage, "load_project", blocking_load):
+            try:
+                accepted = await self._request(
+                    app,
+                    client,
+                    "project.open",
+                    disk_project_id=str(second.project_id),
+                )
+                self.assertEqual(accepted["payload"]["status"], "accepted")
+                task = server._opening_task
+                # 受理后立即拒绝编辑旧项目及并发打开、导入、导出
+                with self.assertRaises(PermissionError):
+                    server.apply_edit(
+                        ParameterEditor.commit,
+                        client[0],
+                        old.project_id,
+                        ParameterUpdate(expected_revision=0, parameters={"gamma": 1.2}),
+                    )
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                self.assertEqual(
+                    (
+                        await self._request(
+                            app,
+                            client,
+                            "project.open",
+                            disk_project_id=str(second.project_id),
+                        )
+                    )["code"],
+                    "IMPORT_IN_PROGRESS",
+                )
+                self.assertEqual(
+                    (await self._request(app, client, "import.prepare", size=1))[
+                        "code"
+                    ],
+                    "IMPORT_IN_PROGRESS",
+                )
+                self.assertEqual(
+                    (await self._request(app, client))["code"], "IMPORT_IN_PROGRESS"
+                )
+            finally:
+                release.set()
+            await asyncio.wait_for(task, 5)
+
+        # 导出进行期间同样禁止打开其他项目
+        export_started, export_release = threading.Event(), threading.Event()
+
+        def blocking_render():
+            export_started.set()
+            export_release.wait(5)
+            return b"png"
+
+        with patch.object(exports.ExportJob, "render", side_effect=blocking_render):
+            try:
+                await self._request(app, client)
+                self.assertTrue(await asyncio.to_thread(export_started.wait, 5))
+                blocked = await self._request(
+                    app,
+                    client,
+                    "project.open",
+                    disk_project_id=str(first.project_id),
+                )
+                self.assertEqual(blocked["code"], "EXPORT_IN_PROGRESS")
+            finally:
+                export_release.set()
+                if server.exports._worker:
+                    await server.exports._worker
+        await server.close()
+
+    async def test_open_aborts_when_old_project_flush_fails_and_recovers(self) -> None:
+        app, old = await self._create_app_with_project()
+        server = app.state.socket_server
+        first = old.create_file("旧项目")
+        old.disk_project = server.storage.create_project(first, old.source_bytes)
+        other = ImageProject(self.png16_bytes)
+        second = other.create_file("目标项目")
+        server.storage.create_project(second, other.source_bytes)
+        client = self._connect(app)
+
+        server.apply_edit(
+            ParameterEditor.commit,
+            client[0],
+            old.project_id,
+            ParameterUpdate(expected_revision=0, parameters={"gamma": 1.2}),
+        )
+        with (
+            self.assertLogs("prismtune.autosave"),
+            patch.object(server.storage, "save_project", side_effect=OSError),
+        ):
+            response = await self._request(
+                app, client, "project.open", disk_project_id=str(second.project_id)
+            )
+            self.assertEqual(response["payload"]["status"], "accepted")
+            await asyncio.wait_for(server._opening_task, 5)
+
+        self.assertIs(server.active_project, old)
+        self.assertIsNone(server._opening_task)
+        events = []
+        while not client[1].empty():
+            events.append(client[1].get_nowait())
+        self.assertIn("project.save_failed", [e["event"] for e in events])
+        open_event = next(e for e in events if e["event"] == "project.open_updated")
+        self.assertEqual(open_event["payload"]["status"], "failed")
+        self.assertEqual(open_event["payload"]["code"], "PROJECT_FLUSH_FAILED")
+
+        latest = server.apply_edit(
+            ParameterEditor.undo,
+            client[0],
+            old.project_id,
+            RevisionRequest(expected_revision=1),
+        )
+        await server.close()
+        self.assertEqual(
+            server.storage.load_project(first.project_id)[0].parameters, latest
+        )
+
+    async def test_open_missing_or_corrupted_project_keeps_active_and_resumes_suggestions(
+        self,
+    ) -> None:
+        app, old = await self._create_app_with_project()
+        server = app.state.socket_server
+        first = old.create_file("活动项")
+        old.disk_project = server.storage.create_project(first, old.source_bytes)
+        client = self._connect(app)
+
+        # 不存在的项目返回 PROJECT_NOT_FOUND
+        missing = await self._request(
+            app, client, "project.open", disk_project_id=str(uuid4())
+        )
+        await asyncio.wait_for(server._opening_task, 5)
+        missing_event = client[1].get_nowait()
+        self.assertEqual(missing_event["event"], "project.open_updated")
+        self.assertEqual(missing_event["payload"]["open_id"], missing["payload"]["open_id"])
+        self.assertEqual(missing_event["payload"]["code"], "PROJECT_NOT_FOUND")
+        self.assertIs(server.active_project, old)
+
+        # 目录存在但原图缺失返回 PROJECT_UNAVAILABLE，且失败后恢复被暂停的旧建议
+        broken = ImageProject(self.png16_bytes)
+        broken_file = broken.create_file("缺原图")
+        server.storage.create_project(broken_file, broken.source_bytes)
+        (self.root / str(broken_file.project_id) / broken_file.source_filename).unlink()
+
+        previous = old.editor.snapshot.suggested_parameters
+        updated = previous.model_copy(update={"gamma": 1.5})
+        resume_compute, loading, release = (threading.Event() for _ in range(3))
+        orig_load = server.storage.load_project
+
+        def compute():
+            if not resume_compute.wait(5):
+                raise TimeoutError
+            return updated
+
+        def delayed_load(disk_id):
+            loading.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return orig_load(disk_id)
+
+        with (
+            patch.object(old, "compute_suggestions", compute),
+            patch.object(server.storage, "load_project", delayed_load),
+        ):
+            server.schedule_suggestions()
+            computing = server._suggestion_task
+            try:
+                await self._request(
+                    app,
+                    client,
+                    "project.open",
+                    disk_project_id=str(broken_file.project_id),
+                )
+                task = server._opening_task
+                self.assertTrue(await asyncio.to_thread(loading.wait, 5))
+                resume_compute.set()
+                await asyncio.wait_for(computing, 5)
+                self.assertEqual(old.editor.snapshot.suggested_parameters, previous)
+            finally:
+                resume_compute.set()
+                release.set()
+            await asyncio.wait_for(task, 5)
+            if server._suggestion_task:
+                await asyncio.wait_for(server._suggestion_task, 5)
+
+        open_event = next(
+            e
+            for e in [client[1].get_nowait() for _ in range(client[1].qsize())]
+            if e["event"] == "project.open_updated"
+        )
+        self.assertEqual(open_event["payload"]["code"], "PROJECT_UNAVAILABLE")
+        self.assertIs(server.active_project, old)
+        self.assertIsNone(server._opening_task)
+        self.assertEqual(old.editor.snapshot.suggested_parameters, updated)
+        await server.close()
+
+    async def test_close_waits_for_accepted_open_before_final_flush(self) -> None:
+        app, old = await self._create_app_with_project()
+        server = app.state.socket_server
+        target_project = ImageProject(self.png16_bytes)
+        target_file = target_project.create_file("关闭前打开")
+        server.storage.create_project(target_file, target_project.source_bytes)
+        client = self._connect(app)
+
+        entered, release = threading.Event(), threading.Event()
+        orig_load = server.storage.load_project
+
+        def blocking_load(disk_id):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return orig_load(disk_id)
+
+        with patch.object(server.storage, "load_project", blocking_load):
+            try:
+                await self._request(
+                    app,
+                    client,
+                    "project.open",
+                    disk_project_id=str(target_file.project_id),
+                )
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                closing = asyncio.create_task(server.close())
+                await asyncio.sleep(0)
+                self.assertFalse(closing.done())
+            finally:
+                release.set()
+            await asyncio.wait_for(closing, 5)
+
+        self.assertEqual(
+            server.active_project.disk_project.project_id, target_file.project_id
+        )
+        self.assertIsNone(server._opening_task)
+        self.assertIsNone(server._suggestion_task)
+
+    async def test_manual_save_flushes_immediately_without_mutating_edit_state(
+        self,
+    ) -> None:
+        app, project = await self._create_app_with_project()
+        server = app.state.socket_server
+        initial = project.create_file("立即保存")
+        project.disk_project = server.storage.create_project(
+            initial, project.source_bytes
+        )
+        client = self._connect(app)
+
+        with patch.object(autosave_module, "_DEBOUNCE_SECONDS", 60.0):
+            server.apply_edit(
+                ParameterEditor.commit,
+                client[0],
+                project.project_id,
+                ParameterUpdate(expected_revision=0, parameters={"gamma": 1.25}),
+            )
+            server.apply_edit(
+                ParameterEditor.commit,
+                client[0],
+                project.project_id,
+                ParameterUpdate(expected_revision=1, parameters={"exposure": 0.5}),
+            )
+            before_save = server.apply_edit(
+                ParameterEditor.undo,
+                client[0],
+                project.project_id,
+                RevisionRequest(expected_revision=2),
+            )
+            old_runtime_id = project.project_id
+            old_disk_id = project.disk_project.project_id
+
+            response = await self._request(
+                app,
+                client,
+                "project.save",
+                project_id=str(old_runtime_id),
+                expected_revision=before_save.revision,
+            )
+
+        self.assertTrue(response["success"], response)
+        self.assertEqual(response["payload"], {"revision": before_save.revision})
+        self.assertEqual(project.project_id, old_runtime_id)
+        self.assertEqual(project.disk_project.project_id, old_disk_id)
+        self.assertEqual(project.editor.snapshot, before_save)
+
+        saved, raw_source = server.storage.load_project(old_disk_id)
+        self.assertEqual(saved.parameters, before_save)
+        self.assertEqual(raw_source, self.png16_bytes)
+        self.assertGreaterEqual(saved.updated_at, initial.updated_at)
+        state = await self._request(app, client, "project.get_state")
+        self.assertEqual(
+            state["payload"]["save"], {"status": "saved", "unresolved_error": None}
+        )
+        await server.close()
+
+    async def test_manual_save_failures_preserve_state_and_allow_retry(self) -> None:
+        app, project = await self._create_app_with_project()
+        server = app.state.socket_server
+        initial = project.create_file("保存失败重试")
+        project.disk_project = server.storage.create_project(
+            initial, project.source_bytes
+        )
+        client = self._connect(app)
+
+        server.apply_edit(
+            ParameterEditor.commit,
+            client[0],
+            project.project_id,
+            ParameterUpdate(expected_revision=0, parameters={"gamma": 1.15}),
+        )
+
+        # 捕获失败返回 SAVE_SNAPSHOT_FAILED，且不撤销内存修改
+        with (
+            self.assertLogs("prismtune.autosave", level="ERROR"),
+            patch.object(project, "capture_file", side_effect=ValueError),
+        ):
+            failed_capture = await self._request(
+                app,
+                client,
+                "project.save",
+                project_id=str(project.project_id),
+                expected_revision=1,
+            )
+        self.assertEqual(failed_capture["code"], "SAVE_SNAPSHOT_FAILED")
+        self.assertEqual(project.editor.snapshot.current_parameters.gamma, 1.15)
+
+        # 磁盘 PermissionError 必须映射为 SAVE_FAILED，不得误报 FORBIDDEN
+        with (
+            self.assertLogs("prismtune.autosave", level="ERROR"),
+            patch.object(
+                server.storage,
+                "save_project",
+                side_effect=PermissionError("磁盘只读"),
+            ),
+        ):
+            failed_write = await self._request(
+                app,
+                client,
+                "project.save",
+                project_id=str(project.project_id),
+                expected_revision=1,
+            )
+        self.assertEqual(failed_write["code"], "SAVE_FAILED")
+
+        # 目录同步失败返回 SAVE_DURABILITY_UNCONFIRMED，同时文件已发布
+        with (
+            self.assertLogs("prismtune.autosave", level="ERROR"),
+            patch(
+                "prismtune.project_storage._confirm_publication",
+                side_effect=ProjectDurabilityError("目录同步失败"),
+            ),
+        ):
+            durability = await self._request(
+                app,
+                client,
+                "project.save",
+                project_id=str(project.project_id),
+                expected_revision=1,
+            )
+        self.assertEqual(durability["code"], "SAVE_DURABILITY_UNCONFIRMED")
+
+        # 失败后继续编辑并重试保存，磁盘应写入最新快照并清除未解决错误
+        latest = server.apply_edit(
+            ParameterEditor.commit,
+            client[0],
+            project.project_id,
+            ParameterUpdate(expected_revision=1, parameters={"gamma": 1.45}),
+        )
+        retried = await self._request(
+            app,
+            client,
+            "project.save",
+            project_id=str(project.project_id),
+            expected_revision=latest.revision,
+        )
+        self.assertTrue(retried["success"], retried)
+        self.assertEqual(
+            server.storage.load_project(initial.project_id)[0].parameters, latest
+        )
+        state = await self._request(app, client, "project.get_state")
+        self.assertEqual(
+            state["payload"]["save"], {"status": "saved", "unresolved_error": None}
+        )
+        await server.close()
+
+    async def test_manual_save_permissions_validation_and_switch_guard(self) -> None:
+        app, project = await self._create_app_with_project()
+        server = app.state.socket_server
+        local = self._connect(app)
+        remote = self._connect(app, "192.0.2.1")
+
+        # 未绑定磁盘的内存项目拒绝手动保存
+        unbound = await self._request(
+            app,
+            local,
+            "project.save",
+            project_id=str(project.project_id),
+            expected_revision=0,
+        )
+        self.assertEqual(unbound["code"], "PROJECT_NOT_BOUND")
+
+        initial = project.create_file("权限校验")
+        project.disk_project = server.storage.create_project(
+            initial, project.source_bytes
+        )
+        other = ImageProject(self.png16_bytes)
+        other_file = other.create_file("切换目标")
+        server.storage.create_project(other_file, other.source_bytes)
+
+        self.assertEqual(
+            (
+                await self._request(
+                    app,
+                    remote,
+                    "project.save",
+                    project_id=str(project.project_id),
+                    expected_revision=0,
+                )
+            )["code"],
+            "FORBIDDEN",
+        )
+        self.assertEqual(
+            (
+                await self._request(
+                    app,
+                    local,
+                    "project.save",
+                    project_id=str(uuid4()),
+                    expected_revision=0,
+                )
+            )["code"],
+            "PROJECT_CHANGED",
+        )
+        conflict = await self._request(
+            app,
+            local,
+            "project.save",
+            project_id=str(project.project_id),
+            expected_revision=1,
+        )
+        self.assertEqual(conflict["code"], "REVISION_CONFLICT")
+        self.assertEqual(conflict["payload"], {"revision": 0})
+        self.assertEqual(
+            (
+                await self._request(
+                    app,
+                    local,
+                    "project.save",
+                    project_id=str(project.project_id),
+                    expected_revision=True,
+                )
+            )["code"],
+            "INVALID_PARAMS",
+        )
+
+        # 项目处于切换保护期间拒绝手动保存
+        entered, release = threading.Event(), threading.Event()
+        orig_load = server.storage.load_project
+
+        def blocking_load(disk_id):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return orig_load(disk_id)
+
+        with patch.object(server.storage, "load_project", blocking_load):
+            try:
+                await self._request(
+                    app,
+                    local,
+                    "project.open",
+                    disk_project_id=str(other_file.project_id),
+                )
+                task = server._opening_task
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                blocked = await self._request(
+                    app,
+                    local,
+                    "project.save",
+                    project_id=str(project.project_id),
+                    expected_revision=0,
+                )
+                self.assertEqual(blocked["code"], "FORBIDDEN")
+            finally:
+                release.set()
+            await asyncio.wait_for(task, 5)
+        await server.close()
+
+    async def test_manual_save_allows_concurrent_edits_disconnect_and_open(
+        self,
+    ) -> None:
+        app, project = await self._create_app_with_project()
+        server = app.state.socket_server
+        initial = project.create_file("并发保存")
+        project.disk_project = server.storage.create_project(
+            initial, project.source_bytes
+        )
+        other = ImageProject(self.png16_bytes)
+        other_file = other.create_file("切入项目")
+        server.storage.create_project(other_file, other.source_bytes)
+        client = self._connect(app)
+
+        loop = asyncio.get_running_loop()
+        entered = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+        release = [threading.Event(), threading.Event(), threading.Event()]
+        writes: list[float] = []
+        orig_save = server.storage.save_project
+
+        def controlled_save(file):
+            idx = len(writes)
+            writes.append(file.parameters.current_parameters.gamma)
+            if idx < len(entered):
+                loop.call_soon_threadsafe(entered[idx].set)
+                if not release[idx].wait(5):
+                    raise TimeoutError("未放行写入")
+            orig_save(file)
+
+        with patch.object(server.storage, "save_project", controlled_save):
+            try:
+                edit_b = server.apply_edit(
+                    ParameterEditor.commit,
+                    client[0],
+                    project.project_id,
+                    ParameterUpdate(expected_revision=0, parameters={"gamma": 1.1}),
+                )
+                save_b = asyncio.create_task(
+                    self._request(
+                        app,
+                        client,
+                        "project.save",
+                        project_id=str(project.project_id),
+                        expected_revision=edit_b.revision,
+                    )
+                )
+                await asyncio.wait_for(entered[0].wait(), 5)
+
+                # B 正在写盘时，同一连接发起的新编辑 C 立即成功并排队接续保存
+                edit_c = await self._request(
+                    app,
+                    client,
+                    "parameters.set",
+                    project_id=str(project.project_id),
+                    expected_revision=edit_b.revision,
+                    parameters={"gamma": 1.3},
+                )
+                self.assertTrue(edit_c["success"], edit_c)
+                self.assertEqual(edit_c["payload"]["revision"], 2)
+
+                # B 落盘后手动保存立即返回，同时 C 仍在继续写入
+                release[0].set()
+                await asyncio.wait_for(entered[1].wait(), 5)
+                save_b_res = await asyncio.wait_for(save_b, 5)
+                self.assertTrue(save_b_res["success"], save_b_res)
+                self.assertEqual(save_b_res["payload"], {"revision": edit_b.revision})
+                self.assertEqual(server.autosave.status, "saving")
+                release[1].set()
+                await server.autosave.flush()
+                self.assertEqual(
+                    server.storage.load_project(initial.project_id)[
+                        0
+                    ].parameters.current_parameters.gamma,
+                    1.3,
+                )
+
+                # 已受理的手动保存在客户端断线和打开新项目时仍会完成落盘
+                edit_d = server.apply_edit(
+                    ParameterEditor.commit,
+                    client[0],
+                    project.project_id,
+                    ParameterUpdate(expected_revision=2, parameters={"gamma": 1.6}),
+                )
+                cancelled_waiter = asyncio.create_task(
+                    self._request(
+                        app,
+                        client,
+                        "project.save",
+                        project_id=str(project.project_id),
+                        expected_revision=edit_d.revision,
+                    )
+                )
+                await asyncio.wait_for(entered[2].wait(), 5)
+                cancelled_waiter.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cancelled_waiter
+                server.connections.discard(client[0])
+
+                opener = self._connect(app)
+                open_res = await self._request(
+                    app,
+                    opener,
+                    "project.open",
+                    disk_project_id=str(other_file.project_id),
+                )
+                self.assertEqual(open_res["payload"]["status"], "accepted")
+                open_task = server._opening_task
+                release[2].set()
+                await asyncio.wait_for(open_task, 5)
+            finally:
+                for gate in release:
+                    gate.set()
+
+        self.assertEqual(writes, [1.1, 1.3, 1.6])
+        self.assertEqual(
+            server.storage.load_project(initial.project_id)[
+                0
+            ].parameters.current_parameters.gamma,
+            1.6,
+        )
+        self.assertEqual(
+            server.active_project.disk_project.project_id, other_file.project_id
+        )
+        await server.close()
 
 
 if __name__ == "__main__":

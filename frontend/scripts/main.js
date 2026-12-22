@@ -28,7 +28,7 @@ const management = initializeProjectManagement({ connection, client, onStateChan
 const viewer = new PreviewViewer(() => client.retryPreview(), syncDerivedUi);
 const exporter = initializeExport({
 	connection,
-	canExport: () => synchronized && !management.isImporting() && viewer.resultReady,
+	canExport: () => synchronized && !management.isBusy() && viewer.resultReady,
 	getMode: () => viewer.mode,
 	onStateChange: updateActionButtons,
 });
@@ -41,7 +41,7 @@ function syncDerivedUi() {
 
 /** 在预览、连接或导出状态变化后统一更新操作按钮 */
 function updateActionButtons() {
-	management.updateButton(synchronized && !exporter.isExporting());
+	management.updateButtons(synchronized && !exporter.isExporting());
 	const history = client.snapshot?.parameters.history;
 	undoButton.disabled = !history || history.cursor === 0;
 	redoButton.disabled = !history || history.cursor === history.entries.length;
@@ -70,7 +70,7 @@ function syncAnalysisPanel() {
  */
 function showProject(project) {
 	exporter.updateProject(project);
-	projectStatus.textContent = project ? "已打开项目" : "未打开项目";
+	projectStatus.textContent = management.getProjectTitle(project);
 	historyPanel.updateProject(project);
 
 	if (!project) {
@@ -100,16 +100,23 @@ async function navigateHistory(operation) {
 undoButton.addEventListener("click", () => navigateHistory(client.undo()));
 redoButton.addEventListener("click", () => navigateHistory(client.redo()));
 
-// 参数输入框和对话框保留自身的撤销与重做行为
+// 参数输入框和对话框保留自身的撤销与重做行为，Ctrl+S 统一触发手动保存
 document.addEventListener("keydown", event => {
 	if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing || event.defaultPrevented) {
 		return;
 	}
-	const target = event.target;
+	const key = event.key.toLowerCase();
+	const target = /** @type {HTMLElement} */ (event.target);
+	if (key === "s") {
+		event.preventDefault();
+		if (!event.repeat && !document.querySelector("dialog[open]")) {
+			management.saveProject();
+		}
+		return;
+	}
 	if (target.isContentEditable || target.closest('dialog, textarea, input:not([type="range"])')) {
 		return;
 	}
-	const key = event.key.toLowerCase();
 	if (key === "z" || key === "y") {
 		event.preventDefault();
 		if (!event.repeat) {

@@ -161,15 +161,25 @@ class ProjectAutosave:
             self._notify()
         return None
 
-    async def flush(self) -> None:
-        """等待本次登记或更新的快照写入，失败时保留最新快照供下次重试"""
-        target = self._scheduled
+    async def _wait_until_saved(self, target: int) -> None:
+        """等待达到目标序号或更新的快照写入完成，失败时保留最新快照供下次重试"""
         while self._saved < target:
             task = self._start_write()
             # 取消某个等待者不能中断共享任务，工作线程仍可能在发布文件
             error = await asyncio.shield(task)
             if error is not None:
                 raise error
+
+    async def flush(self) -> None:
+        """等待本次登记或更新的快照写入，失败时保留最新快照供下次重试"""
+        await self._wait_until_saved(self._scheduled)
+
+    def start_flush(self) -> asyncio.Task[None]:
+        """同步固定本次刷新的目标快照并立即启动写入，供异步保存请求等待"""
+        target = self._scheduled
+        if self._saved < target:
+            self._start_write()
+        return asyncio.create_task(self._wait_until_saved(target))
 
     async def close(self) -> None:
         """停止登记，等待在途写入并对剩余快照执行最终刷新

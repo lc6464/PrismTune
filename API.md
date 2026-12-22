@@ -150,6 +150,36 @@
 | `limit`             | 项目数量上限                                                                                         |
 | `active_project_id` | 活动项目对应的磁盘 UUID，尚未绑定时为 `null`                                                         |
 
+#### `project.open`
+
+- 参数：`{"disk_project_id": "<磁盘 UUID>"}`
+- 仅允许有写权限的连接调用，与图像导入、其他打开操作、项目删除及全分辨率导出互斥。项目库已满时仍可打开已有项目。
+- 若目标已是当前活动项目，直接返回 `{"status":"already_open","project_id":"<当前运行时 UUID>"}`，保留原参数、历史与预览，不重新加载。
+- 否则立即同步锁定旧项目并启动后台加载，返回 `{"open_id":"<操作 UUID>","status":"accepted"}`。客户端请求前须先等待本标签页已排队的编辑提交完成。最终结果通过 `project.open_updated` 通知申请方，切换成功后向所有连接广播 `project.state`。
+
+#### `project.rename`
+
+- 参数：`{"disk_project_id": "<磁盘 UUID>", "name": "校园晚霞终稿"}`
+- 仅允许有写权限的连接调用，与图像导入、项目打开及目标项目删除互斥，并发改名在服务端串行执行。名称规则与 `import.confirm` 一致，按 `casefold()` 与其他项目判重。
+- 活动项目重命名仅更新磁盘摘要和显示名称，不改变运行时 `project_id`、`revision`、历史记录、重做分支、原图建议和预览缓存；防抖期间尚未落盘的编辑快照写入时仍保留最新名称。
+- 成功返回 `{"project": <ProjectSummary>}`，并向有写权限的连接发送 `project.library_updated`。若项目文件已原子替换但目录同步未确认，核实磁盘实际名称一致后返回上述结果并附带 `warning`（`code` 为 `RENAME_DURABILITY_UNCONFIRMED`）；无法核实时返回 `RENAME_FAILED`。
+
+#### `project.delete`
+
+- 参数：`{"disk_project_id": "<磁盘 UUID>"}`
+- 仅允许有写权限的连接调用，与图像导入、项目打开、项目重命名及目标项目在途自动保存互斥。禁止删除当前活动项目（返回 `PROJECT_ACTIVE`）。
+- 仅移除仅包含 `project.json` 与原图文件的项目目录；若目录中存在其他额外文件，拒绝删除（返回 `DELETE_FAILED`）并完整保留目录。删除后立即释放项目库容量名额。
+- 成功返回 `{"disk_project_id": "<磁盘 UUID>"}`，并向有写权限的连接发送 `project.library_updated`。若目录已移除但项目库根目录同步未确认，核实目录不存在后返回成功并附带 `warning`（`code` 为 `DELETE_DURABILITY_UNCONFIRMED`）；无法核实时返回 `DELETE_FAILED`。
+
+#### `project.save`
+
+- 参数：`{"project_id": "<运行时 UUID>", "expected_revision": 12}`
+- 仅允许有写权限的连接对已绑定磁盘且未处于切换保护中的活动项目调用。客户端请求前须先等待本标签页已排队的编辑提交完成。
+- 服务端同步校验项目身份、编辑版本与磁盘绑定后，重新捕获当前完整项目快照并立即刷新，不等待 750 ms 自动保存防抖，也不改变 `revision`、历史记录、历史游标或建议生成时间。
+- 成功响应 `{"revision": 12}` 表示本次请求对应的快照或更新快照已经实际写入磁盘。若写入期间又产生了更新的编辑，后续编辑仍可继续提交并按自动保存队列写入，客户端应以服务端广播的 `save` 状态为准，不得将界面强制覆盖为已保存。
+- 保存失败时返回对应业务错误码（`SAVE_SNAPSHOT_FAILED`、`SAVE_FAILED` 或 `SAVE_DURABILITY_UNCONFIRMED`），同时保留最新内存编辑与待写快照供重试；磁盘 `PermissionError` 统一报告为 `SAVE_FAILED`。
+- 请求超时或连接断开时，客户端无法确认本次写入结果，不自动重发；服务端已受理的写入继续执行，重连后通过 `session.initialized` 恢复权威保存状态。
+
 #### `project.get_state`
 
 - 参数：无
@@ -249,7 +279,19 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 收到 `awaiting_name` 后，申请连接发送 `{"import_id":"<UUID>","name":"校园晚霞"}`。名称去除首尾空白后须为 1～128 个可打印字符，按 `casefold()` 判重。名称无效或重复时保留本轮等待，可更正后再次确认，无需重新上传。客户端确认前先等待本标签页已排队的编辑提交完成。
 
-成功响应 `{"import_id":"<UUID>"}` 仅表示已受理。服务端暂停旧项目的持久化提交，完成旧项目刷新后再解码、创建并激活新项目。已受理的创建在申请连接断开后继续执行。创建结果通过 `import.updated` 通知。
+成功响应 `{"import_id":"<UUID>"}` 仅表示已受理。服务端暂停旧项目的持久化提交，完成旧项目刷新后再解码、创建并激活新项目。已受理的创建在申请连接断开后继续执行。创建结果通过 `import.updated` 通知，创建成功后向有写权限的连接发送 `project.library_updated`。
+
+#### `import.restore`
+
+上传原图存在同源项目（`awaiting_name` 中 `matching_count > 0`）时，申请连接发送 `{"import_id":"<UUID>","disk_project_id":"<磁盘 UUID>"}` 恢复已有同源项目，复用当前导入名额且不增加磁盘项目数量。客户端请求前须先等待本标签页已排队的编辑提交完成。
+
+服务端先核对索引摘要与本次上传原图的 SHA-256 一致，再在后台通过 `load_project()` 校验实际磁盘原图字节；目标非同源时拒绝并返回 `SOURCE_MISMATCH`。若目标已是当前活动项目，不重新加载、不重建历史、不更改运行时 UUID 与磁盘修改时间，直接结束本次导入并在 `import.updated` 中返回 `already_open: true`。否则先锁定并刷新旧项目，再加载并激活目标项目。
+
+#### `import.overwrite`
+
+上传原图存在同源项目时，申请连接在用户完成二次确认后发送 `{"import_id":"<UUID>","disk_project_id":"<磁盘 UUID>"}`，复用当前导入名额覆盖已有同源项目，不增加磁盘项目数量。客户端请求前须先等待本标签页已排队的编辑提交完成。
+
+服务端核对连接归属、同源摘要以及目标名称自本轮 `awaiting_name` 下发以来未发生变化（若已变化返回 `PROJECT_CHANGED`），随后同步锁定退出中的旧项目并受理覆盖。后台先排空旧项目在途与待写的自动保存，再核验磁盘原图字节，保留原磁盘 UUID、名称、创建时间与原图文件，重建全新运行时 UUID、中性参数、空历史基线并重新计算建议。覆盖成功后激活新项目并向有写权限的连接发送 `project.library_updated`。
 
 #### `import.cancel`
 
@@ -285,12 +327,38 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 仅发送给申请连接，按 `import_id` 关联请求。事件与 HTTP 回执可能先后到达。
 
-- `awaiting_name` 为非终态，附带 `matching_count` 表示同一原图已有的项目数量。每轮等待 120 秒，迟到的 HTTP 回执不能覆盖命名状态。发布阶段才发现重名时，先恢复原项目的编辑能力，再用原标识发送带 `NAME_CONFLICT` 和提示的下一轮命名事件。
+- `awaiting_name` 为非终态，附带 `matching_count`（同源项目数量）、`matches`（按修改时间降序排列的同源 `ProjectSummary` 数组）及 `active_project_id`（当前活动项目对应的磁盘 UUID 或 `null`）。每轮等待 120 秒，迟到的 HTTP 回执不能覆盖命名状态。发布阶段才发现重名时，先恢复原项目的编辑能力，再用原标识发送带刷新后的 `matches`、`NAME_CONFLICT` 和提示的下一轮命名事件。
 - `cancelled` 表示等待已取消。等待期间断线或关闭服务也会结束等待，释放名额。
-- `completed` 先向所有连接广播新项目的 `project.state`，再向申请方发送 `{"import_id":"<UUID>","status":"completed","project_id":"<运行时 UUID>"}`。
-- `failed` 携带 `code` 和 `message`。命名超时为 `IMPORT_EXPIRED`，旧项目无法刷新为 `PROJECT_FLUSH_FAILED`，解码失败为 `DECODE_FAILED`，其他导入失败为 `IMPORT_FAILED`。发布前失败保留原活动项目。
+- `completed` 先向所有连接广播新项目的 `project.state`（恢复当前已打开项目时保留原状态不重载，载荷附带 `"already_open": true`），再向申请方发送 `{"import_id":"<UUID>","status":"completed","project_id":"<运行时 UUID>"}`。
+- `failed` 携带 `code` 和 `message`。命名超时为 `IMPORT_EXPIRED`，旧项目无法刷新为 `PROJECT_FLUSH_FAILED`，解码失败为 `DECODE_FAILED`，目标原图不一致为 `SOURCE_MISMATCH`，目标缺失或损坏为 `PROJECT_NOT_FOUND` / `PROJECT_UNAVAILABLE`，覆盖失败为 `PROJECT_OVERWRITE_FAILED`，其他导入失败为 `IMPORT_FAILED`。发布前失败保留原活动项目。
 
-首次创建已发布但项目库根目录同步未确认时，结果附带 `warning`，其中 `code` 为 `CREATE_DURABILITY_UNCONFIRMED`，`message` 为用户提示。重新读取并核验成功后可以激活。无法核验时返回 `failed` 与 `PROJECT_BIND_FAILED`，保留原活动项目。两种情况均不要重复创建。后续编辑保存成功只表示项目内容更新成功，不能确认首次发布时的根目录同步。
+首次创建或覆盖已发布但目录同步未确认时，结果附带 `warning`（首次创建 `code` 为 `CREATE_DURABILITY_UNCONFIRMED`，覆盖为 `OVERWRITE_DURABILITY_UNCONFIRMED`）。重新读取并核验成功后可以激活。无法核验时返回 `failed` 与 `PROJECT_BIND_FAILED` 及同一 `warning`；若覆盖的目标为当前活动项目，服务端同时解除旧内存会话的磁盘绑定（`save` 变为 `null`），避免后续编辑将旧历史写回已覆盖的磁盘项目。两种情况均不要重复创建或重复覆盖。
+
+### 项目库变更通知 `project.library_updated`
+
+仅发送给有写权限的连接，载荷为空对象 `{}`，不包含具体项目名称或磁盘标识。当服务端完成项目新建、覆盖、重命名或删除后发出，供其他已打开的本机标签页按需通过 `project.list` 刷新列表与顶栏名称。
+
+```json
+{
+  "type": "event",
+  "event": "project.library_updated",
+  "payload": {}
+}
+```
+
+### 项目打开状态事件 `project.open_updated`
+
+仅发送给原请求连接，按 `open_id` 关联本次打开操作。
+
+- 成功时先向所有连接广播恢复后的 `project.state`，再向申请方发送 `{"open_id":"<操作 UUID>","status":"completed","project_id":"<新运行时 UUID>"}`。
+- 失败时保留原活动项目并解除切换保护，发送 `{"open_id":"<操作 UUID>","status":"failed","code":"...","message":"..."}`。
+
+| code                   | 条件                                       |
+| ---------------------- | ------------------------------------------ |
+| `PROJECT_FLUSH_FAILED` | 切换前旧项目未能成功保存                   |
+| `PROJECT_NOT_FOUND`    | 目标磁盘项目目录不存在                     |
+| `PROJECT_UNAVAILABLE`  | 目标项目的 JSON、原图或恢复状态不可用      |
+| `PROJECT_OPEN_FAILED`  | 其他项目打开异常                           |
 
 ### 保存失败事件 `project.save_failed`
 
@@ -363,12 +431,23 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 | `LIBRARY_UNAVAILABLE` | 无法读取项目库目录                                      |
 | `LIBRARY_FULL`        | 项目库已满，无法新建                                    |
 | `IMPORT_EXPIRED`      | 申请已失效或当前不在命名等待阶段                        |
-| `NAME_CONFLICT`       | 名称已存在，保留上传并允许重新命名                      |
-| `PROJECT_CHANGED`     | 无活动项目或项目标识已变化                              |
-| `REVISION_CONFLICT`   | 预期版本与当前版本不一致，`payload.revision` 为当前版本 |
-| `FILE_TOO_LARGE`      | 文件超过上传大小限制                                    |
-| `IMPORT_IN_PROGRESS`  | 已有上传申请或正在导入图像                              |
-| `EXPORT_IN_PROGRESS`  | 导出任务尚未结束，暂时无法申请导入                      |
+| `NAME_CONFLICT`       | 名称已存在，新建时保留上传并允许重新命名，改名时保留原名 |
+| `SOURCE_MISMATCH`     | 目标项目的原图摘要与本次上传的原图不一致                 |
+| `PROJECT_NOT_FOUND`   | 目标磁盘项目不存在                                       |
+| `PROJECT_UNAVAILABLE` | 目标项目文件或原图不可用                                 |
+| `PROJECT_ACTIVE`      | 目标是当前活动项目，禁止删除                             |
+| `PROJECT_BUSY`        | 目标项目或项目库正执行删除、重命名或保存，暂时互斥       |
+| `PROJECT_CHANGED`     | 无活动项目、项目标识已变化，或覆盖目标信息自弹窗后已改变 |
+| `PROJECT_NOT_BOUND`   | 当前活动项目尚未保存到项目库，无法执行手动保存           |
+| `REVISION_CONFLICT`   | 预期版本与当前版本不一致，`payload.revision` 为当前版本  |
+| `RENAME_FAILED`       | 项目重命名失败或目录同步未确认且无法核实                 |
+| `DELETE_FAILED`       | 项目删除失败（含目录包含额外文件）或结果无法核实         |
+| `SAVE_SNAPSHOT_FAILED` | 手动保存时未能捕获或登记最新快照                        |
+| `SAVE_FAILED`         | 手动保存写入磁盘失败，保留最新快照供重试                 |
+| `SAVE_DURABILITY_UNCONFIRMED` | 手动保存已发布 JSON，但目录同步未确认          |
+| `FILE_TOO_LARGE`      | 文件超过上传大小限制                                     |
+| `IMPORT_IN_PROGRESS`  | 已有上传申请、正在导入图像或正在打开项目                 |
+| `EXPORT_IN_PROGRESS`  | 导出任务尚未结束，暂时无法导入图像或打开项目            |
 | `ENCODER_UNAVAILABLE` | 当前环境缺少所需编码器                                  |
 | `EXPORT_PENDING`      | 本连接正在等待另一项导出                                |
 | `EXPORT_QUEUE_FULL`   | 运行和等待名额均已占用                                  |

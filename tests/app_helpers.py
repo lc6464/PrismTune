@@ -118,25 +118,31 @@ class AppTestCase(unittest.IsolatedAsyncioTestCase):
     def _connect(self, app, host="127.0.0.1"):
         """按请求标识收集响应，保留业务事件的发送顺序"""
         events = asyncio.Queue()
-        responses = {}
+        responses: dict[str, dict] = {}
+        waiters: dict[str, asyncio.Future[dict]] = {}
 
         def receive(message):
             if message["type"] == "event":
                 events.put_nowait(message)
             else:
                 self.assertEqual(message["type"], "response")
-                responses[message["request_id"]] = message
+                request_id = message["request_id"]
+                waiter = waiters.pop(request_id, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_result(message)
+                else:
+                    responses[request_id] = message
 
         socket = Mock()
         socket.client.host = host
         socket.send_json = AsyncMock(side_effect=receive)
         connection = ClientConnection(socket)
         app.state.socket_server.connections.add(connection)
-        return connection, events, responses
+        return connection, events, (responses, waiters)
 
     async def _request(self, app, client, method="export.start", **fields):
         server = app.state.socket_server
-        connection, _, responses = client
+        connection, _, (responses, waiters) = client
         if method == "export.start":
             fields = {
                 "project_id": str(server.active_project.project_id),
@@ -147,9 +153,15 @@ class AppTestCase(unittest.IsolatedAsyncioTestCase):
         request = SocketRequest(
             type="request", id=str(uuid4()), method=method, payload=fields
         )
-        await server.handlers[method](connection, request)
-        self.assertIn(request.id, responses, f"{method} 缺少对应响应")
-        return responses.pop(request.id)
+        waiter = asyncio.get_running_loop().create_future()
+        waiters[request.id] = waiter
+        try:
+            await server.handlers[method](connection, request)
+            if request.id in responses:
+                return responses.pop(request.id)
+            return await asyncio.wait_for(waiter, 5)
+        finally:
+            waiters.pop(request.id, None)
 
     async def _upload(self, app, path, data, **headers):
         status, _, _ = await asgi_request(

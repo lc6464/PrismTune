@@ -106,6 +106,37 @@ body>header>a {
 	color: var(--text);
 }
 
+#project-status {
+	min-width: 0;
+	max-width: 280px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+#save-status {
+	font-size: 12px;
+	white-space: nowrap;
+}
+
+#save-status[data-state="saved"] {
+	color: var(--green);
+}
+
+#save-status[data-state="failed"] {
+	color: var(--red);
+}
+
+#save-status[data-state="saving"],
+#save-status[data-state="pending"] {
+	color: var(--blue);
+}
+
+#save-project:enabled {
+	color: var(--blue);
+	border-color: var(--blue);
+}
+
 #service-status {
 	margin-left: auto;
 	font-size: 12px;
@@ -286,11 +317,17 @@ main section>header {
 	color: var(--red);
 }
 
-#name-error {
+#name-error,
+#projects-error,
+#rename-error,
+#confirm-error {
 	color: var(--red);
 }
 
 #name-dialog,
+#projects-dialog,
+#rename-dialog,
+#confirm-dialog,
 #export-dialog {
 	width: min(360px, calc(100vw - 24px));
 	padding: 0;
@@ -300,22 +337,147 @@ main section>header {
 	color: var(--text);
 }
 
+#confirm-dialog {
+	width: min(400px, calc(100vw - 24px));
+}
+
+#name-dialog {
+	width: min(440px, calc(100vw - 24px));
+}
+
+#projects-dialog {
+	width: min(480px, calc(100vw - 24px));
+}
+
 #name-form,
+#rename-form,
 #export-form {
-	display: block;
+	display: flex;
+	flex-direction: column;
+	max-height: min(85dvh, 620px);
 	padding: 0;
 	border-top: 0;
 }
 
 #name-dialog::backdrop,
+#projects-dialog::backdrop,
+#rename-dialog::backdrop,
+#confirm-dialog::backdrop,
 #export-dialog::backdrop {
 	background: rgb(0 0 0 / 45%);
 }
 
 #name-dialog header,
+#projects-dialog header,
+#rename-dialog header,
+#confirm-dialog header,
 #export-dialog header {
 	padding: 12px 16px;
 	border-bottom: 1px solid var(--border);
+}
+
+#projects-dialog header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+
+.projects-panel {
+	display: flex;
+	flex-direction: column;
+	max-height: min(80dvh, 520px);
+}
+
+.projects-body {
+	display: grid;
+	gap: 10px;
+	padding: 14px 16px;
+	overflow-y: auto;
+}
+
+#projects-summary:empty,
+#projects-error:empty {
+	display: none;
+}
+
+#projects-list,
+#name-matches {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: grid;
+	gap: 8px;
+}
+
+#projects-list li,
+#name-matches li {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px 12px;
+	padding: 10px 12px;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--subtle);
+}
+
+.project-item-info {
+	min-width: 0;
+	flex: 1 1 180px;
+	display: grid;
+	gap: 2px;
+}
+
+.project-item-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 6px;
+	flex-shrink: 0;
+}
+
+.project-item-info strong {
+	font-weight: 600;
+	color: var(--text);
+	overflow-wrap: anywhere;
+}
+
+.project-item-info small {
+	color: var(--muted);
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
+
+.project-current-badge {
+	flex-shrink: 0;
+	color: var(--blue);
+	font-size: 12px;
+	font-weight: 600;
+}
+
+#projects-list li button,
+#name-matches li button {
+	flex-shrink: 0;
+}
+
+#projects-list li button[data-project-action="open"]:enabled,
+#name-matches li button[data-match-action="restore"]:enabled {
+	color: var(--blue);
+	border-color: var(--blue);
+}
+
+#name-matches-section {
+	display: grid;
+	gap: 8px;
+	padding-top: 4px;
+	border-top: 1px solid var(--border);
+}
+
+#name-matches-section[hidden] {
+	display: none;
 }
 
 .name-fields,
@@ -323,6 +485,7 @@ main section>header {
 	display: grid;
 	gap: 12px;
 	padding: 14px 16px;
+	overflow-y: auto;
 }
 
 .name-fields label,
@@ -349,6 +512,7 @@ main section>header {
 }
 
 #project-name,
+#rename-input,
 .export-fields select,
 .export-fields input[type="number"] {
 	width: 100%;
@@ -360,7 +524,35 @@ main section>header {
 	font: inherit;
 }
 
+#rename-error:empty {
+	display: none;
+}
+
+.confirm-body {
+	display: grid;
+	gap: 10px;
+	padding: 14px 16px;
+}
+
+.confirm-target {
+	color: var(--text);
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+
+#confirm-error:empty {
+	display: none;
+}
+
+.danger-button:enabled {
+	color: var(--red);
+	border-color: var(--red);
+}
+
 #name-dialog footer,
+#projects-dialog footer,
+#rename-dialog footer,
+#confirm-dialog footer,
 #export-dialog footer {
 	display: flex;
 	justify-content: flex-end;
@@ -371,6 +563,7 @@ main section>header {
 }
 
 #name-confirm:enabled,
+#rename-confirm:enabled,
 #export-confirm:enabled {
 	color: var(--blue);
 	border-color: var(--blue);
@@ -800,13 +993,20 @@ body>footer {
 
 @media (max-width: 900px) {
 	body>header {
-		gap: 10px;
-		padding-inline: 10px;
+		flex-wrap: wrap;
+		gap: 6px 10px;
+		padding: 6px 10px;
 		min-height: 50px;
 	}
 
 	body>header>button {
-		display: none;
+		padding: 4px 8px;
+		font-size: 11px;
+		flex-shrink: 0;
+	}
+
+	#project-status {
+		max-width: 45vw;
 	}
 
 	body>header>p {
