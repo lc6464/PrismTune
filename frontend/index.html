@@ -63,9 +63,17 @@
 				<section aria-label="操作历史">
 					<details id="history-details" open>
 						<summary>操作历史</summary>
-						<div id="history-panel">
-							<p>未打开项目</p>
-						</div>
+						<p>未打开项目</p>
+						<ol hidden></ol>
+						<template>
+							<li>
+								<button type="button">
+									<strong></strong>
+									<small></small>
+									<span></span>
+								</button>
+							</li>
+						</template>
 					</details>
 				</section>
 			</div>
@@ -80,8 +88,10 @@
 						<button type="button" id="view-compare" aria-pressed="false" disabled>对比</button>
 					</div>
 					<div role="group" aria-label="预览操作">
-						<button type="button" id="undo" disabled>撤销</button>
-						<button type="button" id="redo" disabled>重做</button>
+						<button type="button" id="undo" aria-keyshortcuts="Control+Z" title="Ctrl+Z"
+							disabled>撤销</button>
+						<button type="button" id="redo" aria-keyshortcuts="Control+Y" title="Ctrl+Y"
+							disabled>重做</button>
 						<button type="button" id="zoom-out" disabled aria-label="缩小预览">−</button>
 						<span id="zoom-level" class="preview-zoom-level">100%</span>
 						<button type="button" id="zoom-in" disabled aria-label="放大预览">+</button>

@@ -4,7 +4,7 @@
  * 绑定参数调节控件，按项目快照同步当前值与原图建议
  * @param {import("./project.js").ProjectClient} client - 当前项目客户端
  * @param {import("./socket.js").SocketConnection} connection - 项目使用的控制连接
- * @returns {(definitions: ParameterDefinitions) => Readonly<Record<string, number>>} 首连和重连时应用参数定义
+ * @returns {(definitions: ParameterDefinitions) => void} 首连和重连时应用参数定义
  */
 export function initializeParameters(client, connection) {
 	const status = document.querySelector("#parameter-status");
@@ -76,7 +76,7 @@ export function initializeParameters(client, connection) {
 	}
 
 	/**
-	 * 更新控件范围、步长及历史面板共用的中性值
+	 * 更新控件范围、步长及重置用的中性值
 	 * @param {ParameterDefinitions} definitions
 	 */
 	function updateDefinitions(definitions) {
@@ -91,7 +91,6 @@ export function initializeParameters(client, connection) {
 				Object.assign(input, { min, max, step });
 			}
 		}
-		return Object.freeze(defaults);
 	}
 
 	for (const number of inputs) {

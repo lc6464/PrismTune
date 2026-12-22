@@ -1,16 +1,6 @@
-"""前端导出请求、下载交互与历史展示测试"""
+"""前端导出请求与下载交互测试"""
 
-import json
-import shutil
-import subprocess
-import unittest
-from pathlib import Path
-
-from prismtune.editor import ParameterEditor
-from prismtune.models.parameters import ImageParameters
-from prismtune.models.requests import ParameterUpdate
-
-_SCRIPTS = Path(__file__).resolve().parents[1] / "frontend/scripts"
+from tests.frontend import FrontendTestCase
 
 # 保留真实事件分发和请求取消信号，手动控制导出响应的到达时机
 _EXPORT_DIALOG = """
@@ -72,21 +62,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 """
 
 
-@unittest.skipUnless(shutil.which("node"), "前端模块验证需要 Node.js")
-class FrontendExportTests(unittest.TestCase):
-    def _run_module(self, script: str, payload: object = None):
-        """在 Node.js 中执行前端模块并读取 JSON 结果"""
-        result = subprocess.run(
-            [shutil.which("node"), "--input-type=module", "-e", script],
-            cwd=_SCRIPTS,
-            input=json.dumps(payload),
-            capture_output=True,
-            encoding="utf-8",
-            timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout)
-
+class FrontendExportTests(FrontendTestCase):
     def test_rejects_invalid_responses_and_reports_api_errors(self) -> None:
         result = self._run_module("""
 import { downloadExport } from "./images.js";
@@ -299,72 +275,3 @@ process.stdout.write(JSON.stringify([requests.map(r => r.method), transfers.map(
         )
         self.assertEqual(result[1], [["api/projects/first/exports/other", True]])
         self.assertEqual(result[2], [])
-
-    def test_history_does_not_infer_origin_from_neutral_parameters(self) -> None:
-        editor = ParameterEditor(history_limit=1)
-        initial_id = editor.snapshot.history.baseline.id
-        for revision, contrast in enumerate((0.1, 0.0, 0.2)):
-            editor.commit(
-                ParameterUpdate(
-                    expected_revision=revision, parameters={"contrast": contrast}
-                )
-            )
-        self.assertNotEqual(initial_id, editor.snapshot.history.baseline.id)
-        view = self._run_module(
-            """
-import { renderHistoryPanel } from "./history.js";
-const [parameters, defaults] = JSON.parse(await new Response(process.stdin).text());
-globalThis.document = {createElement: () => ({
-    dataset: {}, children: [], setAttribute() {},
-    append(...items) { this.children.push(...items); }
-})};
-renderHistoryPanel({replaceChildren(list) {
-    const [title, summary] = list.children[0].children;
-    process.stdout.write(JSON.stringify([title.children[0].textContent, summary.textContent]));
-}}, {parameters}, defaults);
-""",
-            [editor.snapshot.model_dump(mode="json"), ImageParameters().model_dump()],
-        )
-        self.assertEqual(view, ["历史起点", "中性参数"])
-
-    def test_history_renders_non_neutral_baseline_and_stable_ids(self) -> None:
-        editor = ParameterEditor(history_limit=1)
-        snapshots = [editor.snapshot.model_dump(mode="json")]
-        for revision, contrast in enumerate((0.1, 0.0, 0.2)):
-            editor.commit(
-                ParameterUpdate(
-                    expected_revision=revision, parameters={"contrast": contrast}
-                )
-            )
-            snapshots.append(editor.snapshot.model_dump(mode="json"))
-        views = self._run_module(
-            """
-import {renderHistoryPanel} from "./history.js";
-const [snapshots, defaults] = JSON.parse(await new Response(process.stdin).text());
-globalThis.document = {createElement: () => ({dataset: {}, children: [], setAttribute() {},
-    append(...items) {this.children.push(...items);}})};
-const views = [];
-for (const parameters of snapshots) {
-    renderHistoryPanel({replaceChildren(list) {
-        views.push(list.children.map(li => ({id: li.dataset.entryId,
-            title: li.children[0].children[0].textContent, summary: li.children[1].textContent})));
-    }}, {parameters}, defaults);
-}
-process.stdout.write(JSON.stringify(views));
-""",
-            [snapshots, ImageParameters().model_dump()],
-        )
-        for snapshot, view in zip(snapshots, views, strict=True):
-            history = snapshot["history"]
-            self.assertEqual(
-                [item["id"] for item in view],
-                [
-                    history["baseline"]["id"],
-                    *[item["id"] for item in history["entries"]],
-                ],
-            )
-            self.assertEqual(view[0]["title"], "历史起点")
-        self.assertEqual(views[0][0]["summary"], "中性参数")
-        self.assertEqual(views[2][0]["summary"], "对比度 +0.10")
-        self.assertEqual(views[3][0]["summary"], "中性参数")
-        self.assertNotEqual(views[0][0]["id"], views[3][0]["id"])

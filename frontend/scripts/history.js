@@ -1,132 +1,119 @@
-const PARAMETER_LABELS = {
-	exposure: "曝光",
-	gamma: "Gamma",
-	contrast: "对比度",
-	denoising: "降噪",
-	sharpening: "锐化",
-};
+/** 操作历史面板，按记录标识复用按钮并同步当前游标 */
+export class HistoryPanel {
+	#panel = document.querySelector("#history-details");
+	#list = this.#panel.querySelector("ol");
+	#template = this.#panel.querySelector("template");
+	#fields = [];
+	#projectId;
+	#revision;
 
-/**
- * 格式化单个参数值用于历史变化说明
- * @param {string} name - 参数名
- * @param {number} value - 参数值
- * @returns {string}
- */
-function formatParamValue(name, value) {
-	const fixed = value.toFixed(2);
-	if (name === "exposure" || name === "contrast") {
-		return value > 0 ? `+${fixed}` : fixed;
-	}
-	return fixed;
-}
-
-/**
- * 比较相邻历史快照生成简短的中文参数变化摘要，不猜测操作来源
- * @param {Record<string, number>} previous - 前一项参数
- * @param {Record<string, number>} current - 当前项参数
- * @returns {string}
- */
-function describeParameterDelta(previous, current) {
-	const parts = [];
-	for (const [key, label] of Object.entries(PARAMETER_LABELS)) {
-		if (typeof current[key] === "number" && current[key] !== previous[key]) {
-			parts.push(`${label} ${formatParamValue(key, current[key])}`);
-		}
-	}
-	return parts.length > 0 ? parts.join("、") : "参数无变化";
-}
-
-/**
- * 按服务端权威快照渲染操作历史面板
- * @param {HTMLElement} container - 历史面板容器
- * @param {import("./project.js").ProjectSnapshot | null} project - 当前项目快照
- * @param {Readonly<Record<string, number>> | undefined} defaults - 参数控件加载的中性值
- */
-export function renderHistoryPanel(container, project, defaults) {
-	if (!project?.parameters?.history) {
-		container.replaceChildren();
-		const empty = document.createElement("p");
-		empty.textContent = "未打开项目";
-		container.append(empty);
-		return;
-	}
-
-	const { baseline, entries, cursor } = project.parameters.history;
-	const list = document.createElement("ol");
-	list.className = "history-list";
-
-	// 历史淘汰后的基线也可能恰好是中性参数，参数值无法证明记录来源。
-	const neutral = defaults &&
-		Object.keys(baseline.parameters).length === Object.keys(defaults).length &&
-		Object.keys(defaults).every(key => baseline.parameters[key] === defaults[key]);
-	const items = [
-		{
-			index: 0,
-			id: baseline.id,
-			title: "历史起点",
-			summary: neutral
-				? "中性参数"
-				: describeParameterDelta(defaults ?? {}, baseline.parameters),
-		},
-	];
-
-	let previousParams = baseline.parameters;
-	for (let idx = 0; idx < entries.length; idx += 1) {
-		const entry = entries[idx];
-		items.push({
-			index: idx + 1,
-			id: entry.id,
-			title: `记录 #${idx + 1}`,
-			summary: describeParameterDelta(previousParams, entry.parameters),
+	/** @param {(id: string) => void} restore - 请求恢复指定记录或基线 */
+	constructor(restore) {
+		this.#list.addEventListener("click", event => {
+			const button = event.target.closest("button");
+			if (button && !button.hasAttribute("aria-current")) {
+				restore(button.dataset.entryId);
+			}
 		});
-		previousParams = entry.parameters;
 	}
 
-	for (const item of items) {
-		const li = document.createElement("li");
-		li.className = "history-item";
-		li.dataset.entryId = item.id;
-
-		if (item.index === cursor) {
-			li.dataset.state = "current";
-			li.setAttribute("aria-current", "step");
-		} else if (item.index < cursor) {
-			li.dataset.state = "applied";
-		} else {
-			li.dataset.state = "redoable";
-		}
-
-		const row = document.createElement("div");
-		row.className = "history-item-head";
-
-		const title = document.createElement("span");
-		title.className = "history-item-title";
-		title.textContent = item.title;
-		row.append(title);
-
-		if (item.index === cursor) {
-			const badge = document.createElement("span");
-			badge.className = "history-badge";
-			badge.textContent = "当前";
-			row.append(badge);
-		} else if (item.index > cursor) {
-			const badge = document.createElement("span");
-			badge.className = "history-badge";
-			badge.textContent = "可重做";
-			row.append(badge);
-		}
-
-		const summary = document.createElement("p");
-		summary.className = "history-item-summary";
-		summary.textContent = item.summary;
-
-		li.append(row, summary);
-		list.append(li);
+	/** 断线期间保留历史供查看，暂停跳转 */
+	set disabled(value) {
+		this.#list.inert = value;
 	}
 
-	const note = document.createElement("p");
-	note.className = "history-note";
-	note.textContent = `版本 r${project.parameters.revision}`;
+	/**
+	 * 使用参数控件的显示名称和服务端定义生成摘要格式
+	 * @param {import("./parameters.js").ParameterDefinitions} definitions
+	 */
+	updateDefinitions(definitions) {
+		this.#fields = Array.from(document.querySelectorAll("#parameters input[name]"), input => {
+			const { name } = input;
+			const { min, step, default: neutral } = definitions[name];
+			const format = new Intl.NumberFormat("zh-CN", {
+				signDisplay: min < 0 ? "exceptZero" : "auto",
+				minimumFractionDigits: String(step).split(".")[1]?.length ?? 0,
+				maximumFractionDigits: 10,
+			});
+			return { name, label: input.labels[0].textContent, neutral, format };
+		});
+		this.#revision = undefined;
+	}
 
-	container.replaceChildren(list, note);
+	/** 相邻记录间的参数变化，基线相对中性值计算 */
+	#describe(current, previous) {
+		const parts = [];
+		for (const { name, label, neutral, format } of this.#fields) {
+			if (current[name] !== (previous?.[name] ?? neutral)) {
+				parts.push(`${label} ${format.format(current[name])}`);
+			}
+		}
+		return parts.join("、") || (previous ? "参数无变化" : "中性参数");
+	}
+
+	/**
+	 * 同步历史列表和当前位置
+	 * @param {import("./project.js").ProjectSnapshot | null} project
+	 */
+	updateProject(project) {
+		if (project?.project_id !== this.#projectId) {
+			this.#list.replaceChildren();
+			this.#panel.querySelector("p").hidden = !!project;
+			this.#list.hidden = !project;
+			this.#projectId = project?.project_id;
+			this.#revision = undefined;
+		}
+
+		// 建议和预览就绪时可能再次收到同一版本的快照
+		if (!project || project.parameters.revision === this.#revision) {
+			return;
+		}
+		const refreshSummaries = this.#revision === undefined;
+		this.#revision = project.parameters.revision;
+		const { baseline, entries, cursor } = project.parameters.history;
+		const records = [baseline, ...entries];
+
+		// 保留的记录顺序固定，淘汰旧基线和截断重做分支后只需在末尾追加
+		const ids = new Set(records.map(entry => entry.id));
+		for (const button of this.#list.querySelectorAll("button")) {
+			if (!ids.has(button.dataset.entryId)) {
+				button.closest("li").remove();
+			}
+		}
+
+		let added = false;
+		for (const [index, entry] of records.entries()) {
+			let item = this.#list.children[index];
+			const created = !item;
+			if (created) {
+				item = this.#template.content.firstElementChild.cloneNode(true);
+				item.querySelector("button").dataset.entryId = entry.id;
+				this.#list.append(item);
+				added = true;
+			}
+
+			// 旧记录成为基线时，序号和摘要的参照值都会改变
+			const title = index ? `记录 #${index}` : "历史起点";
+			const heading = item.querySelector("strong");
+			const changed = heading.textContent !== title;
+			if (changed) {
+				heading.textContent = title;
+			}
+			if (refreshSummaries || created || (changed && index === 0)) {
+				item.querySelector("span").textContent = this.#describe(entry.parameters, records[index - 1]?.parameters);
+			}
+
+			const button = item.querySelector("button");
+			const badge = item.querySelector("small");
+			const state = index === cursor ? "当前" : index > cursor ? "可重做" : "";
+			if (badge.textContent !== state) {
+				badge.textContent = state;
+				button.ariaCurrent = index === cursor ? "step" : null;
+				button.toggleAttribute("data-redoable", index > cursor);
+			}
+		}
+		if (added) {
+			this.#list.children[cursor].scrollIntoView({ block: "nearest", container: "nearest" });
+		}
+	}
 }

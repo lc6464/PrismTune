@@ -1,6 +1,6 @@
 import { showAnalysis } from "./analysis.js";
 import { initializeExport } from "./export.js";
-import { renderHistoryPanel } from "./history.js";
+import { HistoryPanel } from "./history.js";
 import { uploadImage } from "./images.js";
 import { initializePanels } from "./panels.js";
 import { initializeParameters } from "./parameters.js";
@@ -15,7 +15,6 @@ const projectStatus = document.querySelector("#project-status");
 const importButton = /** @type {HTMLButtonElement} */ (document.querySelector("#import-image"));
 const fileInput = /** @type {HTMLInputElement} */ (document.querySelector('#files input[type="file"]'));
 const importStatus = document.querySelector("#import-status");
-const historyPanel = document.querySelector("#history-panel");
 const sourceSize = document.querySelector("#source-size");
 const bitDepthNotice = document.querySelector("#bit-depth-notice");
 const analysisSource = document.querySelector("#analysis-source");
@@ -28,8 +27,7 @@ const connection = new SocketConnection();
 const client = new ProjectClient(connection);
 const undoButton = document.querySelector("#undo");
 const redoButton = document.querySelector("#redo");
-/** @type {Readonly<Record<string, number>> | undefined} */
-let defaults;
+const historyPanel = new HistoryPanel(id => navigateHistory(client.restore(id)));
 const updateDefinitions = initializeParameters(client, connection);
 
 const viewer = new PreviewViewer(() => client.retryPreview(), syncDerivedUi);
@@ -132,7 +130,7 @@ connection.addEventListener("message", event => {
 function showProject(project) {
 	exporter.updateProject(project);
 	projectStatus.textContent = project ? "已打开项目" : "未打开项目";
-	renderHistoryPanel(historyPanel, project, defaults);
+	historyPanel.updateProject(project);
 
 	if (!project) {
 		sourceSize.textContent = "未载入图片";
@@ -161,8 +159,27 @@ async function navigateHistory(operation) {
 undoButton.addEventListener("click", () => navigateHistory(client.undo()));
 redoButton.addEventListener("click", () => navigateHistory(client.redo()));
 
+// 参数输入框和对话框保留自身的撤销与重做行为
+document.addEventListener("keydown", event => {
+	if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing || event.defaultPrevented) {
+		return;
+	}
+	const target = event.target;
+	if (target.isContentEditable || target.closest('dialog, textarea, input:not([type="range"])')) {
+		return;
+	}
+	const key = event.key.toLowerCase();
+	if (key === "z" || key === "y") {
+		event.preventDefault();
+		if (!event.repeat) {
+			(key === "z" ? undoButton : redoButton).click();
+		}
+	}
+});
+
 connection.addEventListener("statuschange", event => {
 	synchronized = false;
+	historyPanel.disabled = true;
 	if (activeImport) {
 		// 重连后以新快照为准，已上传的文件可能仍在处理中
 		finishImport("连接已断开，重连后请确认当前项目");
@@ -182,11 +199,13 @@ connection.addEventListener("statuschange", event => {
 // 先应用本次连接的控件定义，再由首份项目快照统一刷新界面
 client.addEventListener("initialized", event => {
 	const { parameter_definitions, export_formats } = /** @type {CustomEvent} */ (event).detail;
-	defaults = updateDefinitions(parameter_definitions);
+	updateDefinitions(parameter_definitions);
+	historyPanel.updateDefinitions(parameter_definitions);
 	exporter.updateFormats(export_formats);
 });
 client.addEventListener("change", () => {
 	synchronized = true;
+	historyPanel.disabled = false;
 	updateActionButtons();
 	showProject(client.snapshot);
 	serviceStatus.textContent = "服务已连接";
