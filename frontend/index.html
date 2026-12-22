@@ -10,6 +10,11 @@
 	<link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
 	<link rel="stylesheet" href="styles/main.css" />
 	<link rel="modulepreload" href="scripts/main.js" />
+	<link rel="modulepreload" href="scripts/agent.js" />
+	<link rel="modulepreload" href="scripts/agent-provider.js" />
+	<link rel="modulepreload" href="scripts/agent-store.js" />
+	<link rel="modulepreload" href="scripts/agent-archives.js" />
+	<link rel="modulepreload" href="scripts/agent-transcript.js" />
 	<link rel="modulepreload" href="scripts/analysis.js" />
 	<link rel="modulepreload" href="scripts/export.js" />
 	<link rel="modulepreload" href="scripts/history.js" />
@@ -176,15 +181,33 @@
 		<aside id="agent" aria-label="Agent">
 			<header>
 				<h2>Agent</h2>
-				<span>尚未接入</span>
+				<span role="status">正在连接</span>
 			</header>
 			<div class="panel-content">
-				<p>暂无对话</p>
+				<div role="log" aria-label="修图对话记录"></div>
+				<button type="button" data-delete-round hidden>删除末轮</button>
 			</div>
 			<form aria-label="Agent 对话">
-				<label>修图要求<textarea rows="3" placeholder="Agent 服务尚未接入" disabled></textarea></label>
-				<button type="submit" disabled>发送</button>
+				<details>
+					<summary>模型设置</summary>
+					<fieldset>
+						<label>接口地址<input name="endpoint" type="url" required /></label>
+						<label>模型名称<input name="model" required /></label>
+						<label>API Key<input name="api_key" type="password" required autocomplete="off" /></label>
+						<button type="button" data-storage>管理本地对话</button>
+					</fieldset>
+				</details>
+				<label>修图要求<textarea rows="5" maxlength="2000" placeholder="Enter 发送，Shift+Enter 换行&#10;发送消息时，模型服务会收到当前预览、参数指标&#10;相同原图共享本地对话" required disabled></textarea></label>
+				<footer>
+					<button type="button" disabled>停止</button>
+					<button type="submit" disabled>发送</button>
+				</footer>
 			</form>
+			<dialog aria-label="本地对话">
+				<header><strong>本地对话</strong><button type="button">关闭</button></header>
+				<p role="status"></p>
+				<ul></ul>
+			</dialog>
 		</aside>
 	</div>
 	<footer>

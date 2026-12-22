@@ -74,6 +74,11 @@
 | `save`                  | 与 `project.get_state` 相同的保存状态                          |
 | `parameter_definitions` | 以参数名为键的调节定义                                       |
 | `export_formats`        | 以格式标识为键的可用编码选项                                 |
+| `agent_available`       | 当前连接是否可发起视觉对话                                   |
+| `agent_history_limit`   | 浏览器中同一原图最多可保存的对话轮数                         |
+| `agent_history_bytes`   | 完整会话回放在控制面中的最大字节数                           |
+| `agent_busy`            | Agent 是否占用项目的参数编辑权                               |
+| `disk_project_id`       | 磁盘项目标识，未绑定或无写权限时为 `null`                    |
 
 #### `parameter_definitions`
 
@@ -184,8 +189,8 @@
 #### `project.get_state`
 
 - 参数：无
-- 返回 `{"project": ..., "save": ...}`。没有活动项目时两者均为 `null`。仅在内存中的项目仍返回完整的 `project`，此时 `save` 为 `null`。
-- 已绑定磁盘的项目向有写权限的客户端返回 `save`，例如 `{"status":"pending","unresolved_error":null}`。其他连接的 `save` 为 `null`。公共项目快照不包含项目名称和磁盘 UUID，获授权的客户端可通过 `project.list` 查询。
+- 返回 `{"project": ..., "agent_busy": false, "disk_project_id": null, "save": null}`。没有活动项目时 `project` 为 `null`。内存项目仍返回完整快照。`agent_busy` 表示当前回合是否占用参数与历史编辑权。
+- 项目绑定磁盘后，有写权限的连接可见磁盘 UUID 和保存状态，例如 `{"status":"pending","unresolved_error":null}`。未绑定或无写权限时，`disk_project_id` 与 `save` 均为 `null`。项目名称通过 `project.list` 查询。
 - `status` 取 `saved`、`pending`、`saving` 或 `failed`，分别表示最新编辑已保存、等待写入、正在写入和保存失败。`unresolved_error` 为 `null` 或 `{"code":"SAVE_FAILED","message":"项目保存失败，请稍后重试"}`。重新登记或重试期间仍可能有未解决的错误。仅在覆盖相应修改的最新快照实际保存成功后清除。
 
 | 快照字段            | 内容                                                                   |
@@ -239,7 +244,9 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 建议重算请求成功表示任务已调度，结果由 `project.state` 同步。计算期间和失败时保留上次成功的建议。单项和全部应用均使用 `parameters.set`，跳过值为 `null` 的字段。
 
-`parameters.history` 中的 `cursor` 为已应用的操作数。值为 0 时指向 `baseline`，其余位置指向 `entries[cursor - 1]`。跳转使用对应项的 `id`。
+`parameters.set` 可附带 `source` 标记操作来源，手动调节为 `manual`（默认），应用建议为 `suggestion`，重置为 `reset`。Agent 调节由服务端标记为 `agent`。
+
+`parameters.history` 中的 `cursor` 为已应用的操作数。值为 0 时指向 `baseline`，其余位置指向 `entries[cursor - 1]`。跳转使用对应项的 `id`。每项的 `source` 记录操作来源，初始基线和缺少来源的旧记录为 `null`。
 
 `parameters.set` 请求示例：
 
@@ -324,6 +331,32 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 参数为 `{"export_id":"<UUID>"}`。成功返回 `{"export_id":"<UUID>","status":"cancelled"}`，仅撤销当前连接的等待。更换任务时先取消再提交。所有请求均主动取消后，等待任务立即移除，运行任务在处理阶段之间停止，工作线程结束后释放名额。
 
+#### `agent.start`
+
+- 参数：运行时项目标识 `project_id`、修图要求 `prompt`（最多 2,000 字符）、`provider`（`endpoint`、`model`、`api_key`）、可选的 `history`（已完成回合的原始消息数组，按轮分组，保留历史预览）
+- 返回：`{"turn_id":"<UUID>"}`
+- 受理后占用活动项目的参数与历史编辑权，后续通过 `agent.updated` 报告进度
+- 本轮使用前端提供的模型配置，服务端在回合结束后释放客户端与模型上下文
+
+#### `agent.cancel`
+
+- 参数：`turn_id`
+- 返回：`null`
+- 发起连接可停止对应回合。已提交的修改保留在项目历史中
+
+### 对话状态事件 `agent.updated`
+
+只向本轮发起连接发送。载荷包含 `turn_id` 和 `status`。
+
+| 状态            | 附加字段                                                                                   |
+| --------------- | ------------------------------------------------------------------------------------------ |
+| `thinking`      | `batch` 为本轮模型调用序号                                                                 |
+| `record`        | `entry` 为本轮归档的一条用户、助手或工具消息，供浏览器保存                                 |
+| `tool_started`  | `tool` 为工具名称                                                                          |
+| `tool_finished` | `tool`、可选的 `error` 或调参结果 `revision` 与 `changes`。每个实际修改项记录 `from`、`to` |
+| `completed`     | `answer` 为最终回答                                                                        |
+| `failed`        | `message` 为失败说明                                                                       |
+
 ### 导入状态事件 `import.updated`
 
 仅发送给申请连接，按 `import_id` 关联请求。事件与 HTTP 回执可能先后到达。
@@ -405,6 +438,8 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
   "success": true,
   "payload": {
     "project": null,
+    "agent_busy": false,
+    "disk_project_id": null,
     "save": null
   }
 }
@@ -442,6 +477,7 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 | `PROJECT_BUSY`        | 目标项目或项目库正执行删除、重命名或保存，暂时互斥       |
 | `PROJECT_CHANGED`     | 无活动项目、项目标识已变化、覆盖目标信息变化或删除名称不符 |
 | `PROJECT_NOT_BOUND`   | 当前活动项目尚未保存到项目库，无法执行手动保存           |
+| `AGENT_BUSY`          | Agent 占用编辑权，或在导入、打开期间请求发起对话        |
 | `REVISION_CONFLICT`   | 预期版本与当前版本不一致，`payload.revision` 为当前版本  |
 | `RENAME_FAILED`       | 项目重命名失败或目录同步未确认且无法核实                 |
 | `DELETE_FAILED`       | 项目删除失败（含目录包含额外文件）或结果无法核实         |
@@ -458,7 +494,7 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 ### 项目状态事件
 
-项目切换、有效编辑、保存或建议计算状态变化、预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
+项目切换、有效编辑、保存、建议状态、预览与 Agent 编辑权变化时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
 
 同一版本可收到多次更新。`preview` 为 `null` 时等待预览，若 `preview_failed` 为 `true` 则可调用 `preview.retry`。重试开始时仅向请求方返回响应，渲染结束后广播结果。预览就绪后使用快照中的 `preview_key` 获取图像。
 
@@ -468,6 +504,8 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
   "event": "project.state",
   "payload": {
     "project": null,
+    "agent_busy": false,
+    "disk_project_id": null,
     "save": null
   }
 }

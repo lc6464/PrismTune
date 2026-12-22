@@ -1,3 +1,4 @@
+import { initializeAgent } from "./agent.js";
 import { showAnalysis } from "./analysis.js";
 import { initializeExport } from "./export.js";
 import { HistoryPanel } from "./history.js";
@@ -19,6 +20,7 @@ const analysisSource = document.querySelector("#analysis-source");
 let synchronized = false;
 const connection = new SocketConnection();
 const client = new ProjectClient(connection);
+initializeAgent(client, connection);
 const undoButton = document.querySelector("#undo");
 const redoButton = document.querySelector("#redo");
 const historyPanel = new HistoryPanel(id => navigateHistory(client.restore(id)));
@@ -43,8 +45,8 @@ function syncDerivedUi() {
 function updateActionButtons() {
 	management.updateButtons(synchronized && !exporter.isExporting());
 	const history = client.snapshot?.parameters.history;
-	undoButton.disabled = !history || history.cursor === 0;
-	redoButton.disabled = !history || history.cursor === history.entries.length;
+	undoButton.disabled = client.agentBusy || !history || history.cursor === 0;
+	redoButton.disabled = client.agentBusy || !history || history.cursor === history.entries.length;
 	exporter.updateButtons();
 }
 
@@ -148,11 +150,16 @@ client.addEventListener("initialized", event => {
 });
 client.addEventListener("change", () => {
 	synchronized = true;
-	historyPanel.disabled = false;
+	historyPanel.disabled = client.agentBusy;
 	updateActionButtons();
 	showProject(client.snapshot);
 	serviceStatus.textContent = "服务已连接";
 	serviceStatus.dataset.state = "online";
+});
+// 发起端先更新历史操作按钮，再由项目广播同步其他客户端
+client.addEventListener("editingchange", () => {
+	historyPanel.disabled = !synchronized || client.agentBusy;
+	updateActionButtons();
 });
 
 connection.connect();

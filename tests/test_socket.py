@@ -137,7 +137,9 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         )
         self.connection = ClientConnection(
             WebSocket(
-                {"type": "websocket", "client": ("127.0.0.1", 12345)}, Mock(), Mock()
+                {"type": "websocket", "client": ("127.0.0.1", 12345), "headers": []},
+                Mock(),
+                Mock(),
             )
         )
         self.connection.websocket.send_json = AsyncMock()

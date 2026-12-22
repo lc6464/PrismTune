@@ -168,7 +168,7 @@ body>nav {
 	display: grid;
 	flex: 1;
 	min-height: 0;
-	grid-template-columns: 184px minmax(0, 1fr) 276px 310px;
+	grid-template-columns: 184px minmax(0, 1fr) 276px 360px;
 }
 
 .workbench>aside {
@@ -243,6 +243,26 @@ main section>header {
 	color: var(--red);
 }
 
+#files .panel-content {
+	display: flex;
+	flex-direction: column;
+}
+
+#files section:has(> #history-details[open]) {
+	/* 矮屏上保留历史操作空间，超出的内容随工程面板滚动 */
+	min-height: 10rem;
+}
+
+#history-details {
+	display: flex;
+	flex-direction: column;
+	max-height: 100%;
+}
+
+#history-details::details-content {
+	overflow-y: auto;
+}
+
 #history-details>summary {
 	cursor: pointer;
 	font-size: 11px;
@@ -256,9 +276,6 @@ main section>header {
 	list-style: none;
 	margin: 0;
 	padding: 0;
-	max-height: 220px;
-	overflow-y: auto;
-	overscroll-behavior: contain;
 }
 
 #history-details li+li {
@@ -324,11 +341,7 @@ main section>header {
 	color: var(--red);
 }
 
-#name-dialog,
-#projects-dialog,
-#rename-dialog,
-#confirm-dialog,
-#export-dialog {
+dialog {
 	width: min(360px, calc(100vw - 24px));
 	padding: 0;
 	border: 1px solid var(--border);
@@ -359,27 +372,19 @@ main section>header {
 	border-top: 0;
 }
 
-#name-dialog::backdrop,
-#projects-dialog::backdrop,
-#rename-dialog::backdrop,
-#confirm-dialog::backdrop,
-#export-dialog::backdrop {
+dialog::backdrop {
 	background: rgb(0 0 0 / 45%);
 }
 
-#name-dialog header,
-#projects-dialog header,
-#rename-dialog header,
-#confirm-dialog header,
-#export-dialog header {
+dialog header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
 	padding: 12px 16px;
 	border-bottom: 1px solid var(--border);
 }
 
 #projects-dialog header {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
 	gap: 12px;
 }
 
@@ -938,6 +943,88 @@ fieldset small button:disabled {
 	border-right: 0;
 }
 
+#agent [role="log"]>div {
+	display: grid;
+	gap: 6px;
+	overflow-wrap: anywhere;
+}
+
+#agent [role="log"] details {
+	color: var(--muted);
+	font-size: 12px;
+}
+
+#agent summary {
+	cursor: pointer;
+}
+
+#agent dl {
+	display: grid;
+	grid-template-columns: 1fr auto;
+	gap: 4px;
+	margin: 6px 0 0 14px;
+	font-variant-numeric: tabular-nums;
+}
+
+#agent [data-error] {
+	color: var(--red);
+}
+
+#agent [data-delete-round] {
+	margin-top: 12px;
+}
+
+#agent dialog p,
+#agent dialog ul {
+	margin: 12px 16px;
+	padding: 0;
+}
+
+#agent dialog li {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 8px 0;
+	border-top: 1px solid var(--border);
+}
+
+#agent dialog span {
+	flex: 1;
+	white-space: pre-line;
+	overflow-wrap: anywhere;
+}
+
+#agent [role="log"]>div+div {
+	margin-top: 16px;
+}
+
+#agent form fieldset {
+	display: grid;
+	gap: 6px;
+	margin: 8px 0 0;
+	padding: 0;
+	border: 0;
+}
+
+#agent form input {
+	display: block;
+	width: 100%;
+}
+
+#agent article p {
+	margin: 4px 0 0;
+	color: var(--text);
+	font-size: 13px;
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+}
+
+#agent form p {
+	margin: 0;
+	color: var(--muted);
+	font-size: 11px;
+}
+
 form {
 	display: grid;
 	gap: 10px;
@@ -960,8 +1047,15 @@ textarea {
 	background: var(--surface);
 }
 
-form button {
-	justify-self: end;
+textarea:focus {
+	border-color: var(--blue);
+	outline: 1px solid var(--blue);
+}
+
+#agent form footer {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
 }
 
 body>footer {
@@ -977,7 +1071,7 @@ body>footer {
 
 @media (max-width: 1350px) and (min-width: 901px) {
 	.workbench {
-		grid-template-columns: 160px minmax(0, 1fr) 246px 280px;
+		grid-template-columns: 160px minmax(0, 1fr) 246px clamp(280px, 26vw, 320px);
 	}
 }
 
@@ -1068,9 +1162,5 @@ body>footer {
 	.preview>header,
 	.preview>footer {
 		padding-block: 4px;
-	}
-
-	#history-details ol {
-		max-height: 140px;
 	}
 }

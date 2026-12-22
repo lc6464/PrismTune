@@ -135,6 +135,7 @@ class AppTestCase(unittest.IsolatedAsyncioTestCase):
 
         socket = Mock()
         socket.client.host = host
+        socket.headers = {}
         socket.send_json = AsyncMock(side_effect=receive)
         connection = ClientConnection(socket)
         app.state.socket_server.connections.add(connection)

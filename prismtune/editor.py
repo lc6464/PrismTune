@@ -63,7 +63,9 @@ class ParameterEditor:
         )
         return self._snapshot
 
-    def commit(self, update: ParameterUpdate) -> ParameterSnapshot:
+    def commit(
+        self, update: ParameterUpdate, *, by_agent: bool = False
+    ) -> ParameterSnapshot:
         """提交参数更新并返回当前参数快照
 
         校验请求、版本与完整候选参数，参数发生变化时同步更新历史和版本。
@@ -78,7 +80,9 @@ class ParameterEditor:
         candidate = ImageParameters.model_validate(
             previous.current_parameters.model_dump() | update.parameters
         )
-        history = previous.history.with_entry(candidate)
+        history = previous.history.with_entry(
+            candidate, "agent" if by_agent else update.source
+        )
         return self._commit_history(history)
 
     def undo(self, request: RevisionRequest) -> ParameterSnapshot:

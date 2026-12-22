@@ -26,7 +26,8 @@ export function initializeParameters(client, connection) {
 		if (changed) {
 			status.textContent = "";
 		}
-		resetAll.disabled = !project;
+		const locked = client.agentBusy;
+		resetAll.disabled = !project || locked;
 		const computing = project?.suggestion_status === "computing";
 		const failed = project?.suggestion_status === "failed";
 		const suggestions = project?.parameters.suggested_parameters;
@@ -37,11 +38,11 @@ export function initializeParameters(client, connection) {
 			: "";
 		applyAll.disabled = true;
 		for (const [name, control] of controls) {
-			// 换图和断线时丢弃草稿，预览到达时保留正在输入的值
-			if (changed) {
+			// 换图、断线或 Agent 接管时放弃草稿，普通预览更新保留正在输入的值
+			if (changed || locked) {
 				control.editing = false;
 			}
-			control.fieldset.disabled = !project;
+			control.fieldset.disabled = !project || locked;
 			const value = project?.parameters.current_parameters[name] ?? defaults[name];
 			if (!control.editing && value !== undefined) {
 				control.number.value = String(value);
@@ -54,7 +55,7 @@ export function initializeParameters(client, connection) {
 				? `建议 ${target}`
 				: target === null ? "无法可靠估计" : "暂无建议";
 			control.apply.disabled = target == null || target === value;
-			if (!control.apply.disabled) {
+			if (!locked && !control.apply.disabled) {
 				applyAll.disabled = false;
 			}
 		}
@@ -139,23 +140,24 @@ export function initializeParameters(client, connection) {
 				run(client.setParameters({ [name]: input.valueAsNumber }));
 			});
 		}
-		reset.addEventListener("click", () => run(client.setParameters({ [name]: defaults[name] })));
+		reset.addEventListener("click", () => run(client.setParameters({ [name]: defaults[name] }, "reset")));
 		apply.addEventListener("click", () => {
 			const value = client.snapshot?.parameters.suggested_parameters?.[name];
 			if (value != null) {
-				run(client.setParameters({ [name]: value }));
+				run(client.setParameters({ [name]: value }, "suggestion"));
 			}
 		});
 	}
-	resetAll.addEventListener("click", () => run(client.setParameters(defaults)));
+	resetAll.addEventListener("click", () => run(client.setParameters(defaults, "reset")));
 	recalculate.addEventListener("click", () => run(client.recalculateSuggestions()));
 	applyAll.addEventListener("click", () => {
 		// 一次提交所有可用建议，撤销时整体恢复
 		const suggestions = client.snapshot.parameters.suggested_parameters;
 		const available = Object.entries(suggestions).filter(([, value]) => value != null);
-		run(client.setParameters(Object.fromEntries(available)));
+		run(client.setParameters(Object.fromEntries(available), "suggestion"));
 	});
 	connection.addEventListener("statuschange", synchronize);
 	client.addEventListener("change", synchronize);
+	client.addEventListener("editingchange", synchronize);
 	return updateDefinitions;
 }

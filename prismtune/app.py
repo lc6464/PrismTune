@@ -43,7 +43,7 @@ def create_app(*, project_root: Path = Path("data/projects")) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-        """启动时建立项目库索引，正常退出时刷新已提交的修改"""
+        """启动时建立项目库索引，退出时停止 Agent 并刷新已提交的修改"""
         try:
             await asyncio.to_thread(socket_server.storage.list_projects)
         except OSError:

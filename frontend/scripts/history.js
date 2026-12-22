@@ -29,26 +29,35 @@ export class HistoryPanel {
 	updateDefinitions(definitions) {
 		this.#fields = Array.from(document.querySelectorAll("#parameters input[name]"), input => {
 			const { name } = input;
-			const { min, step, default: neutral } = definitions[name];
+			const { min, step } = definitions[name];
 			const format = new Intl.NumberFormat("zh-CN", {
 				signDisplay: min < 0 ? "exceptZero" : "auto",
 				minimumFractionDigits: String(step).split(".")[1]?.length ?? 0,
 				maximumFractionDigits: 10,
 			});
-			return { name, label: input.labels[0].textContent, neutral, format };
+			return { name, label: input.labels[0].textContent, format };
 		});
 		this.#revision = undefined;
 	}
 
-	/** 相邻记录间的参数变化，基线相对中性值计算 */
-	#describe(current, previous) {
-		const parts = [];
-		for (const { name, label, neutral, format } of this.#fields) {
-			if (current[name] !== (previous?.[name] ?? neutral)) {
-				parts.push(`${label} ${format.format(current[name])}`);
-			}
+	/** 按操作来源生成摘要，手动调节和旧项目的单项变化展示具体数值 */
+	#describe(entry, previous) {
+		if (!previous) {
+			return "起始状态";
 		}
-		return parts.join("、") || (previous ? "参数无变化" : "中性参数");
+		switch (entry.source) {
+			case "suggestion": return "应用建议";
+			case "reset": return "重置参数";
+			case "agent": return "Agent 调节";
+		}
+		const changed = this.#fields.filter(({ name }) => entry.parameters[name] !== previous.parameters[name]);
+		if (!changed.length) {
+			return "参数无变化";
+		}
+		if (!entry.source && changed.length > 1) {
+			return "批量参数调整";
+		}
+		return changed.map(({ label, name, format }) => `${label} ${format.format(entry.parameters[name])}`).join("、");
 	}
 
 	/**
@@ -73,7 +82,7 @@ export class HistoryPanel {
 		const { baseline, entries, cursor } = project.parameters.history;
 		const records = [baseline, ...entries];
 
-		// 保留的记录顺序固定，淘汰旧基线和截断重做分支后只需在末尾追加
+		// 先移除淘汰的基线和被截断的重做分支
 		const ids = new Set(records.map(entry => entry.id));
 		for (const button of this.#list.querySelectorAll("button")) {
 			if (!ids.has(button.dataset.entryId)) {
@@ -83,16 +92,17 @@ export class HistoryPanel {
 
 		let added = false;
 		for (const [index, entry] of records.entries()) {
-			let item = this.#list.children[index];
+			// 按历史顺序从列表底部复用已有记录，新增记录依次插到顶部
+			let item = this.#list.children[this.#list.children.length - 1 - index];
 			const created = !item;
 			if (created) {
 				item = this.#template.content.firstElementChild.cloneNode(true);
 				item.querySelector("button").dataset.entryId = entry.id;
-				this.#list.append(item);
+				this.#list.prepend(item);
 				added = true;
 			}
 
-			// 旧记录成为基线时，序号和摘要的参照值都会改变
+			// 旧记录成为基线时，序号和摘要都会改变
 			const title = index ? `记录 #${index}` : "历史起点";
 			const heading = item.querySelector("strong");
 			const changed = heading.textContent !== title;
@@ -100,7 +110,7 @@ export class HistoryPanel {
 				heading.textContent = title;
 			}
 			if (refreshSummaries || created || (changed && index === 0)) {
-				item.querySelector("span").textContent = this.#describe(entry.parameters, records[index - 1]?.parameters);
+				item.querySelector("span").textContent = this.#describe(entry, records[index - 1]);
 			}
 
 			const button = item.querySelector("button");
@@ -113,7 +123,7 @@ export class HistoryPanel {
 			}
 		}
 		if (added) {
-			this.#list.children[cursor].scrollIntoView({ block: "nearest", container: "nearest" });
+			this.#list.children[entries.length - cursor].scrollIntoView({ block: "nearest", container: "nearest" });
 		}
 	}
 }

@@ -1,8 +1,10 @@
 """图像处理参数的定义与校验"""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+type ParameterSource = Literal["manual", "suggestion", "reset"]
 
 # 手动调节和建议快照共用取值边界
 Exposure = Annotated[float, Field(ge=-3.0, le=3.0)]

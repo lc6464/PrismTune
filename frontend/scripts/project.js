@@ -1,7 +1,9 @@
 /**
  * @typedef {{exposure: number, gamma: number, contrast: number, denoising: number, sharpening: number}} BasicParameters
  * @typedef {BasicParameters & {red_gain: number, green_gain: number, blue_gain: number, saturation: number}} ImageParameters
- * @typedef {{id: string, parameters: ImageParameters}} HistoryEntry
+ * @typedef {{status: string, unresolved_error: {code: string, message: string} | null}} SaveState
+ * @typedef {"manual" | "suggestion" | "reset"} ParameterSource
+ * @typedef {{id: string, parameters: ImageParameters, source: ParameterSource | "agent" | null}} HistoryEntry
  * @typedef {{baseline: HistoryEntry, entries: HistoryEntry[], cursor: number, limit: number}} ParameterHistory
  * @typedef {Omit<BasicParameters, "denoising"> & {denoising: number | null}} SuggestedParameters
  * @typedef {{revision: number, current_parameters: ImageParameters, suggested_parameters: SuggestedParameters | null, history: ParameterHistory}} ParameterSnapshot
@@ -24,14 +26,18 @@
  * 同步活动项目快照，按提交顺序执行带版本的项目操作
  * @fires ProjectClient#initialized 首连和重连时在应用项目快照前触发
  * @fires ProjectClient#change 每次收到完整快照时触发
+ * @fires ProjectClient#editingchange 本地 Agent 编辑权变化时触发
  */
 export class ProjectClient extends EventTarget {
 	#connection;
 
 	/** @type {ProjectSnapshot | null} */
 	#snapshot = null;
+	#diskProjectId = null;
+	#agentBusy = false;
+	#localAgentBusy = false;
 
-	/** @type {{status: string, unresolved_error: {code: string, message: string} | null} | null} */
+	/** @type {SaveState | null} */
 	#save = null;
 
 	// 每次换图或重连后重新建立提交上下文
@@ -46,6 +52,8 @@ export class ProjectClient extends EventTarget {
 			this.#session = null;
 			this.#snapshot = null;
 			this.#save = null;
+			this.#diskProjectId = null;
+			this.#agentBusy = false;
 		});
 		connection.addEventListener("message", event => {
 			const message = /** @type {MessageEvent} */ (event).data;
@@ -99,9 +107,30 @@ export class ProjectClient extends EventTarget {
 		throw new Error("项目已切换或连接已断开");
 	}
 
-	/** 首连、广播和冲突恢复共用完整状态，保存进度独立于编辑版本 */
-	#update({ project, save }) {
-		this.#save = save ?? null;
+	/** 项目库中已绑定的稳定标识 */
+	get diskProjectId() {
+		return this.#diskProjectId;
+	}
+
+	/** 当前项目的参数编辑权是否由 Agent 占用 */
+	get agentBusy() {
+		// 发起端立即锁定，服务端状态同步其他连接和重连后的页面
+		return this.#agentBusy || this.#localAgentBusy;
+	}
+
+	/** 在等待服务端广播时同步发起端的编辑锁 */
+	setLocalAgentBusy(busy) {
+		if (this.#localAgentBusy !== busy) {
+			this.#localAgentBusy = busy;
+			this.dispatchEvent(new Event("editingchange"));
+		}
+	}
+
+	/**
+	 * 首连、广播和冲突恢复共用完整快照，同一版本也可能更新预览、保存进度或编辑权
+	 * @param {{project: ProjectSnapshot | null, agent_busy: boolean, disk_project_id: string | null, save: SaveState | null}} state - 完整项目状态
+	 */
+	#update({ project, agent_busy, disk_project_id, save }) {
 		if (!project) {
 			this.#session = null;
 		} else if (this.#session?.id !== project.project_id) {
@@ -115,6 +144,9 @@ export class ProjectClient extends EventTarget {
 			this.#session.revision = Math.max(this.#session.revision, project.parameters.revision);
 		}
 		this.#snapshot = project;
+		this.#diskProjectId = disk_project_id;
+		this.#save = save;
+		this.#agentBusy = agent_busy;
 		this.dispatchEvent(new Event("change"));
 	}
 
@@ -169,9 +201,10 @@ export class ProjectClient extends EventTarget {
 	/**
 	 * 一次提交一组调节值
 	 * @param {Partial<ImageParameters>} parameters - 需要修改的参数
+	 * @param {ParameterSource} source - 操作历史中的调节来源
 	 */
-	setParameters(parameters) {
-		return this.#submit("parameters.set", { parameters: { ...parameters } });
+	setParameters(parameters, source = "manual") {
+		return this.#submit("parameters.set", { parameters: { ...parameters }, source });
 	}
 
 	/** 请求重新计算原图建议 */

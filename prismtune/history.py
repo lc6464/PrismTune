@@ -1,14 +1,16 @@
 """有限参数历史及其追加、撤销、重做与恢复"""
 
-from typing import Self
+from typing import Literal, Self
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .models.parameters import ImageParameters
+from .models.parameters import ImageParameters, ParameterSource
 
 # 新建项目默认使用最大历史容量，基线单独保留
 MAX_HISTORY_ENTRIES = 100
+
+type HistorySource = ParameterSource | Literal["agent"]
 
 
 class HistoryEntry(BaseModel):
@@ -19,6 +21,8 @@ class HistoryEntry(BaseModel):
     # 历史跳转按标识定位，即使多条记录的参数完全相同，恢复时也须保留各自的标识
     id: UUID
     parameters: ImageParameters
+    # 初始基线与未记录操作来源的旧项目保留空值
+    source: HistorySource | None = None
 
 
 class ParameterHistory(BaseModel):
@@ -61,11 +65,13 @@ class ParameterHistory(BaseModel):
         """是否存在可重做的操作"""
         return self.cursor < len(self.entries)
 
-    def with_entry(self, parameters: ImageParameters) -> Self:
+    def with_entry(
+        self, parameters: ImageParameters, source: HistorySource = "manual"
+    ) -> Self:
         """包含本次参数修改的历史快照，截断重做分支并保留容量内的操作"""
         if parameters == self.current.parameters:
             return self
-        entry = HistoryEntry(id=uuid4(), parameters=parameters)
+        entry = HistoryEntry(id=uuid4(), parameters=parameters, source=source)
         entries = self.entries[: self.cursor] + (entry,)
         overflow = max(0, len(entries) - self.limit)
         baseline = entries[overflow - 1] if overflow else self.baseline

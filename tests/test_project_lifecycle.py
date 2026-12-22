@@ -170,6 +170,7 @@ class ProjectLifecycleTests(AppTestCase):
                 incoming, outgoing = asyncio.Queue(), asyncio.Queue()
                 socket = Mock()
                 socket.client.host = "127.0.0.1"
+                socket.headers = {}
                 socket.accept = AsyncMock()
                 socket.receive = incoming.get
                 socket.send_json = outgoing.put
