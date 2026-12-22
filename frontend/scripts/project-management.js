@@ -71,7 +71,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 	/** @type {{id: string | null, phase: string, action?: string, targetName?: string} | null} */
 	let active = null;
 	// 覆盖和删除共用的二次确认状态，提交中禁用重复触发
-	/** @type {{submitting: boolean, onConfirm: () => Promise<void>} | null} */
+	/** @type {{submitting: boolean, onConfirm: () => Promise<void>, deleteTarget?: {diskId: string, name: string}} | null} */
 	let pendingConfirm = null;
 	// 上传回执丢失后仍可能收到原申请的命名事件，记录标识以便自动取消释放名额
 	/** @type {string | null} */
@@ -82,6 +82,8 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 	/** @type {Map<string, {open_id: string, status: string, project_id?: string, message?: string}>} */
 	const earlyOpenResults = new Map();
 	let loadingList = false;
+	let listRefreshPending = false;
+	let lastProjectId = null;
 	let mutatingProject = false;
 	let listRequestId = 0;
 	let warningProjectId = null;
@@ -95,7 +97,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 	let saveUncertain = false;
 	let connectionReady = false;
 
-	// 仅在活动运行时项目切换且当前连接有写权限时查询一次名称，不随编辑和保存广播重复查询
+	// 名称随活动项目和项目库变化更新，不随编辑和保存广播重复查询
 	/** @type {{projectId: string, name: string} | null} */
 	let activeName = null;
 	let queriedNameForProjectId = null;
@@ -165,7 +167,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		saveButton.textContent = manualSaving ? "正在保存" : "保存项目";
 	}
 
-	/** 为获授权连接同步新切换项目的显示名称，每个运行时项目最多查询一次 */
+	/** 列表未打开时为获授权连接同步活动项目名称，跳过已有名称或已查询的项目 */
 	async function syncProjectName(project) {
 		if (!project) {
 			activeName = null;
@@ -235,8 +237,8 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 	}
 
 	/** 打开高风险操作二次确认弹窗，默认聚焦安全返回按钮 */
-	function openConfirmDialog({ title, targetText, description, backLabel = "返回", submitLabel, onConfirm }) {
-		pendingConfirm = { submitting: false, onConfirm };
+	function openConfirmDialog({ title, targetText, description, backLabel = "返回", submitLabel, onConfirm, deleteTarget }) {
+		pendingConfirm = { submitting: false, onConfirm, deleteTarget };
 		confirmTitle.textContent = title;
 		confirmTarget.textContent = targetText;
 		confirmDescription.textContent = description;
@@ -275,6 +277,9 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		const busy = loadingList || opening !== null || mutatingProject;
 		projectsRefresh.disabled = busy;
 		projectsClose.disabled = opening !== null || mutatingProject;
+		if (pendingConfirm?.deleteTarget) {
+			confirmSubmit.disabled = busy || pendingConfirm.submitting;
+		}
 		for (const itemButton of projectsList.querySelectorAll("button")) {
 			itemButton.disabled = busy;
 		}
@@ -320,6 +325,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 			}
 		}
 		opening = null;
+		listRefreshPending = false;
 		earlyOpenResults.clear();
 		projectsDialog.close();
 		status.removeAttribute("data-error");
@@ -335,6 +341,9 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		status.setAttribute("data-error", "");
 		status.textContent = message;
 		syncProjectsDialogControls();
+		if (listRefreshPending) {
+			loadProjectList();
+		}
 		onStateChange();
 	}
 
@@ -352,16 +361,32 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 
 	/** 从服务端拉取最新项目库摘要并渲染列表 */
 	async function loadProjectList() {
+		// 请求途中发生的切换或库变更只补查一次，旧响应不能覆盖最新项目的名称和操作按钮
+		if (loadingList || mutatingProject || opening) {
+			listRefreshPending = true;
+			return;
+		}
+		listRefreshPending = false;
 		const requestId = ++listRequestId;
+		nameQueryId += 1;
+		queriedNameForProjectId = null;
 		loadingList = true;
-		projectsError.textContent = "";
 		projectsSummary.textContent = "正在读取项目库...";
 		projectsEmpty.hidden = true;
 		syncProjectsDialogControls();
 		try {
 			const library = await connection.request("project.list");
-			if (requestId !== listRequestId || !projectsDialog.open) {
+			if (requestId !== listRequestId || !projectsDialog.open || listRefreshPending) {
 				return;
+			}
+			// 确认只对用户看到的项目和名称有效，不能将确认框自动改成新的删除目标
+			const target = pendingConfirm?.deleteTarget;
+			if (target) {
+				const item = library.projects.find(item => item.project_id === target.diskId);
+				if (item?.name !== target.name || library.active_project_id === target.diskId) {
+					closeConfirmDialog();
+					projectsError.textContent = "待删除项目已变化，已取消本次确认，请重新核对项目列表";
+				}
 			}
 			const activeSummary = library.projects.find(item => item.project_id === library.active_project_id);
 			if (activeSummary && client.snapshot) {
@@ -400,15 +425,23 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 			projectsEmpty.hidden = library.projects.length > 0;
 			projectsList.hidden = library.projects.length === 0;
 		} catch (reason) {
-			if (requestId !== listRequestId || !projectsDialog.open) {
+			if (requestId !== listRequestId || !projectsDialog.open || listRefreshPending) {
 				return;
 			}
+			if (pendingConfirm?.deleteTarget) {
+				closeConfirmDialog();
+			}
+			projectsList.replaceChildren();
 			projectsSummary.textContent = "";
 			projectsError.textContent = reason.message;
 		} finally {
 			if (requestId === listRequestId) {
 				loadingList = false;
-				syncProjectsDialogControls();
+				if (listRefreshPending && projectsDialog.open) {
+					loadProjectList();
+				} else {
+					syncProjectsDialogControls();
+				}
 			}
 		}
 	}
@@ -477,7 +510,10 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		projectsError.textContent = "";
 		syncProjectsDialogControls();
 		try {
-			const result = await connection.request("project.delete", { disk_project_id: diskId });
+			const result = await connection.request("project.delete", {
+				disk_project_id: diskId,
+				expected_name: projectName,
+			});
 			closeConfirmDialog();
 			if (result.warning?.message) {
 				warningProjectId = client.snapshot?.project_id ?? null;
@@ -500,6 +536,15 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 				status.textContent = msg;
 				return;
 			}
+			if (["PROJECT_CHANGED", "PROJECT_ACTIVE", "PROJECT_NOT_FOUND", "PROJECT_UNAVAILABLE"].includes(reason.cause.code)) {
+				closeConfirmDialog();
+				projectsError.textContent = reason.message;
+				loadProjectList();
+				return;
+			}
+			if (listRefreshPending) {
+				loadProjectList();
+			}
 			confirmError.textContent = reason.message;
 			confirmBack.focus();
 		}
@@ -507,23 +552,28 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 
 	projectsRefresh.addEventListener("click", () => {
 		if (!loadingList && !opening && !mutatingProject) {
+			projectsError.textContent = "";
 			loadProjectList();
 		}
 	});
-	projectsClose.addEventListener("click", () => {
-		if (!opening && !mutatingProject) {
-			listRequestId += 1;
-			loadingList = false;
-			projectsDialog.close();
-		}
-	});
-	projectsDialog.addEventListener("cancel", event => {
+	/** 关闭列表时丢弃迟到的列表响应，仍须补齐尚未同步的顶栏名称 */
+	function closeProjectList() {
 		if (opening || mutatingProject) {
-			event.preventDefault();
-		} else {
+			return;
+		}
+		projectsDialog.close();
+		if (loadingList) {
 			listRequestId += 1;
 			loadingList = false;
+			listRefreshPending = false;
+			activeName = null;
+			syncProjectName(client.snapshot);
 		}
+	}
+	projectsClose.addEventListener("click", closeProjectList);
+	projectsDialog.addEventListener("cancel", event => {
+		event.preventDefault();
+		closeProjectList();
 	});
 	projectsList.addEventListener("click", event => {
 		const target = /** @type {HTMLElement} */ (event.target).closest("button[data-project-action]");
@@ -544,6 +594,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 				description: "将从服务器项目库永久删除该项目及其原图副本和编辑历史，不会影响您本地设备中的原始照片。此操作不可撤销。",
 				backLabel: "取消",
 				submitLabel: "确认删除",
+				deleteTarget: { diskId: diskProjectId, name: projectName },
 				onConfirm: async () => {
 					await deleteProject(diskProjectId, projectName);
 				},
@@ -572,6 +623,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		}
 		task.submitting = true;
 		mutatingProject = true;
+		projectsError.textContent = "";
 		renameInput.disabled = renameCancel.disabled = renameConfirm.disabled = true;
 		renameError.textContent = "";
 		syncProjectsDialogControls();
@@ -615,6 +667,9 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 				status.setAttribute("data-error", "");
 				status.textContent = msg;
 				return;
+			}
+			if (listRefreshPending) {
+				loadProjectList();
 			}
 			renameError.textContent = reason.message;
 			renameInput.focus();
@@ -807,7 +862,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 			if (pendingConfirm === current) {
 				current.submitting = false;
 				confirmBack.disabled = false;
-				confirmSubmit.disabled = false;
+				confirmSubmit.disabled = Boolean(current.deleteTarget && loadingList);
 			}
 		}
 	});
@@ -852,7 +907,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 			return;
 		}
 		if (message.event === "project.library_updated") {
-			if (projectsDialog.open && !opening && !loadingList && !mutatingProject) {
+			if (projectsDialog.open) {
 				loadProjectList();
 			} else if (!mutatingProject && client.snapshot && client.save !== null && !isSwitching()) {
 				queriedNameForProjectId = null;
@@ -946,6 +1001,9 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		connectionReady = true;
 		saveUncertain = false;
 		const project = client.snapshot;
+		const projectId = project?.project_id ?? null;
+		const switched = lastProjectId !== projectId;
+		lastProjectId = projectId;
 		if (manualSaving && manualSaving.projectId !== project?.project_id) {
 			manualSaving = null;
 		}
@@ -953,7 +1011,11 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 			creationWarning.textContent = "";
 		}
 		saveError.textContent = client.save?.unresolved_error?.message ?? "";
-		if (!isSwitching()) {
+		if (projectsDialog.open) {
+			if (switched) {
+				loadProjectList();
+			}
+		} else if (!isSwitching()) {
 			syncProjectName(project);
 		}
 		syncSaveUi();
@@ -963,7 +1025,10 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		listRequestId += 1;
 		nameQueryId += 1;
 		queriedNameForProjectId = null;
+		activeName = null;
 		loadingList = false;
+		listRefreshPending = false;
+		lastProjectId = null;
 		mutatingProject = false;
 		closeRenameDialog();
 		abandonedImportId = null;

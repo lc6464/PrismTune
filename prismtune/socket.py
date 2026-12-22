@@ -44,7 +44,11 @@ from .models.requests import (
 from .models.snapshot import ParameterSnapshot
 from .models.socket import SocketEvent, SocketRequest
 from .project import ImageProject
-from .project_storage import ProjectDurabilityError, ProjectStorage
+from .project_storage import (
+    ProjectDurabilityError,
+    ProjectNameChangedError,
+    ProjectStorage,
+)
 
 type SocketHandler = Callable[[ClientConnection, SocketRequest], Awaitable[None]]
 
@@ -173,9 +177,9 @@ class SocketServer:
             await connection.send_failure(
                 request.id, "IMPORT_IN_PROGRESS", "正在导入图像或打开项目，请稍后重试"
             )
-        elif self._deleting_projects:
+        elif self._deleting_projects or self._rename_lock.locked():
             await connection.send_failure(
-                request.id, "PROJECT_BUSY", "正在删除项目，请稍后重试"
+                request.id, "PROJECT_BUSY", "正在重命名或删除项目，请稍后重试"
             )
         elif self.exports.busy:
             await connection.send_failure(
@@ -516,9 +520,9 @@ class SocketServer:
                 request.id, "IMPORT_IN_PROGRESS", "正在导入图像或打开项目，请稍后重试"
             )
             return
-        if self._deleting_projects:
+        if self._deleting_projects or self._rename_lock.locked():
             await connection.send_failure(
-                request.id, "PROJECT_BUSY", "正在删除项目，请稍后重试"
+                request.id, "PROJECT_BUSY", "正在重命名或删除项目，请稍后重试"
             )
             return
         if self.exports.busy:
@@ -734,13 +738,17 @@ class SocketServer:
         if not self._can_import(connection):
             await connection.send_failure(request.id, "FORBIDDEN", "当前无法删除项目")
             return
-        disk_project_id = self._parse_disk_project_id(
-            (request.payload or {}).get("disk_project_id")
-        )
+        fields = request.payload or {}
+        disk_project_id = self._parse_disk_project_id(fields.get("disk_project_id"))
         if disk_project_id is None:
             await connection.send_failure(
                 request.id, "INVALID_PARAMS", "磁盘项目标识无效"
             )
+            return
+        try:
+            expected_name = validate_project_name(fields.get("expected_name"))
+        except (TypeError, ValueError) as error:
+            await connection.send_failure(request.id, "INVALID_PARAMS", str(error))
             return
 
         active = self.active_project
@@ -778,7 +786,14 @@ class SocketServer:
         try:
             warning: dict[str, str] | None = None
             try:
-                await asyncio.to_thread(self.storage.delete_project, disk_project_id)
+                await asyncio.to_thread(
+                    self.storage.delete_project,
+                    disk_project_id,
+                    expected_name=expected_name,
+                )
+            except ProjectNameChangedError as error:
+                await connection.send_failure(request.id, "PROJECT_CHANGED", str(error))
+                return
             except FileNotFoundError:
                 directory = self.storage.root / str(disk_project_id)
                 exists = await asyncio.to_thread(

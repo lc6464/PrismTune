@@ -106,11 +106,14 @@ class ProjectStorageTests(unittest.TestCase):
 
             with self.assertRaises(FileExistsError):
                 self.storage.rename_project(second.project_id, first.name)
+            # 删除确认按显示名称精确匹配，不能沿用重名检查的大小写折叠
+            with self.assertRaises(storage.ProjectNameChangedError):
+                self.storage.delete_project(first.project_id, expected_name="sample")
             self.storage.rename_project(first.project_id, "原始版本")
             self.storage.save_project(self.changed)
             saved, _ = self.storage.load_project(first.project_id)
             self.assertEqual(saved.name, "原始版本")
-            self.storage.delete_project(second.project_id)
+            self.storage.delete_project(second.project_id, expected_name=second.name)
             self.assertEqual(self.storage.list_projects().projects, (saved.summary,))
             self.storage.create_project(second, self.source)
 
@@ -121,7 +124,7 @@ class ProjectStorageTests(unittest.TestCase):
         extra = self.directory / "note.txt"
         extra.write_text("保留", encoding="utf-8")
         with self.assertRaises(ValueError):
-            self.storage.delete_project(self.disk_id)
+            self.storage.delete_project(self.disk_id, expected_name=self.initial.name)
         self.assertTrue(extra.exists())
         # 外部新增的损坏目录在服务重启重建索引时发现
         library = storage.ProjectStorage(self.root).list_projects()

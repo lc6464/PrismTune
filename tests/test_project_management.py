@@ -996,6 +996,62 @@ class ProjectManagementTests(AppTestCase):
             self.assertFalse(failed["success"])
             self.assertEqual(failed["code"], "RENAME_FAILED")
 
+    async def test_delete_requires_the_name_confirmed_for_this_project(self) -> None:
+        app = app_module.create_app(project_root=self.root)
+        server = app.state.socket_server
+        local, peer = self._connect(app), self._connect(app)
+
+        async with app.router.lifespan_context(app):
+            await self._create_named_project(app, local, "原稿")
+            first = server.active_project
+            assert first is not None and first.disk_project is not None
+            target = first.disk_project.project_id
+            await self._create_named_project(app, local, "另一版")
+            second = server.active_project
+            assert second is not None and second.disk_project is not None
+            current = second.disk_project.project_id
+
+            # 确认框打开后，另一标签页给目标改名并把旧名用于另一项目
+            for disk_id, name in ((target, "终稿"), (current, "原稿")):
+                renamed = await self._request(
+                    app, peer, "project.rename", disk_project_id=str(disk_id), name=name
+                )
+                self.assertTrue(renamed["success"], renamed)
+
+            stale = await self._request(
+                app,
+                local,
+                "project.delete",
+                disk_project_id=str(target),
+                expected_name="原稿",
+            )
+            self.assertFalse(stale["success"], stale)
+            self.assertEqual(stale["code"], "PROJECT_CHANGED")
+            for fields in ({}, {"expected_name": " "}, {"expected_name": True}):
+                with self.subTest(fields=fields):
+                    invalid = await self._request(
+                        app,
+                        local,
+                        "project.delete",
+                        disk_project_id=str(target),
+                        **fields,
+                    )
+                    self.assertEqual(invalid["code"], "INVALID_PARAMS")
+            self.assertEqual(server.storage.load_project(target)[0].name, "终稿")
+            self.assertEqual(server.storage.load_project(current)[0].name, "原稿")
+
+            # 重新确认后仍能删除，原名称的现有使用者保持不变
+            deleted = await self._request(
+                app,
+                local,
+                "project.delete",
+                disk_project_id=str(target),
+                expected_name="终稿",
+            )
+            self.assertTrue(deleted["success"], deleted)
+            self.assertFalse((self.root / str(target)).exists())
+            self.assertEqual(server.storage.load_project(current)[0].name, "原稿")
+
     async def test_delete_rules_capacity_extra_files_and_durability(self) -> None:
         app = app_module.create_app(project_root=self.root)
         server = app.state.socket_server
@@ -1015,19 +1071,31 @@ class ProjectManagementTests(AppTestCase):
 
             # 当前活动项目禁止删除
             active_del = await self._request(
-                app, local, "project.delete", disk_project_id=str(disk_b)
+                app,
+                local,
+                "project.delete",
+                disk_project_id=str(disk_b),
+                expected_name="项目乙",
             )
             self.assertFalse(active_del["success"])
             self.assertEqual(active_del["code"], "PROJECT_ACTIVE")
 
             remote_del = await self._request(
-                app, remote, "project.delete", disk_project_id=str(disk_a)
+                app,
+                remote,
+                "project.delete",
+                disk_project_id=str(disk_a),
+                expected_name="项目甲",
             )
             self.assertFalse(remote_del["success"])
             self.assertEqual(remote_del["code"], "FORBIDDEN")
 
             missing_del = await self._request(
-                app, local, "project.delete", disk_project_id=str(uuid4())
+                app,
+                local,
+                "project.delete",
+                disk_project_id=str(uuid4()),
+                expected_name="不存在",
             )
             self.assertFalse(missing_del["success"])
             self.assertEqual(missing_del["code"], "PROJECT_NOT_FOUND")
@@ -1036,7 +1104,11 @@ class ProjectManagementTests(AppTestCase):
             extra = self.root / str(disk_a) / "notes.txt"
             extra.write_text("user note", encoding="utf-8")
             extra_del = await self._request(
-                app, local, "project.delete", disk_project_id=str(disk_a)
+                app,
+                local,
+                "project.delete",
+                disk_project_id=str(disk_a),
+                expected_name="项目甲",
             )
             self.assertFalse(extra_del["success"])
             self.assertEqual(extra_del["code"], "DELETE_FAILED")
@@ -1053,7 +1125,11 @@ class ProjectManagementTests(AppTestCase):
                 self.assertEqual(full_prepare["code"], "LIBRARY_FULL")
 
                 deleted = await self._request(
-                    app, local, "project.delete", disk_project_id=str(disk_a)
+                    app,
+                    local,
+                    "project.delete",
+                    disk_project_id=str(disk_a),
+                    expected_name="项目甲",
                 )
                 self.assertTrue(deleted["success"], deleted)
                 self.assertFalse((self.root / str(disk_a)).exists())
@@ -1079,21 +1155,97 @@ class ProjectManagementTests(AppTestCase):
 
             original_delete = server.storage.delete_project
 
-            def delete_then_durability(pid):
-                original_delete(pid)
+            def delete_then_durability(pid, *, expected_name):
+                original_delete(pid, expected_name=expected_name)
                 raise ProjectDurabilityError("根目录同步失败")
 
             with patch.object(
                 server.storage, "delete_project", side_effect=delete_then_durability
             ):
                 warn_del = await self._request(
-                    app, local, "project.delete", disk_project_id=str(disk_c)
+                    app,
+                    local,
+                    "project.delete",
+                    disk_project_id=str(disk_c),
+                    expected_name="项目丙",
                 )
             self.assertTrue(warn_del["success"], warn_del)
             self.assertEqual(
                 warn_del["payload"]["warning"]["code"], "DELETE_DURABILITY_UNCONFIRMED"
             )
             self.assertFalse((self.root / str(disk_c)).exists())
+
+    async def test_rename_blocks_open_and_import_after_capacity_query(self) -> None:
+        app = app_module.create_app(project_root=self.root)
+        server = app.state.socket_server
+        local, peer = self._connect(app), self._connect(app)
+
+        async with app.router.lifespan_context(app):
+            await self._create_named_project(app, local, "旧名")
+            target = server.active_project
+            assert target is not None and target.disk_project is not None
+            disk_id = str(target.disk_project.project_id)
+            await self._create_named_project(app, local, "当前项目")
+            current = server.active_project
+
+            # 让容量查询先开始，再受理改名，确保申请在占用名额前复查互斥条件
+            queried, resume_query = threading.Event(), threading.Event()
+            renaming, resume_rename = threading.Event(), threading.Event()
+            list_projects = server.storage.list_projects
+            rename_project = server.storage.rename_project
+
+            def delayed_list():
+                library = list_projects()
+                queried.set()
+                if not resume_query.wait(5):
+                    raise TimeoutError
+                return library
+
+            def delayed_rename(pid, name):
+                renaming.set()
+                if not resume_rename.wait(5):
+                    raise TimeoutError
+                return rename_project(pid, name)
+
+            with (
+                patch.object(server.storage, "list_projects", delayed_list),
+                patch.object(server.storage, "rename_project", delayed_rename),
+            ):
+                try:
+                    prepare = asyncio.create_task(
+                        self._request(
+                            app, peer, "import.prepare", size=len(self.png16_bytes)
+                        )
+                    )
+                    self.assertTrue(await asyncio.to_thread(queried.wait, 5))
+                    rename = asyncio.create_task(
+                        self._request(
+                            app,
+                            local,
+                            "project.rename",
+                            disk_project_id=disk_id,
+                            name="新名",
+                        )
+                    )
+                    self.assertTrue(await asyncio.to_thread(renaming.wait, 5))
+                    resume_query.set()
+                    blocked_import = await prepare
+                    blocked_open = await self._request(
+                        app, peer, "project.open", disk_project_id=disk_id
+                    )
+                finally:
+                    resume_query.set()
+                    resume_rename.set()
+                renamed = await rename
+
+            self.assertTrue(renamed["success"], renamed)
+            for reply in (blocked_import, blocked_open):
+                self.assertFalse(reply["success"], reply)
+                self.assertEqual(reply["code"], "PROJECT_BUSY")
+            self.assertIs(server.active_project, current)
+            prompt = await self._upload_to_naming(app, peer)
+            matches = {item["project_id"]: item["name"] for item in prompt["matches"]}
+            self.assertEqual(matches[disk_id], "新名")
 
     async def test_delete_and_open_and_rename_concurrency_guards(self) -> None:
         app = app_module.create_app(project_root=self.root)
@@ -1119,20 +1271,25 @@ class ProjectManagementTests(AppTestCase):
             release_delete = threading.Event()
             original_delete = server.storage.delete_project
 
-            def gated_delete(pid):
+            def gated_delete(pid, *, expected_name):
                 entered_delete.set()
-                release_delete.wait(timeout=5)
-                return original_delete(pid)
+                if not release_delete.wait(5):
+                    raise TimeoutError
+                return original_delete(pid, expected_name=expected_name)
 
             with patch.object(
                 server.storage, "delete_project", side_effect=gated_delete
             ):
                 delete_task = asyncio.create_task(
                     self._request(
-                        app, client1, "project.delete", disk_project_id=str(disk_1)
+                        app,
+                        client1,
+                        "project.delete",
+                        disk_project_id=str(disk_1),
+                        expected_name="项目一",
                     )
                 )
-                await asyncio.to_thread(entered_delete.wait, 5)
+                self.assertTrue(await asyncio.to_thread(entered_delete.wait, 5))
 
                 open_blocked = await self._request(
                     app, client2, "project.open", disk_project_id=str(disk_1)
@@ -1157,7 +1314,11 @@ class ProjectManagementTests(AppTestCase):
                 self.assertEqual(rename_blocked["code"], "PROJECT_BUSY")
 
                 dup_delete = await self._request(
-                    app, client2, "project.delete", disk_project_id=str(disk_1)
+                    app,
+                    client2,
+                    "project.delete",
+                    disk_project_id=str(disk_1),
+                    expected_name="项目一",
                 )
                 self.assertFalse(dup_delete["success"])
                 self.assertEqual(dup_delete["code"], "PROJECT_BUSY")
@@ -1178,7 +1339,8 @@ class ProjectManagementTests(AppTestCase):
 
             def gated_load(pid):
                 entered_open.set()
-                release_open.wait(timeout=5)
+                if not release_open.wait(5):
+                    raise TimeoutError
                 return original_load(pid)
 
             with patch.object(server.storage, "load_project", side_effect=gated_load):
@@ -1186,10 +1348,14 @@ class ProjectManagementTests(AppTestCase):
                     app, client1, "project.open", disk_project_id=str(disk_2)
                 )
                 self.assertTrue(open_resp["success"], open_resp)
-                await asyncio.to_thread(entered_open.wait, 5)
+                self.assertTrue(await asyncio.to_thread(entered_open.wait, 5))
 
                 del_blocked = await self._request(
-                    app, client2, "project.delete", disk_project_id=str(disk_2)
+                    app,
+                    client2,
+                    "project.delete",
+                    disk_project_id=str(disk_2),
+                    expected_name="项目二",
                 )
                 self.assertFalse(del_blocked["success"])
                 self.assertEqual(del_blocked["code"], "IMPORT_IN_PROGRESS")

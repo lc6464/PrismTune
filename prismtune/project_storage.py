@@ -30,6 +30,10 @@ class ProjectDurabilityError(OSError):
     """项目已经发布，但无法确认目录更新已持久化"""
 
 
+class ProjectNameChangedError(ValueError):
+    """待删除项目的实际名称与用户确认的名称不一致"""
+
+
 def _serialize(project: ProjectFile) -> tuple[ProjectFile, bytes]:
     """在创建临时文件前复核项目快照并生成可重新读取的 JSON"""
     if not isinstance(project, ProjectFile):
@@ -282,11 +286,18 @@ class ProjectStorage:
             self._check_availability(project, creating=False)
             return self._publish_update(directory, project, data)
 
-    def delete_project(self, project_id: UUID) -> None:
-        """移除仅包含项目文件与原图的目录，遇到额外文件时保留整个目录"""
+    def delete_project(self, project_id: UUID, *, expected_name: str) -> None:
+        """按确认时的名称删除项目，名称变化或存在额外文件时保留整个目录"""
+        if not isinstance(expected_name, str):
+            raise TypeError("确认删除的项目名称必须是文本")
         directory = self._directory(project_id)
         with self._lock:
-            _, source = _read_project(directory)
+            # 核对名称与移出目录共用写锁，避免两者之间发生重命名
+            project, source = _read_project(directory)
+            if project.name != expected_name:
+                raise ProjectNameChangedError(
+                    "项目已改名，请核对最新名称后重新确认删除"
+                )
             _check_file(source, MAX_INPUT_BYTES)
             if set(directory.iterdir()) != {source, directory / "project.json"}:
                 raise ValueError("项目目录包含其他文件，请先检查目录内容")

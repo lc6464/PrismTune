@@ -42,7 +42,8 @@ git branch recover/project-management-eac37de eac37de15fea46c7d72d8505e0fda07d49
 
 - 参照 `SocketServer.handle_project_list` 与 API.md 的 `project.list`。客户端通过 `connection.request("project.list")` 读取 projects、unavailable、limit 和 active_project_id。两组长度相加得到已用数量。列表 ID 用于磁盘操作，编辑、预览和导出使用 `project.get_state` 中的运行时 ID。
 - `library = await asyncio.to_thread(server.storage.list_projects)` 后用 `library.matching_source(digest)` 得到同源项目。摘要取自服务器收到的原图字节。列表只检查 JSON 和文件属性，打开、覆盖时还须读取和验证原图。
-- `rename_project(disk_id, name)` 返回新摘要。重命名活动项时在事件循环内更新同一项目的 `disk_project`。迟到的保存保留磁盘上的名称。调用 `delete_project(disk_id)` 前拦截活动项目。存储层遇到额外文件时拒绝删除。
+- `rename_project(disk_id, name)` 返回新摘要。重命名活动项时在事件循环内更新同一项目的 `disk_project`。迟到的保存保留磁盘上的名称。
+- 调用 `delete_project(disk_id, expected_name=name)` 前拦截活动项目。名称取自删除确认框。存储层在同一写锁内核对磁盘名称并移出目录，名称不一致或存在额外文件时保留整个目录。
 - `ProjectDurabilityError` 表示文件已经发布但目录同步失败。重新查询磁盘状态再决定如何提示用户，避免重复创建。其他发布前失败保留旧状态。
 
 ### 调用示例
@@ -76,9 +77,10 @@ await server.activate_project(project)
 
 ### 导入与切换
 
-- `import.prepare` 查询容量后，重新核对连接、权限、导入及导出名额，检查和占用之间不让出事件循环。上传开始、文件接收、等待命名分别限时 15、120、120 秒。
+- `import.prepare` 查询容量后，重新核对连接、权限、导入及导出名额。它与 `project.open` 均在占用名额前检查 `_rename_lock` 和 `_deleting_projects`，检查和占用之间不让出事件循环。上传开始、文件接收、等待命名分别限时 15、120、120 秒。
 - HTTP 接收原图后，服务端由 `ImportManager.prepare_source()` 计算一次 SHA-256 并查重，浏览器去掉文件名的最后一个扩展名预填名称。发送 `awaiting_name`（携带 `matching_count`、`matches` 与 `active_project_id`）前建立等待。存在同源项目时可选择 `import.restore`（复用当前导入名额恢复已有项目，目标为当前活动项目时保留内存状态不重载）、`import.overwrite`（经二次确认后排空旧写入、保留磁盘 UUID/名称/创建时间/原图并重建中性状态）或 `import.confirm`（另存新建独立项目）。重名保留上传及用户输入，发布时发现重名则解除切换保护、刷新同源列表并重新等待。关闭期间不进入新的交互等待。
-- 项目库改名（`project.rename`）与删除（`project.delete`）与导入/打开互斥，删除过程登记 `_deleting_projects` 阻断并发打开、导入和同目标改名，改名通过 `_rename_lock` 串行；禁止删除当前活动项目与含额外文件的目录。创建、覆盖、改名、删除完成后向有写权限的连接推送轻量 `project.library_updated` 事件。
+- `project.rename` 通过 `_rename_lock` 串行执行。`project.delete` 在让出事件循环前登记 `_deleting_projects`，阻止同一目标的改名和重复删除。导入或打开占用名额期间拒绝改名和删除。
+- 创建、覆盖、改名、删除完成后向有写权限的连接推送 `project.library_updated`。项目列表打开期间，收到该事件或运行时项目标识变化时刷新列表。查询过程中收到多次变化时丢弃过期响应并补查一次。刷新时暂停删除确认，目标改名、消失或成为活动项目时取消确认。
 - 客户端通过 `ProjectClient.waitForEdits()` 等待本标签页已排队的编辑。先前编辑失败、断线或项目身份变化时不自动确认。HTTP 202 可能晚于命名事件，保留已进入的状态。
 - 确认受理时锁定退出中的运行时项目，暂停其编辑、历史及后台建议发布。必要时补登记后刷新全部在途和待写快照。切换失败后恢复原项目，重新调度暂停期间已完成的建议。新项目激活后可立即发布自己的建议，即使广播尚未结束。
 
@@ -98,3 +100,4 @@ await server.activate_project(project)
 1. 首批先用真实照片确认命名并编辑，撤销一步，等待建议完成后正常关闭服务。重启后从列表免上传打开并重做。核对磁盘 UUID 保持不变、运行时 ID 已更新、历史游标和建议生成时间正确、原图字节未变。
 2. 在防抖期间切换项目，模拟写入失败并重试。验证失败后仍可继续编辑原项目，重试保存的是最新快照。覆盖当前项目后等待旧任务结束，确认旧历史不会重新出现。
 3. 调色接入后，修改颜色再应用全部建议。仅应用有值的建议，保留手动颜色参数和有效的零值。保存重开后核对预览、历史 ID、重做分支和原图，再继续调节并导出原始分辨率照片。检查双标签页同步、浏览器控制台和窄屏布局。
+4. 一个标签页保持项目列表打开，另一页打开或恢复项目，核对当前项目标记和删除按钮。让第一页停在删除确认框，第二页给目标改名并将原名用于另一项目。确认旧弹窗失效、两个项目均保留，重新选择后才能删除。刷新期间关闭列表也应同步顶栏名称。
