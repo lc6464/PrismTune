@@ -1,8 +1,9 @@
 /**
- * @typedef {{exposure: number, gamma: number, contrast: number, denoising: number, sharpening: number}} ImageParameters
+ * @typedef {{exposure: number, gamma: number, contrast: number, denoising: number, sharpening: number}} BasicParameters
+ * @typedef {BasicParameters & {red_gain: number, green_gain: number, blue_gain: number, saturation: number}} ImageParameters
  * @typedef {{id: string, parameters: ImageParameters}} HistoryEntry
  * @typedef {{baseline: HistoryEntry, entries: HistoryEntry[], cursor: number, limit: number}} ParameterHistory
- * @typedef {Omit<ImageParameters, "denoising"> & {denoising: number | null}} SuggestedParameters
+ * @typedef {Omit<BasicParameters, "denoising"> & {denoising: number | null}} SuggestedParameters
  * @typedef {{revision: number, current_parameters: ImageParameters, suggested_parameters: SuggestedParameters | null, history: ParameterHistory}} ParameterSnapshot
  */
 

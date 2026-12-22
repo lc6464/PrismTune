@@ -4,12 +4,7 @@ import math
 
 import numpy as np
 
-from ..core.validation import (
-    is_same_buffer,
-    validate_buffer_overlap,
-    validate_image_buffer,
-    validate_rgb_array,
-)
+from ..core import copy_image, prepare_output_buffer
 
 # 各通道围绕同一支点缩放，等于支点的通道值保持不变
 _CONTRAST_PIVOT = np.float32(0.5)
@@ -63,25 +58,11 @@ def adjust_contrast(
     # 先校验对比度，再检查图像和输出缓冲区的重叠范围
     if validate:
         validate_contrast_parameters(contrast)
-        validate_rgb_array(image)
-        if output_buffer is not None:
-            validate_image_buffer("output_buffer", output_buffer, image.shape)
-            validate_buffer_overlap(
-                "image",
-                image,
-                "output_buffer",
-                output_buffer,
-                allow_exact_overlap=True,
-            )
-
-    if output_buffer is None:
-        output_buffer = np.empty_like(image)
+    output_buffer = prepare_output_buffer(image, output_buffer, validate)
 
     # 中性参数只需为独立的输出缓冲区复制输入
     if contrast == 0.0:
-        if not is_same_buffer(output_buffer, image):
-            np.copyto(output_buffer, image)
-        return output_buffer
+        return copy_image(image, output_buffer)
 
     # 在输出缓冲区内依次平移、缩放和还原支点，避免分配额外的整图临时数组
     factor = np.float32(contrast_to_factor(contrast))

@@ -1,4 +1,4 @@
-"""曝光与 Gamma 变换的数值、输入保持及范围约定测试"""
+"""色调与颜色调节的数值、输入保持及范围约定测试"""
 
 import math
 import unittest
@@ -6,7 +6,12 @@ import unittest
 import numpy as np
 from pydantic import ValidationError
 
-from prismtune.image.algorithms import adjust_exposure, adjust_gamma
+from prismtune.image.algorithms import (
+    adjust_exposure,
+    adjust_gamma,
+    adjust_saturation,
+    adjust_white_balance,
+)
 from prismtune.models.parameters import ImageParameters
 
 
@@ -15,7 +20,9 @@ class ToneTransformTests(unittest.TestCase):
         image = np.array([[[-0.25, 0.5, 1.25]]], dtype=np.float32)
         before = image.copy()
 
-        for function in (adjust_exposure, adjust_gamma):
+        for function in (
+            adjust_exposure, adjust_gamma, adjust_white_balance, adjust_saturation
+        ):
             with self.subTest(function=function.__name__):
                 actual = function(image)
                 np.testing.assert_array_equal(actual, before)
@@ -81,7 +88,12 @@ class ToneTransformTests(unittest.TestCase):
         before = image.copy()
         image.flags.writeable = False
 
-        for function, value in ((adjust_exposure, 1.0), (adjust_gamma, 2.0)):
+        for function, value in (
+            (adjust_exposure, 1.0),
+            (adjust_gamma, 2.0),
+            (adjust_white_balance, 0.6),
+            (adjust_saturation, 1.4),
+        ):
             with self.subTest(function=function.__name__):
                 actual = function(image, value)
                 expected = function(before, value)
@@ -91,7 +103,9 @@ class ToneTransformTests(unittest.TestCase):
 
     def test_transforms_validate_images_and_parameters(self) -> None:
         image = np.zeros((2, 2, 3), dtype=np.float32)
-        for function in (adjust_exposure, adjust_gamma):
+        for function in (
+            adjust_exposure, adjust_gamma, adjust_white_balance, adjust_saturation
+        ):
             with self.subTest(function=function.__name__):
                 for value in (True, None, "1"):
                     with self.assertRaises(TypeError):

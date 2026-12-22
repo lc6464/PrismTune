@@ -52,7 +52,7 @@ export function initializeParameters(client, connection) {
 			const target = suggestions?.[name];
 			control.apply.textContent = target != null
 				? `建议 ${target}`
-				: suggestions ? "无法可靠估计" : "暂无建议";
+				: target === null ? "无法可靠估计" : "暂无建议";
 			control.apply.disabled = target == null || target === value;
 			if (!control.apply.disabled) {
 				applyAll.disabled = false;

@@ -13,6 +13,8 @@ from prismtune.image.algorithms import (
     adjust_contrast,
     adjust_exposure,
     adjust_gamma,
+    adjust_saturation,
+    adjust_white_balance,
     bilateral_filter,
     gaussian_blur,
     unsharp_mask,
@@ -33,15 +35,19 @@ class PipelineBufferTests(unittest.TestCase):
             return image
 
         with (
+            patch.object(pipeline, "adjust_white_balance", side_effect=stage),
             patch.object(pipeline, "bilateral_filter", side_effect=stage),
             patch.object(pipeline, "adjust_exposure", side_effect=stage),
             patch.object(pipeline, "adjust_gamma", side_effect=stage),
             patch.object(pipeline, "adjust_contrast", side_effect=stage),
+            patch.object(pipeline, "adjust_saturation", side_effect=stage),
             patch.object(pipeline, "unsharp_mask", side_effect=stage),
         ):
             output = pipeline.render_image(
                 source,
                 ImageParameters(
+                    red_gain=1.3,
+                    saturation=1.5,
                     denoising=0.5,
                     exposure=0.5,
                     gamma=1.5,
@@ -49,7 +55,7 @@ class PipelineBufferTests(unittest.TestCase):
                     sharpening=0.5,
                 ),
             )
-        self.assertEqual(len(buffer_pairs), 5)
+        self.assertEqual(len(buffer_pairs), 7)
         self.assertTrue(
             all(
                 image is output and output_buffer is output
@@ -77,30 +83,13 @@ class PipelineBufferTests(unittest.TestCase):
             patch.object(
                 pipeline, "validate_rgb_array", wraps=pipeline.validate_rgb_array
             ) as final,
-            patch(
-                "prismtune.image.algorithms.tone.validate_rgb_array",
-                side_effect=AssertionError,
-            ),
-            patch(
-                "prismtune.image.algorithms.bilateral.validate_rgb_array",
-                side_effect=AssertionError,
-            ),
-            patch(
-                "prismtune.image.algorithms.unsharp.validate_rgb_array",
-                side_effect=AssertionError,
-            ),
-            patch(
-                "prismtune.image.algorithms.gaussian.validate_rgb_array",
-                side_effect=AssertionError,
-            ),
-            patch(
-                "prismtune.image.algorithms.contrast.validate_rgb_array",
-                side_effect=AssertionError,
-            ),
+            patch("prismtune.image.core.buffers.validate_rgb_array", side_effect=AssertionError),
         ):
             pipeline.render_image(
                 source,
                 ImageParameters(
+                    red_gain=1.3,
+                    saturation=1.5,
                     denoising=0.5,
                     exposure=0.5,
                     gamma=1.5,
@@ -135,6 +124,7 @@ class PipelineBufferTests(unittest.TestCase):
     def test_tone_blocks_match_whole_array_colour_transforms(self) -> None:
         source = np.linspace(-0.2, 1.4, 9 * 5 * 3, dtype=np.float32).reshape(9, 5, 3)
         linear = eotf_sRGB(source)
+        balanced = eotf_inverse_sRGB(linear * [0.5, 1, 2]).astype(np.float32)
         linear *= 2.0
         exposure = eotf_inverse_sRGB(linear).astype(np.float32)
         gamma = gamma_function(
@@ -144,6 +134,14 @@ class PipelineBufferTests(unittest.TestCase):
             for operation, reference in (
                 (lambda image: adjust_exposure(image, 1.0, output_buffer=image), exposure),
                 (lambda image: adjust_gamma(image, 2.0, output_buffer=image), gamma),
+                (
+                    lambda image: adjust_white_balance(image, 0.5, 1, 2, output_buffer=image),
+                    balanced,
+                ),
+                (
+                    lambda image: adjust_saturation(image, 1.5, output_buffer=image),
+                    adjust_saturation(source, 1.5),
+                ),
             ):
                 image = source.copy()
                 self.assertIs(operation(image), image)
@@ -184,6 +182,8 @@ OPERATIONS = (
     (gaussian_blur, {"sigma": 1.0}, "gaussian", "validate_gaussian_parameters"),
     (unsharp_mask, {"amount": 0.5}, "unsharp", "validate_unsharp_parameters"),
     (adjust_exposure, {"exposure": 0.5}, "tone", "validate_exposure_parameters"),
+    (adjust_white_balance, {"blue_gain": 1.2}, "tone", "validate_white_balance_parameters"),
+    (adjust_saturation, {"saturation": 1.4}, "tone", "validate_saturation_parameters"),
     (adjust_gamma, {"gamma": 1.2}, "tone", "validate_gamma_parameters"),
     (adjust_contrast, {"contrast": 0.4}, "contrast", "validate_contrast_parameters"),
 )
@@ -225,6 +225,8 @@ class AlgorithmBufferTests(unittest.TestCase):
             (unsharp_mask, {"amount": 0}),
             (adjust_exposure, {"exposure": 0}),
             (adjust_gamma, {"gamma": 1}),
+            (adjust_white_balance, {}),
+            (adjust_saturation, {"saturation": 1}),
             (adjust_contrast, {"contrast": 0}),
         ):
             with self.subTest(operation=operation.__name__):
@@ -275,17 +277,17 @@ class AlgorithmBufferTests(unittest.TestCase):
             output_buffer = np.empty_like(image)
             with self.subTest(operation=operation.__name__), ExitStack() as stack:
                 # 高斯核生成和 USM 嵌套高斯调用也须遵守跳过校验的约定
-                checks = [
-                    f"{module}.{validator}",
-                    f"{module}.validate_rgb_array",
-                    f"{module}.validate_image_buffer",
-                    f"{module}.validate_buffer_overlap",
-                    "gaussian.validate_gaussian_parameters",
-                ]
-                for check in set(checks):
-                    stack.enter_context(patch(
-                        f"prismtune.image.algorithms.{check}", side_effect=AssertionError
-                    ))
+                checks = {
+                    f"algorithms.{module}.{validator}",
+                    "algorithms.gaussian.validate_gaussian_parameters",
+                    "core.buffers.validate_rgb_array",
+                    "core.buffers.validate_image_buffer",
+                    "core.buffers.validate_buffer_overlap",
+                }
+                for check in checks:
+                    stack.enter_context(
+                        patch(f"prismtune.image.{check}", side_effect=AssertionError)
+                    )
                 actual = operation(
                     image, **parameters, output_buffer=output_buffer, validate=False
                 )

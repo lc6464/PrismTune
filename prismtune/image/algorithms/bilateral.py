@@ -16,12 +16,7 @@ import math
 import numpy as np
 from numba import jit, prange
 
-from ..core.validation import (
-    is_same_buffer,
-    validate_buffer_overlap,
-    validate_image_buffer,
-    validate_rgb_array,
-)
+from ..core import copy_image, prepare_output_buffer
 
 
 def validate_bilateral_parameters(
@@ -62,24 +57,10 @@ def bilateral_filter(
     # 在处理前校验参数、RGB 中间数组和调用方提供的输出存储
     if validate:
         validate_bilateral_parameters(radius, sigma_space, sigma_color)
-        validate_rgb_array(image)
-        if output_buffer is not None:
-            validate_image_buffer("output_buffer", output_buffer, image.shape)
-            validate_buffer_overlap(
-                "image",
-                image,
-                "output_buffer",
-                output_buffer,
-                allow_exact_overlap=True,
-            )
+    output_buffer = prepare_output_buffer(image, output_buffer, validate)
 
-    # 准备输出，零半径直接复制输入
-    if output_buffer is None:
-        output_buffer = np.empty_like(image)
     if radius == 0:
-        if not is_same_buffer(output_buffer, image):
-            np.copyto(output_buffer, image)
-        return output_buffer
+        return copy_image(image, output_buffer)
 
     # 预计算每个邻域偏移的空间高斯权重，供整图共用
     kernel_size = 2 * radius + 1

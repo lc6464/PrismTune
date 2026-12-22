@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 Exposure = Annotated[float, Field(ge=-3.0, le=3.0)]
 Gamma = Annotated[float, Field(ge=0.25, le=4.0)]
 Contrast = Annotated[float, Field(ge=-1.0, le=1.0)]
+ChannelGain = Annotated[float, Field(ge=0.5, le=2.0)]
+Saturation = Annotated[float, Field(ge=0.0, le=2.0)]
 Strength = Annotated[float, Field(ge=0.0, le=1.0)]
 
 
@@ -30,6 +32,10 @@ class ImageParameters(BaseModel):
     contrast: Contrast = Field(
         default=0.0, description="对比度调节，0 为中性，正值增强对比度"
     )
+    red_gain: ChannelGain = Field(default=1.0, description="线性红通道增益")
+    green_gain: ChannelGain = Field(default=1.0, description="线性绿通道增益")
+    blue_gain: ChannelGain = Field(default=1.0, description="线性蓝通道增益")
+    saturation: Saturation = Field(default=1.0, description="饱和度倍率，0 为灰度")
     denoising: Strength = Field(default=0.0, description="降噪强度，0 为关闭")
     sharpening: Strength = Field(default=0.0, description="锐化强度，0 为关闭")
 

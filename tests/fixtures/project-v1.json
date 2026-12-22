@@ -122,6 +122,10 @@
         "exposure": 0.0,
         "gamma": 1.0,
         "contrast": 0.0,
+        "red_gain": 1.0,
+        "green_gain": 1.0,
+        "blue_gain": 1.0,
+        "saturation": 1.0,
         "denoising": 0.0,
         "sharpening": 0.0
     },
@@ -130,6 +134,10 @@
             "exposure": -3.0,
             "gamma": 0.25,
             "contrast": -1.0,
+            "red_gain": 0.5,
+            "green_gain": 0.5,
+            "blue_gain": 0.5,
+            "saturation": 0.0,
             "denoising": 0.0,
             "sharpening": 0.0
         },
@@ -137,6 +145,10 @@
             "exposure": 3.0,
             "gamma": 4.0,
             "contrast": 1.0,
+            "red_gain": 2.0,
+            "green_gain": 2.0,
+            "blue_gain": 2.0,
+            "saturation": 2.0,
             "denoising": 1.0,
             "sharpening": 1.0
         }
@@ -147,6 +159,10 @@
             "exposure": 0.5,
             "gamma": 1.6,
             "contrast": 0.45,
+            "red_gain": 1.0,
+            "green_gain": 1.0,
+            "blue_gain": 1.0,
+            "saturation": 1.0,
             "denoising": 0.35,
             "sharpening": 0.65
         },
@@ -164,6 +180,10 @@
                     "exposure": 0.0,
                     "gamma": 1.0,
                     "contrast": 0.0,
+                    "red_gain": 1.0,
+                    "green_gain": 1.0,
+                    "blue_gain": 1.0,
+                    "saturation": 1.0,
                     "denoising": 0.0,
                     "sharpening": 0.0
                 }
@@ -175,6 +195,10 @@
                         "exposure": -1.25,
                         "gamma": 1.6,
                         "contrast": 0.45,
+                        "red_gain": 1.0,
+                        "green_gain": 1.0,
+                        "blue_gain": 1.0,
+                        "saturation": 1.0,
                         "denoising": 0.35,
                         "sharpening": 0.65
                     }
@@ -185,6 +209,10 @@
                         "exposure": 0.5,
                         "gamma": 1.6,
                         "contrast": 0.45,
+                        "red_gain": 1.0,
+                        "green_gain": 1.0,
+                        "blue_gain": 1.0,
+                        "saturation": 1.0,
                         "denoising": 0.35,
                         "sharpening": 0.65
                     }
@@ -195,6 +223,10 @@
                         "exposure": 0.5,
                         "gamma": 1.6,
                         "contrast": -0.2,
+                        "red_gain": 1.0,
+                        "green_gain": 1.0,
+                        "blue_gain": 1.0,
+                        "saturation": 1.0,
                         "denoising": 0.35,
                         "sharpening": 0.65
                     }

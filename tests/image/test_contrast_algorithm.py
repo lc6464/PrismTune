@@ -45,7 +45,7 @@ class ContrastAlgorithmTests(unittest.TestCase):
 
     def test_validates_scalar_before_image_scan(self) -> None:
         source = np.full((4, 4, 3), 0.5, dtype=np.float32)
-        with patch("prismtune.image.algorithms.contrast.validate_rgb_array") as check:
+        with patch("prismtune.image.core.buffers.validate_rgb_array") as check:
             for bad, err in (
                 (True, TypeError),
                 ("0.5", TypeError),

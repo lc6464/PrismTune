@@ -207,7 +207,9 @@ def _denoise_source(source: np.ndarray, strength: float) -> np.ndarray:
     """为当前尺度生成可复用的降噪底图，关闭降噪时直接引用源图"""
     if strength == 0.0:
         return source
-    return apply_adjustments_in_place(source.copy(), ImageParameters(denoising=strength))
+    return apply_adjustments_in_place(
+        source.copy(), ImageParameters(denoising=strength)
+    )
 
 
 def _guard_adjustments(
@@ -223,7 +225,7 @@ def _guard_adjustments(
 
     分析尺度复用色调处理结果，逐档回退锐化与对比度。
     预览尺度从降噪底图重新渲染，采用粗步进减少复核次数。
-    接入白平衡和饱和度时，应将两项调节纳入候选渲染和新增裁剪检查，并确定超限时的回退顺序。
+    接入白平衡和饱和度建议时，应将两项调节纳入候选渲染和新增裁剪检查，并确定超限时的回退顺序。
     """
     exposure = parameters.exposure
     gamma = parameters.gamma
@@ -250,7 +252,7 @@ def _guard_adjustments(
     def render_candidate(strength: float) -> np.ndarray:
         """按当前色调与对比度选取可复用的底图，应用剩余调节"""
         # 仅当前序调节参数保持不变时，才能复用对应的中间图像
-        # 接入白平衡和饱和度时，需同步调整缓存生成位置与复用条件
+        # 接入白平衡和饱和度建议时，需同步调整缓存生成位置与复用条件
         if exposure == parameters.exposure and gamma == parameters.gamma:
             if before_sharpening is not None and contrast == parameters.contrast:
                 return render(before_sharpening, ImageParameters(sharpening=strength))
@@ -296,7 +298,9 @@ def _guard_adjustments(
                 reduced_for_gain = True
             if not clipping_ok:
                 reduced_for_clipping = True
-            sharpening = _step_down_strength(sharpening, SHARPENING_STEP, coarse=preview)
+            sharpening = _step_down_strength(
+                sharpening, SHARPENING_STEP, coarse=preview
+            )
 
     # 锐化关闭时先回退正向对比度，再收缩曝光与 Gamma，保留压缩动态范围的负对比度
     if sharpening == 0.0:
@@ -390,7 +394,7 @@ def suggest_parameters(
     denoising = suggest_denoising(base_noise, config.denoising, validate=False)
 
     # 在分析副本上只执行一次降噪，供后续色调搜索与分析尺度安全回退共用
-    # 接入白平衡后，分析与预览尺度应使用同一组通道增益
+    # 接入白平衡建议后，分析与预览尺度应使用同一组通道增益
     # 曝光与 Gamma 搜索应基于完成白平衡和降噪的分析图
     denoised = _denoise_source(analysis_source, denoising.denoising)
     tone = suggest_exposure_gamma(denoised, config.tone, validate=False)

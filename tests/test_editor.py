@@ -154,7 +154,9 @@ class SnapshotRecoveryTests(unittest.TestCase):
             _commit(editor, exposure=exposure)
         editor.undo(_revision(editor))
         snapshot = editor.set_suggestions(
-            SuggestedParameters(**ImageParameters(gamma=1.2).model_dump())
+            SuggestedParameters(
+                exposure=0.0, gamma=1.2, contrast=0.0, denoising=0.0, sharpening=0.0
+            )
         )
 
         recovered = ParameterEditor(snapshot=snapshot)
@@ -193,7 +195,9 @@ class SnapshotRecoveryTests(unittest.TestCase):
                         update={"history": history.model_copy(update=change)}
                     )
                 )
-        suggestions = SuggestedParameters(**ImageParameters().model_dump())
+        suggestions = SuggestedParameters(
+            exposure=0.0, gamma=1.0, contrast=0.0, denoising=0.0, sharpening=0.0
+        )
         invalid_suggestions = suggestions.model_copy(update={"gamma": 0.0})
         with self.assertRaises(ValidationError):
             ParameterEditor(
@@ -206,8 +210,10 @@ class SnapshotRecoveryTests(unittest.TestCase):
 class SnapshotSerializationTests(unittest.TestCase):
     def test_suggestion_roundtrip_distinguishes_unavailable_and_zero(self) -> None:
         for strength in (None, 0.0, 0.4):
-            values = ImageParameters().model_dump() | {"denoising": strength}
-            snapshot = ParameterEditor().set_suggestions(SuggestedParameters(**values))
+            suggestions = SuggestedParameters(
+                exposure=0.0, gamma=1.0, contrast=0.0, denoising=strength, sharpening=0.0
+            )
+            snapshot = ParameterEditor().set_suggestions(suggestions)
             restored = ParameterSnapshot.model_validate_json(snapshot.model_dump_json())
             self.assertEqual(restored.suggested_parameters.denoising, strength)
             self.assertEqual(ParameterEditor(snapshot=restored).snapshot, snapshot)

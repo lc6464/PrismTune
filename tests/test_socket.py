@@ -32,7 +32,9 @@ class SuggestionTests(unittest.IsolatedAsyncioTestCase):
         self.save = Mock()
         self.server = SocketServer(schedule_autosave=self.save)
         self.server.broadcast_project_state = AsyncMock()
-        self.values = SuggestedParameters(**ImageParameters(gamma=1.4).model_dump())
+        self.values = SuggestedParameters(
+            exposure=0.0, gamma=1.4, contrast=0.0, denoising=0.0, sharpening=0.0
+        )
 
     @asynccontextmanager
     async def pause_computation(self):
@@ -137,7 +139,9 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         # 编辑与预览测试使用已有建议，避免后台计算干扰广播及保存次数
         self.project.set_suggestions(
-            SuggestedParameters(**ImageParameters().model_dump())
+            SuggestedParameters(
+                exposure=0.0, gamma=1.0, contrast=0.0, denoising=0.0, sharpening=0.0
+            )
         )
         await self.server.activate_project(self.project)
         self.server.connections.add(self.connection)
@@ -384,7 +388,9 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
     async def test_recalculation_retains_last_result_until_success(self) -> None:
         method = "suggestions.recalculate"
         initial = self.project.editor.snapshot
-        updated = SuggestedParameters(**ImageParameters(gamma=1.5).model_dump())
+        updated = SuggestedParameters(
+            exposure=0.0, gamma=1.5, contrast=0.0, denoising=0.0, sharpening=0.0
+        )
         with (
             patch.object(
                 self.project, "compute_suggestions", side_effect=[RuntimeError, updated]

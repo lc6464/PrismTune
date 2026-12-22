@@ -7,13 +7,17 @@ from .algorithms import (
     adjust_contrast,
     adjust_exposure,
     adjust_gamma,
+    adjust_saturation,
+    adjust_white_balance,
     bilateral_filter,
     unsharp_mask,
     validate_bilateral_parameters,
     validate_contrast_parameters,
     validate_exposure_parameters,
     validate_gamma_parameters,
+    validate_saturation_parameters,
     validate_unsharp_parameters,
+    validate_white_balance_parameters,
 )
 from .core import validate_image, validate_rgb_array
 
@@ -60,8 +64,18 @@ def _run_pipeline(
     sharpen_amount: float,
 ) -> np.ndarray:
     """使用已映射的滤波参数，按固定顺序将各项调节写回工作图"""
+    # 先校正通道增益，再按校正后的颜色距离降噪
+    if (parameters.red_gain, parameters.green_gain, parameters.blue_gain) != (1, 1, 1):
+        working_image = adjust_white_balance(
+            working_image,
+            red_gain=parameters.red_gain,
+            green_gain=parameters.green_gain,
+            blue_gain=parameters.blue_gain,
+            output_buffer=working_image,
+            validate=False,
+        )
+
     # 在色调变换放大暗部噪声前执行双边滤波
-    # 接入白平衡时，渲染管线与建议管线都应先应用通道增益再降噪
     if parameters.denoising > 0.0:
         working_image = bilateral_filter(
             working_image,
@@ -90,11 +104,19 @@ def _run_pipeline(
         )
 
     # 对比度作用于色调变换后的通道值，保留越界值供后续处理
-    # 对比度会改变通道间的差值，接入饱和度时需联合检查色彩变化与通道越界
     if parameters.contrast != 0.0:
         working_image = adjust_contrast(
             working_image,
             contrast=parameters.contrast,
+            output_buffer=working_image,
+            validate=False,
+        )
+
+    # 对比度会改变通道间距，饱和度以调整后的加权灰度为基准
+    if parameters.saturation != 1.0:
+        working_image = adjust_saturation(
+            working_image,
+            saturation=parameters.saturation,
             output_buffer=working_image,
             validate=False,
         )
@@ -118,7 +140,7 @@ def render_image(
     validate_input: bool = True,
     in_place: bool = False,
 ) -> np.ndarray:
-    """按统一参数依次进行降噪、曝光、Gamma、对比度和锐化，返回标准图像
+    """按统一参数依次进行白平衡、降噪、曝光、Gamma、对比度、饱和度和锐化，返回标准图像
 
     输入为范围 [0, 1] 的 (H, W, 3) float32 sRGB 编码图像。
     validate_input 默认校验源图，关闭时由调用方保证源图符合上述约定。
@@ -136,6 +158,9 @@ def render_image(
 
     # 在图像扫描与分配前完成强度映射及各启用阶段的参数校验
     denoise_sigma_color, sharpen_amount = _map_detail_strengths(parameters)
+    validate_white_balance_parameters(
+        parameters.red_gain, parameters.green_gain, parameters.blue_gain
+    )
     if parameters.denoising > 0.0:
         validate_bilateral_parameters(
             _DENOISE_RADIUS, _DENOISE_SIGMA_SPACE, denoise_sigma_color
@@ -146,6 +171,8 @@ def render_image(
         validate_gamma_parameters(parameters.gamma)
     if parameters.contrast != 0.0:
         validate_contrast_parameters(parameters.contrast)
+    if parameters.saturation != 1.0:
+        validate_saturation_parameters(parameters.saturation)
     if parameters.sharpening > 0.0:
         validate_unsharp_parameters(_SHARPEN_SIGMA, sharpen_amount)
 

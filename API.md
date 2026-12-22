@@ -83,6 +83,10 @@
   "exposure": { "min": -3, "max": 3, "default": 0, "step": 0.05 },
   "gamma": { "min": 0.25, "max": 4, "default": 1, "step": 0.01 },
   "contrast": { "min": -1, "max": 1, "default": 0, "step": 0.01 },
+  "red_gain": { "min": 0.5, "max": 2, "default": 1, "step": 0.01 },
+  "green_gain": { "min": 0.5, "max": 2, "default": 1, "step": 0.01 },
+  "blue_gain": { "min": 0.5, "max": 2, "default": 1, "step": 0.01 },
+  "saturation": { "min": 0, "max": 2, "default": 1, "step": 0.01 },
   "denoising": { "min": 0, "max": 1, "default": 0, "step": 0.01 },
   "sharpening": { "min": 0, "max": 1, "default": 0, "step": 0.01 }
 }
@@ -180,7 +184,7 @@
 
 Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一个像素，同尺寸预览复用相同采样位置。
 
-导入后后台计算原图建议。`parameters.suggested_parameters` 为 `null` 表示尚无建议快照。有建议时各字段与当前参数对应，其中 `denoising` 为 `null` 表示噪声无法可靠估计，应用时保留当前降噪强度，`0` 表示建议关闭降噪。
+导入后后台计算原图建议。`parameters.suggested_parameters` 为 `null` 表示尚无建议快照。建议只包含曝光补偿、Gamma、对比度、降噪和锐化。应用全部建议时保留手动白平衡和饱和度。`denoising` 为 `null` 表示噪声无法可靠估计，应用时保留当前降噪强度，`0` 表示建议关闭降噪。
 
 建议更新保持编辑版本和历史不变。手动调节、撤销和重做均保留原图建议。
 
@@ -223,8 +227,14 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 | `exposure`   | −3 至 3 EV     | 0      |
 | `gamma`      | 0.25 至 4      | 1      |
 | `contrast`   | −1 至 1        | 0      |
+| `red_gain`   | 0.5 至 2       | 1      |
+| `green_gain` | 0.5 至 2       | 1      |
+| `blue_gain`  | 0.5 至 2       | 1      |
+| `saturation` | 0 至 2         | 1      |
 | `denoising`  | 0 至 1         | 0      |
 | `sharpening` | 0 至 1         | 0      |
+
+调节白平衡时，三个增益分别乘在线性 sRGB 的红、绿、蓝通道上。饱和度倍率缩放对比度调节后各编码通道相对加权灰度的偏差，0 输出灰度图。
 
 #### `import.prepare`
 

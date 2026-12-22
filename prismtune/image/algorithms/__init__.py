@@ -12,8 +12,12 @@ from .gaussian import gaussian_blur, gaussian_kernel_1d, validate_gaussian_param
 from .tone import (
     adjust_exposure,
     adjust_gamma,
+    adjust_saturation,
+    adjust_white_balance,
     validate_exposure_parameters,
     validate_gamma_parameters,
+    validate_saturation_parameters,
+    validate_white_balance_parameters,
 )
 from .unsharp import unsharp_mask, validate_unsharp_parameters
 
@@ -21,6 +25,8 @@ __all__ = [
     "adjust_contrast",
     "adjust_exposure",
     "adjust_gamma",
+    "adjust_saturation",
+    "adjust_white_balance",
     "bilateral_filter",
     "gaussian_blur",
     "gaussian_kernel_1d",
@@ -30,5 +36,7 @@ __all__ = [
     "validate_exposure_parameters",
     "validate_gamma_parameters",
     "validate_gaussian_parameters",
+    "validate_saturation_parameters",
     "validate_unsharp_parameters",
+    "validate_white_balance_parameters",
 ]

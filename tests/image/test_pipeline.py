@@ -1,4 +1,4 @@
-"""Image Render Pipeline 的末端裁剪和输入不变性测试。"""
+"""图像管线的执行顺序、末端裁剪和源图保护测试"""
 
 import unittest
 from unittest.mock import patch
@@ -16,10 +16,12 @@ from prismtune.image.pipeline import apply_adjustments_in_place, render_image
 from prismtune.models.parameters import ImageParameters
 
 STAGES = (
+    "adjust_white_balance",
     "bilateral_filter",
     "adjust_exposure",
     "adjust_gamma",
     "adjust_contrast",
+    "adjust_saturation",
     "unsharp_mask",
 )
 
@@ -35,7 +37,7 @@ def _random_image(seed: int, height: int = 7, width: int = 8) -> np.ndarray:
 
 
 def _patch_stages() -> dict[str, object]:
-    """替换四个阶段为恒等副本，只记录调用，便于检查跳过与顺序。"""
+    """用恒等变换记录各阶段的调用顺序"""
     return {
         name: patch(
             f"prismtune.image.pipeline.{name}",
@@ -59,6 +61,8 @@ class PipelineStageSelectionTests(unittest.TestCase):
 
     def test_each_enabled_stage_runs_alone(self) -> None:
         cases = {
+            "adjust_white_balance": ImageParameters(green_gain=1.1),
+            "adjust_saturation": ImageParameters(saturation=0.0),
             "bilateral_filter": ImageParameters(denoising=0.5),
             "adjust_exposure": ImageParameters(exposure=0.5),
             "adjust_gamma": ImageParameters(gamma=1.5),
@@ -96,6 +100,8 @@ class PipelineStageSelectionTests(unittest.TestCase):
             ImageParameters(
                 denoising=0.5,
                 sharpening=0.25,
+                red_gain=1.2,
+                saturation=1.3,
                 exposure=0.5,
                 gamma=1.5,
                 contrast=0.4,
@@ -115,6 +121,26 @@ class PipelineToneTests(unittest.TestCase):
         np.testing.assert_array_equal(rendered, source)
         self.assertFalse(np.shares_memory(rendered, source))
         np.testing.assert_array_equal(source, before)
+
+    def test_white_balance_preserves_highlights_until_exposure(self) -> None:
+        source = np.array([[[0.95, 0.5, 0.2]]], dtype=np.float32)
+        source.flags.writeable = False
+        params = ImageParameters(red_gain=2, blue_gain=0.5, exposure=-1)
+        expected = adjust_exposure(source, -1)
+        expected[..., 0] = source[..., 0]
+        expected[..., 2] = adjust_exposure(source, -2)[..., 2]
+        np.testing.assert_allclose(render_image(source, params), expected, atol=1e-6)
+
+    def test_saturation_preserves_luma_before_clipping(self) -> None:
+        source = np.array([[[1, 0, 0], [0, 1, 0], [0, 0, 1]]], dtype=np.float32)
+        gray = render_image(source, ImageParameters(saturation=0))
+        np.testing.assert_allclose(gray[0, :, 0], [0.2126, 0.7152, 0.0722], atol=1e-6)
+        np.testing.assert_array_equal(gray, np.broadcast_to(gray[..., :1], gray.shape))
+
+        vivid = apply_adjustments_in_place(source.copy(), ImageParameters(saturation=2))
+        np.testing.assert_allclose(vivid, 2 * source - gray, atol=1e-6)
+        self.assertLess(vivid.min(), 0)
+        self.assertGreater(vivid.max(), 1)
 
     def test_exposure_direction(self) -> None:
         source = np.array([[[0.2, 0.5, 0.8]]], dtype=np.float32)

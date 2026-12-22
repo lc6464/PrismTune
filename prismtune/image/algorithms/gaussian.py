@@ -11,11 +11,7 @@ import math
 import numpy as np
 from scipy import ndimage
 
-from ..core.validation import (
-    validate_buffer_overlap,
-    validate_image_buffer,
-    validate_rgb_array,
-)
+from ..core import prepare_output_buffer
 
 
 def validate_gaussian_parameters(sigma: float, radius: int | None = None) -> None:
@@ -80,22 +76,10 @@ def gaussian_blur(
     # 校验高斯尺度、RGB 中间数组和输出存储
     if validate:
         validate_gaussian_parameters(sigma)
-        validate_rgb_array(image)
-        if output_buffer is not None:
-            validate_image_buffer("output_buffer", output_buffer, image.shape)
-            validate_buffer_overlap(
-                "image",
-                image,
-                "output_buffer",
-                output_buffer,
-                allow_exact_overlap=True,
-            )
+    output_buffer = prepare_output_buffer(image, output_buffer, validate)
 
-    # 生成高斯核，准备承接两次卷积的输出数组
+    # 生成横向和纵向卷积共用的一维高斯核
     kernel = gaussian_kernel_1d(sigma, validate=False)
-    if output_buffer is None:
-        output_buffer = np.empty_like(image)
-
     # 由 SciPy 管理卷积读取缓冲，RGB 通道分别处理
     ndimage.convolve1d(image, kernel, axis=1, output=output_buffer, mode="mirror")
     return ndimage.convolve1d(

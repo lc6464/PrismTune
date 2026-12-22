@@ -4,11 +4,12 @@ import math
 
 import numpy as np
 
-from ..core.validation import (
+from ..core import (
+    copy_image,
     is_same_buffer,
+    prepare_output_buffer,
     validate_buffer_overlap,
     validate_image_buffer,
-    validate_rgb_array,
 )
 from .gaussian import gaussian_blur, validate_gaussian_parameters
 
@@ -46,34 +47,18 @@ def unsharp_mask(
     # 校验参数、RGB 中间数组及两类可选存储
     if validate:
         validate_unsharp_parameters(sigma, amount)
-        validate_rgb_array(image)
-        if output_buffer is not None:
-            validate_image_buffer("output_buffer", output_buffer, image.shape)
-            validate_buffer_overlap(
-                "image",
-                image,
-                "output_buffer",
-                output_buffer,
-                allow_exact_overlap=True,
-            )
-        if scratch_buffer is not None:
-            validate_image_buffer("scratch_buffer", scratch_buffer, image.shape)
-            validate_buffer_overlap("image", image, "scratch_buffer", scratch_buffer)
-            if output_buffer is not None:
-                validate_buffer_overlap(
-                    "output_buffer",
-                    output_buffer,
-                    "scratch_buffer",
-                    scratch_buffer,
-                )
+    output_buffer = prepare_output_buffer(image, output_buffer, validate)
 
-    # 准备输出，中性强度直接复制输入
-    if output_buffer is None:
-        output_buffer = np.empty_like(image)
+    # 临时缓冲区保存低频图，必须与原图和输出分别独立
+    if validate and scratch_buffer is not None:
+        validate_image_buffer("scratch_buffer", scratch_buffer, image.shape)
+        validate_buffer_overlap("image", image, "scratch_buffer", scratch_buffer)
+        validate_buffer_overlap(
+            "output_buffer", output_buffer, "scratch_buffer", scratch_buffer
+        )
+
     if amount == 0:
-        if not is_same_buffer(output_buffer, image):
-            np.copyto(output_buffer, image)
-        return output_buffer
+        return copy_image(image, output_buffer)
 
     # 原位锐化须保留增强前图像，低频和细节共用一份临时数组
     detail_buffer = scratch_buffer

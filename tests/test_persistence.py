@@ -132,7 +132,7 @@ class ProjectRoundTripTests(unittest.TestCase):
         project = ImageProject(
             self.source_bytes, parameter_snapshot=self.snapshot.parameters
         )
-        edited = _commit(project.editor, exposure=0.5)
+        edited = _commit(project.editor, exposure=0.5, blue_gain=1.2, saturation=0.8)
         saved = self._project_file(
             project.snapshot, metadata=self.metadata, updated_at=self.saved_at
         )

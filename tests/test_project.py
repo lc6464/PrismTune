@@ -17,6 +17,8 @@ from prismtune.image.algorithms import (
     adjust_contrast,
     adjust_exposure,
     adjust_gamma,
+    adjust_saturation,
+    adjust_white_balance,
     bilateral_filter,
     unsharp_mask,
 )
@@ -44,20 +46,18 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
     def test_suggestions_only_include_supported_parameters(self) -> None:
         """手动参数扩展后，建议仍只包含算法支持的字段"""
 
-        class ManualParameters(ImageParameters):
-            manual_only: float = 1.0
-
         project = ImageProject(self.data)
         with patch.object(project_module, "suggest_parameters") as suggest:
-            suggest.return_value.parameters = ManualParameters(
-                exposure=0.5, manual_only=1.2
+            suggest.return_value.parameters = ImageParameters(
+                exposure=0.5, red_gain=1.2, saturation=0.7
             )
             suggest.return_value.initial_denoising.is_available = False
             suggestions = project.compute_suggestions()
 
         self.assertEqual(suggestions.exposure, 0.5)
         self.assertIsNone(suggestions.denoising)
-        self.assertNotIn("manual_only", suggestions.model_dump())
+        self.assertNotIn("red_gain", suggestions.model_dump())
+        self.assertNotIn("saturation", suggestions.model_dump())
 
     def test_source_and_preview_have_distinct_resolutions(self) -> None:
         project = ImageProject(self.data)
@@ -328,6 +328,10 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
             ParameterUpdate(
                 expected_revision=0,
                 parameters={
+                    "red_gain": 1.25,
+                    "green_gain": 0.95,
+                    "blue_gain": 0.85,
+                    "saturation": 1.15,
                     "denoising": 0.2,
                     "exposure": 0.25,
                     "gamma": 1.1,
@@ -368,12 +372,14 @@ class ImageProjectTests(unittest.IsolatedAsyncioTestCase):
 
         # 逐步调用独立算子作为对照，避免预览和导出同时漏掉相同的处理阶段
         def reference(source: np.ndarray) -> np.ndarray:
+            result = adjust_white_balance(source, 1.25, 0.95, 0.85)
             result = bilateral_filter(
-                source, radius=2, sigma_space=2.0, sigma_color=0.2 * 0.2
+                result, radius=2, sigma_space=2.0, sigma_color=0.2 * 0.2
             )
             result = adjust_exposure(result, exposure=0.25)
             result = adjust_gamma(result, gamma=1.1)
             result = adjust_contrast(result, contrast=0.3)
+            result = adjust_saturation(result, 1.15)
             result = unsharp_mask(result, sigma=1.0, amount=0.4)
             return np.clip(result, 0.0, 1.0)
 

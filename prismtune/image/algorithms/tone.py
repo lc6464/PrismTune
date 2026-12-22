@@ -1,16 +1,11 @@
-"""sRGB 编码图像的曝光补偿与 Gamma 色调变换"""
+"""sRGB 编码图像的色调与颜色调节"""
 
 import math
 
 import numpy as np
 from colour.models import eotf_inverse_sRGB, eotf_sRGB, gamma_function
 
-from ..core.validation import (
-    is_same_buffer,
-    validate_buffer_overlap,
-    validate_image_buffer,
-    validate_rgb_array,
-)
+from ..core import copy_image, prepare_output_buffer, srgb_to_luma
 
 # Colour 转换保留 float64 计算精度，按行分块限制其临时数组规模
 _TRANSFORM_BLOCK_PIXELS = 65_536
@@ -37,6 +32,108 @@ def validate_gamma_parameters(gamma: float) -> None:
         raise ValueError("gamma 过小，倒数超出有限数值范围")
 
 
+def validate_white_balance_parameters(
+    red_gain: float, green_gain: float, blue_gain: float
+) -> None:
+    """校验白平衡的三个线性通道增益"""
+    for name, gain in (
+        ("red_gain", red_gain),
+        ("green_gain", green_gain),
+        ("blue_gain", blue_gain),
+    ):
+        if isinstance(gain, bool) or not isinstance(gain, (int, float)):
+            raise TypeError(f"{name} 必须是有限正数")
+        if not math.isfinite(gain) or gain <= 0:
+            raise ValueError(f"{name} 必须大于 0 且为有限值")
+
+
+def validate_saturation_parameters(saturation: float) -> None:
+    """校验饱和度倍率"""
+    if isinstance(saturation, bool) or not isinstance(saturation, (int, float)):
+        raise TypeError("saturation 必须是有限非负数")
+    if not math.isfinite(saturation) or saturation < 0:
+        raise ValueError("saturation 必须非负且为有限值")
+
+
+def _apply_linear_gain(
+    image: np.ndarray,
+    gain: float | tuple[float, float, float],
+    output_buffer: np.ndarray,
+) -> np.ndarray:
+    """在线性 sRGB 域应用统一曝光倍率或按 RGB 顺序分别缩放三个通道"""
+    block_rows = max(1, _TRANSFORM_BLOCK_PIXELS // image.shape[1])
+    # 每块独立解码、缩放、编码，完成后即可覆盖对应输入行
+    with np.errstate(over="raise", invalid="raise"):
+        for start_row in range(0, image.shape[0], block_rows):
+            image_block = image[start_row : start_row + block_rows]
+            linear_rgb = eotf_sRGB(image_block)
+            np.multiply(linear_rgb, gain, out=linear_rgb)
+            output_buffer[start_row : start_row + block_rows] = eotf_inverse_sRGB(
+                linear_rgb
+            ).astype(np.float32)
+    return output_buffer
+
+
+def adjust_white_balance(
+    image: np.ndarray,
+    red_gain: float = 1.0,
+    green_gain: float = 1.0,
+    blue_gain: float = 1.0,
+    *,
+    output_buffer: np.ndarray | None = None,
+    validate: bool = True,
+) -> np.ndarray:
+    """通过线性 RGB 通道增益调节白平衡
+
+    三个增益均为正数，1 表示保留对应通道。增益同时影响画面亮度。
+    输入与输出均为 sRGB 编码数组，保留高光越界值供后续曝光调节。
+    output_buffer 缺省时返回独立数组，传入 image 可原地处理。
+    validate 默认校验参数、图像和缓冲区，关闭时由调用方保证这些输入有效。
+    """
+    if validate:
+        validate_white_balance_parameters(red_gain, green_gain, blue_gain)
+    output_buffer = prepare_output_buffer(image, output_buffer, validate)
+    if red_gain == green_gain == blue_gain == 1:
+        return copy_image(image, output_buffer)
+
+    return _apply_linear_gain(image, (red_gain, green_gain, blue_gain), output_buffer)
+
+
+def adjust_saturation(
+    image: np.ndarray,
+    saturation: float = 1.0,
+    *,
+    output_buffer: np.ndarray | None = None,
+    validate: bool = True,
+) -> np.ndarray:
+    """在 sRGB 编码域缩放各通道相对加权灰度的偏差
+
+    倍率 0 输出灰度图，1 保留原色，大于 1 时增强色彩。
+    对比度已改变通道间距，倍率作用于调节后的画面，越界值留到管线末端裁剪。
+    output_buffer 缺省时返回独立数组，传入 image 可原地处理。
+    validate 默认校验参数、图像和缓冲区，关闭时由调用方保证这些输入有效。
+    """
+    if validate:
+        validate_saturation_parameters(saturation)
+    output_buffer = prepare_output_buffer(image, output_buffer, validate)
+    if saturation == 1:
+        return copy_image(image, output_buffer)
+
+    # 覆盖输入前先计算整块的加权灰度 Y′，按通道广播 Y′ + s(C − Y′)
+    block_rows = max(1, _TRANSFORM_BLOCK_PIXELS // image.shape[1])
+    for start_row in range(0, image.shape[0], block_rows):
+        rows = slice(start_row, start_row + block_rows)
+        luma = srgb_to_luma(image[rows], validate=False)[..., None]
+        block = output_buffer[rows]
+        if saturation == 0:
+            block[:] = luma
+        else:
+            np.subtract(image[rows], luma, out=block)
+            np.multiply(block, saturation, out=block)
+            np.add(block, luma, out=block)
+    return output_buffer
+
+
 def adjust_exposure(
     image: np.ndarray,
     exposure: float = 0.0,
@@ -57,37 +154,11 @@ def adjust_exposure(
     # 校验曝光参数、RGB 中间数组和输出存储
     if validate:
         validate_exposure_parameters(exposure)
-        validate_rgb_array(image)
-        if output_buffer is not None:
-            validate_image_buffer("output_buffer", output_buffer, image.shape)
-            validate_buffer_overlap(
-                "image",
-                image,
-                "output_buffer",
-                output_buffer,
-                allow_exact_overlap=True,
-            )
-
-    # 准备输出，中性曝光直接复制输入
-    if output_buffer is None:
-        output_buffer = np.empty_like(image)
+    output_buffer = prepare_output_buffer(image, output_buffer, validate)
     if exposure == 0:
-        if not is_same_buffer(output_buffer, image):
-            np.copyto(output_buffer, image)
-        return output_buffer
+        return copy_image(image, output_buffer)
 
-    gain = math.exp2(exposure)
-    block_rows = max(1, _TRANSFORM_BLOCK_PIXELS // image.shape[1])
-    # 每块独立解码、缩放、编码，完成后即可覆盖对应输入行
-    with np.errstate(over="raise", invalid="raise"):
-        for start_row in range(0, image.shape[0], block_rows):
-            image_block = image[start_row : start_row + block_rows]
-            linear_rgb = eotf_sRGB(image_block)
-            np.multiply(linear_rgb, gain, out=linear_rgb)
-            output_buffer[start_row : start_row + block_rows] = eotf_inverse_sRGB(
-                linear_rgb
-            ).astype(np.float32)
-    return output_buffer
+    return _apply_linear_gain(image, math.exp2(exposure), output_buffer)
 
 
 def adjust_gamma(
@@ -109,24 +180,9 @@ def adjust_gamma(
     # 校验 Gamma 及其倒数、RGB 中间数组和输出存储
     if validate:
         validate_gamma_parameters(gamma)
-        validate_rgb_array(image)
-        if output_buffer is not None:
-            validate_image_buffer("output_buffer", output_buffer, image.shape)
-            validate_buffer_overlap(
-                "image",
-                image,
-                "output_buffer",
-                output_buffer,
-                allow_exact_overlap=True,
-            )
-
-    # 准备输出，中性 Gamma 直接复制输入
-    if output_buffer is None:
-        output_buffer = np.empty_like(image)
+    output_buffer = prepare_output_buffer(image, output_buffer, validate)
     if gamma == 1:
-        if not is_same_buffer(output_buffer, image):
-            np.copyto(output_buffer, image)
-        return output_buffer
+        return copy_image(image, output_buffer)
 
     exponent = 1.0 / gamma
     block_rows = max(1, _TRANSFORM_BLOCK_PIXELS // image.shape[1])
