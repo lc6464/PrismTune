@@ -132,7 +132,7 @@ export function initializeExport({ connection, canExport, getMode, onStateChange
 		}
 		prepareExport();
 		exportViewNotice.hidden = getMode() === "result";
-		exportViewNotice.textContent = `导出使用当前编辑结果（版本 r${currentProject.parameters.revision}）`;
+		exportViewNotice.textContent = "导出使用当前编辑结果";
 		exportDialog.showModal();
 	});
 
@@ -166,8 +166,7 @@ export function initializeExport({ connection, canExport, getMode, onStateChange
 			return;
 		}
 		if (result.status !== "completed") {
-			const label = result.status === "queued" ? "等待导出" : "正在按原图分辨率导出";
-			exportStatus.textContent = `${label}（版本 r${task.revision}）`;
+			exportStatus.textContent = result.status === "queued" ? "等待导出" : "正在按原图分辨率导出";
 			updateButtons();
 			return;
 		}
@@ -266,7 +265,7 @@ export function initializeExport({ connection, canExport, getMode, onStateChange
 		active = task;
 		onStateChange();
 		exportStatus.removeAttribute("data-error");
-		exportStatus.textContent = `正在提交导出请求（版本 r${revision}）`;
+		exportStatus.textContent = "正在提交导出请求";
 		try {
 			const result = await connection.request("export.start", request);
 			if (active === task) {
