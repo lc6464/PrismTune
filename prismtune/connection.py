@@ -1,6 +1,7 @@
 """客户端写入权限与 WebSocket 消息发送"""
 
 import asyncio
+from urllib.parse import urlsplit
 
 from fastapi import WebSocket
 from pydantic import JsonValue
@@ -14,6 +15,24 @@ def can_write_project(connection: HTTPConnection) -> bool:
     # 控制权接入前仅允许本机导入和编辑
     client = connection.client
     return client is not None and client.host in {"127.0.0.1", "::1"}
+
+
+def can_start_agent(websocket: WebSocket) -> bool:
+    """校验模型调用的本机权限与浏览器来源"""
+    if not can_write_project(websocket):
+        return False
+    origin = websocket.headers.get("origin")
+    if origin is None:
+        # 本机非浏览器客户端可以省略 Origin
+        return True
+    try:
+        address = urlsplit(origin)
+    except ValueError:
+        return False
+    return (
+        address.scheme in {"http", "https"}
+        and address.netloc.lower() == websocket.headers.get("host", "").lower()
+    )
 
 
 class ClientConnection:

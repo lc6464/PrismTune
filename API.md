@@ -73,6 +73,11 @@
 | `project`               | 与 `project.get_state` 相同的项目快照，未打开项目时为 `null` |
 | `parameter_definitions` | 以参数名为键的调节定义                                       |
 | `export_formats`        | 以格式标识为键的可用编码选项                                 |
+| `agent_available`       | 当前连接是否可发起视觉对话                                   |
+| `agent_history_limit`   | 单个浏览器项目最多可保存的对话轮数                           |
+| `agent_history_bytes`   | 完整会话回放在控制面中的最大字节数                           |
+| `agent_busy`            | Agent 是否占用项目的参数编辑权                               |
+| `disk_project_id`       | 项目库中的稳定标识，当前项目未绑定时为 `null`                |
 
 #### `parameter_definitions`
 
@@ -152,7 +157,7 @@
 #### `project.get_state`
 
 - 参数：无
-- 返回：`{"project": ...}`，`project` 为当前项目状态快照，无活动项目时为 `null`
+- 返回：`{"project": ..., "agent_busy": false, "disk_project_id": null}`，无活动项目时 `project` 为 `null`
 
 | 快照字段            | 内容                                                                   |
 | ------------------- | ---------------------------------------------------------------------- |
@@ -268,6 +273,32 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 参数为 `{"export_id":"<UUID>"}`。成功返回 `{"export_id":"<UUID>","status":"cancelled"}`，仅撤销当前连接的等待。更换任务时先取消再提交。所有请求均主动取消后，等待任务立即移除，运行任务在处理阶段之间停止，工作线程结束后释放名额。
 
+#### `agent.start`
+
+- 参数：运行时项目标识 `project_id`、修图要求 `prompt`（最多 2,000 字符）、`provider`（`endpoint`、`model`、`api_key`）、可选的 `history`（已完成回合的原始消息数组，按轮分组，保留历史预览）
+- 返回：`{"turn_id":"<UUID>"}`
+- 受理后占用活动项目的参数与历史编辑权，后续通过 `agent.updated` 报告进度
+- 本轮使用前端提供的模型配置，服务端在回合结束后释放客户端与模型上下文
+
+#### `agent.cancel`
+
+- 参数：`turn_id`
+- 返回：`null`
+- 发起连接可停止对应回合。已提交的修改保留在项目历史中
+
+### 对话状态事件 `agent.updated`
+
+只向本轮发起连接发送。载荷包含 `turn_id` 和 `status`。
+
+| 状态            | 附加字段                                                                                   |
+| --------------- | ------------------------------------------------------------------------------------------ |
+| `thinking`      | `batch` 为本轮模型调用序号                                                                 |
+| `record`        | `entry` 为本轮归档的一条用户、助手或工具消息，供浏览器保存                                 |
+| `tool_started`  | `tool` 为工具名称                                                                          |
+| `tool_finished` | `tool`、可选的 `error` 或调参结果 `revision` 与 `changes`。每个实际修改项记录 `from`、`to` |
+| `completed`     | `answer` 为最终回答                                                                        |
+| `failed`        | `message` 为失败说明                                                                       |
+
 ### 导入状态事件 `import.updated`
 
 仅发送给申请连接，按 `import_id` 关联请求。事件与 HTTP 回执可能先后到达。
@@ -321,6 +352,7 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 | `FORBIDDEN`           | 客户端无项目写入权限                                    |
 | `LIBRARY_UNAVAILABLE` | 无法读取项目库目录                                      |
 | `PROJECT_CHANGED`     | 无活动项目或项目标识已变化                              |
+| `AGENT_BUSY`          | 对话正在运行并占用编辑权，或导入期间请求发起对话        |
 | `REVISION_CONFLICT`   | 预期版本与当前版本不一致，`payload.revision` 为当前版本 |
 | `FILE_TOO_LARGE`      | 文件超过上传大小限制                                    |
 | `IMPORT_IN_PROGRESS`  | 已有上传申请或正在导入图像                              |
@@ -332,7 +364,7 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 ### 项目状态事件
 
-项目切换、有效编辑、建议计算状态变化或预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
+项目切换、有效编辑、建议状态、预览与 Agent 编辑权变化时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
 
 同一版本可收到多次更新。`preview` 为 `null` 时等待预览，若 `preview_failed` 为 `true` 则可调用 `preview.retry`。重试开始时仅向请求方返回响应，渲染结束后广播结果。预览就绪后使用快照中的 `preview_key` 获取图像。
 
@@ -341,7 +373,9 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
   "type": "event",
   "event": "project.state",
   "payload": {
-    "project": null
+    "project": null,
+    "agent_busy": false,
+    "disk_project_id": null
   }
 }
 ```

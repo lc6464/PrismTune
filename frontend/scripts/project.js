@@ -30,6 +30,9 @@ export class ProjectClient extends EventTarget {
 
 	/** @type {ProjectSnapshot | null} */
 	#snapshot = null;
+	#diskProjectId = null;
+	#agentBusy = false;
+	#localAgentBusy = false;
 
 	// 每次换图或重连后重新建立提交上下文
 	/** @type {{id: string, revision: number, pending: Promise<void>} | null} */
@@ -42,6 +45,8 @@ export class ProjectClient extends EventTarget {
 		connection.addEventListener("statuschange", () => {
 			this.#session = null;
 			this.#snapshot = null;
+			this.#diskProjectId = null;
+			this.#agentBusy = false;
 		});
 		connection.addEventListener("message", event => {
 			const message = /** @type {MessageEvent} */ (event).data;
@@ -50,9 +55,9 @@ export class ProjectClient extends EventTarget {
 			}
 			if (message.event === "session.initialized") {
 				this.dispatchEvent(new CustomEvent("initialized", { detail: message.payload }));
-				this.#update(message.payload.project);
+				this.#update(message.payload);
 			} else if (message.event === "project.state") {
-				this.#update(message.payload.project);
+				this.#update(message.payload);
 			}
 		});
 	}
@@ -62,11 +67,30 @@ export class ProjectClient extends EventTarget {
 		return this.#snapshot;
 	}
 
+	/** 项目库中已绑定的稳定标识 */
+	get diskProjectId() {
+		return this.#diskProjectId;
+	}
+
+	/** 当前项目的参数编辑权是否由 Agent 占用 */
+	get agentBusy() {
+		// 发起端立即锁定，服务端状态同步其他连接和重连后的页面
+		return this.#agentBusy || this.#localAgentBusy;
+	}
+
+	/** 在等待服务端广播时同步发起端的编辑锁 */
+	setLocalAgentBusy(busy) {
+		if (this.#localAgentBusy !== busy) {
+			this.#localAgentBusy = busy;
+			this.dispatchEvent(new Event("editingchange"));
+		}
+	}
+
 	/**
 	 * 应用服务端快照，同一版本的预览变化也会触发更新
-	 * @param {ProjectSnapshot | null} project - 当前活动项目
+	 * @param {{project: ProjectSnapshot | null, agent_busy: boolean, disk_project_id: string | null}} state - 完整项目状态
 	 */
-	#update(project) {
+	#update({ project, agent_busy, disk_project_id }) {
 		if (!project) {
 			this.#session = null;
 		} else if (this.#session?.id !== project.project_id) {
@@ -80,6 +104,8 @@ export class ProjectClient extends EventTarget {
 			this.#session.revision = Math.max(this.#session.revision, project.parameters.revision);
 		}
 		this.#snapshot = project;
+		this.#diskProjectId = disk_project_id;
+		this.#agentBusy = agent_busy;
 		this.dispatchEvent(new Event("change"));
 	}
 
@@ -122,7 +148,7 @@ export class ProjectClient extends EventTarget {
 			if (session === this.#session && ["PROJECT_CHANGED", "REVISION_CONFLICT"].includes(error.cause?.code)) {
 				const state = await this.#connection.request("project.get_state");
 				if (session === this.#session) {
-					this.#update(state.project);
+					this.#update(state);
 				}
 			}
 			throw error;

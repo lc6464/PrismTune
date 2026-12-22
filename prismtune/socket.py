@@ -13,7 +13,9 @@ from uuid import UUID, uuid4
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import TypeAdapter, ValidationError
 
-from .connection import ClientConnection, can_write_project
+from .agent import TURN_TIMEOUT, AgentError, AgentService
+from .agent_tools import AgentTools
+from .connection import ClientConnection, can_start_agent, can_write_project
 from .editor import ParameterEditor, RevisionConflictError
 from .exports import ExportError, ExportJob, ExportManager
 from .image.io import (
@@ -24,8 +26,10 @@ from .image.io import (
     ImageDecodeError,
     ImageEncoder,
 )
+from .models.agent import AGENT_HISTORY_BYTES, AGENT_HISTORY_LIMIT, AgentStart
 from .models.parameters import ImageParameters
 from .models.persistence import ProjectFile
+from .models.project import ProjectSnapshot
 from .models.requests import (
     ExportRequest,
     HistoryRestore,
@@ -34,7 +38,7 @@ from .models.requests import (
 )
 from .models.snapshot import ParameterSnapshot
 from .models.socket import SocketEvent, SocketRequest
-from .project import ImageProject
+from .project import ImageProject, PreviewResult
 from .project_storage import ProjectStorage
 
 type SocketHandler = Callable[[ClientConnection, SocketRequest], Awaitable[None]]
@@ -59,6 +63,18 @@ class ImageImport:
         self.size = size
         # 上传开始时撤销过期定时器，文件接收完成后由后台任务接管
         self.expiry: asyncio.TimerHandle | None = None
+        self.task: asyncio.Task[None] | None = None
+
+
+class AgentTurn:
+    """一轮对话的发起连接、活动项目和编辑版本"""
+
+    def __init__(self, connection: ClientConnection, project: ImageProject) -> None:
+        self.id = uuid4()
+        self.connection = connection
+        self.project = project
+        # 初始版本用于首次读图和提交，只有本轮成功提交才推进此版本
+        self.revision = project.editor.snapshot.revision
         self.task: asyncio.Task[None] | None = None
 
 
@@ -99,6 +115,8 @@ class SocketServer:
         )
         self._schedule_autosave = schedule_autosave
         self._suggestion_task: asyncio.Task[None] | None = None
+        # 活动回合的对象身份同时作为参数编辑权的凭据
+        self._agent_turn: AgentTurn | None = None
 
         # 每次渲染独享一个取消信号，下一轮直接读取活动项目的最新参数
         self._preview_task: asyncio.Task[None] | None = None
@@ -116,6 +134,8 @@ class SocketServer:
             "export.cancel": self.handle_export_cancel,
             "project.get_state": self.handle_project_get_state,
             "project.list": self.handle_project_list,
+            "agent.start": self.handle_agent_start,
+            "agent.cancel": self.handle_agent_cancel,
             "parameters.set": self._edit_handler(
                 ParameterUpdate, ParameterEditor.commit
             ),
@@ -206,6 +226,7 @@ class SocketServer:
         """切换到已生成首帧的项目并向客户端发布状态"""
         if self.exports.busy:
             raise RuntimeError("导出期间无法切换项目")
+        self.stop_agent()
         self.exports.clear()
         if self._preview_cancel is not None:
             self._preview_cancel.set()
@@ -318,6 +339,8 @@ class SocketServer:
         connection: ClientConnection,
         project_id: UUID,
         request: T,
+        *,
+        agent_turn: AgentTurn | None = None,
     ) -> ParameterSnapshot:
         """在活动项目上同步执行参数或历史操作，返回提交后的快照
 
@@ -325,6 +348,9 @@ class SocketServer:
         有效变更触发自动保存、项目状态广播和预览调度。
         """
         project = self._get_writable_project(connection, project_id)
+        # 只有当前对话可以在占用编辑权期间提交，迟到的已取消任务也会被拦截
+        if self._agent_turn is not agent_turn:
+            raise AgentError("Agent 正在编辑，请等待本轮结束或先停止对话")
 
         # 在同一事件循环内完成版本校验与提交，编辑器在状态不变时返回原快照
         editor = project.editor
@@ -340,6 +366,188 @@ class SocketServer:
             self._preview_cancel.set()
         self.schedule_preview()
         return current
+
+    async def handle_agent_start(
+        self, connection: ClientConnection, request: SocketRequest
+    ) -> None:
+        """受理视觉对话并占用活动项目的参数编辑权"""
+        try:
+            if not can_start_agent(connection.websocket):
+                raise PermissionError("当前站点无权调用 Agent")
+            command = AgentStart.model_validate(request.payload or {})
+            project = self._get_writable_project(connection, command.project_id)
+        except ValidationError as error:
+            field = error.errors(include_input=False)[0]["loc"][:1]
+            message = (
+                "对话历史无效或超出大小上限，请从末轮开始删除"
+                if field == ("history",)
+                else "请检查修图要求和模型设置"
+            )
+            await connection.send_failure(request.id, "INVALID_PARAMS", message)
+            return
+        except PermissionError as error:
+            await connection.send_failure(request.id, "FORBIDDEN", str(error))
+            return
+        except LookupError as error:
+            await connection.send_failure(request.id, "PROJECT_CHANGED", str(error))
+            return
+        if self._agent_turn is not None or self.active_import is not None:
+            await connection.send_failure(
+                request.id, "AGENT_BUSY", "正在对话或导入图片，请稍后重试"
+            )
+            return
+
+        # 先占用编辑权再发送回合标识，客户端收到响应后才能关联进度和归档消息
+        turn = AgentTurn(connection, project)
+        self._agent_turn = turn
+        self._schedule_broadcast()
+        await connection.send_response(request.id, {"turn_id": str(turn.id)})
+        if self._agent_turn is turn:
+            turn.task = asyncio.create_task(self._run_agent(turn, command))
+
+    async def handle_agent_cancel(
+        self, connection: ClientConnection, request: SocketRequest
+    ) -> None:
+        """停止当前连接发起的指定对话"""
+        turn = self._agent_turn
+        if (
+            turn is not None
+            and turn.connection is connection
+            and (request.payload or {}).get("turn_id") == str(turn.id)
+        ):
+            self.stop_agent()
+        # 已自然结束的对话也可以安全停止
+        await connection.send_response(request.id)
+
+    def stop_agent(self) -> asyncio.Task[None] | None:
+        """收回活动对话的编辑权并取消后台等待"""
+        turn = self._agent_turn
+        if turn is None:
+            return None
+        # 同步解除旧回合的提交资格，再让后台任务清理模型请求
+        self._agent_turn = None
+        if turn.task is not None:
+            turn.task.cancel()
+        self._schedule_broadcast()
+        return turn.task
+
+    async def _run_agent(self, turn: AgentTurn, command: AgentStart) -> None:
+        """运行视觉对话并向发起方报告终态
+
+        整轮共用一个截止时间，结束时关闭本轮模型连接并释放编辑权。
+        """
+
+        async def report(status: str, **fields) -> None:
+            """向回合发起方推送进度、归档消息或终态"""
+            if status not in {"completed", "failed"} and self._agent_turn is not turn:
+                raise asyncio.CancelledError
+            await self._notify(
+                turn.connection,
+                SocketEvent(
+                    event="agent.updated",
+                    payload={"turn_id": str(turn.id), "status": status, **fields},
+                ),
+            )
+            if turn.connection not in self.connections:
+                raise asyncio.CancelledError
+
+        try:
+            async with asyncio.timeout(TURN_TIMEOUT):
+                tools = AgentTools(
+                    partial(self._read_agent_frame, turn),
+                    partial(self._apply_agent_parameters, turn),
+                )
+                image = await tools.read_image("current")
+                # 回放前保留历史中实际出现的字段，续聊沿用已有的消息前缀
+                history = [
+                    [
+                        message.model_dump(mode="json", exclude_unset=True)
+                        for message in round_
+                    ]
+                    for round_ in command.history
+                ]
+                agent = AgentService.from_provider(command.provider)
+                try:
+                    answer = await agent.run(
+                        command.prompt,
+                        image,
+                        history,
+                        tools.execute,
+                        report,
+                    )
+                finally:
+                    await agent.close()
+                result = {"status": "completed", "answer": answer}
+        except (AgentError, LookupError, PermissionError) as error:
+            result = {"status": "failed", "message": str(error)}
+        except TimeoutError:
+            result = {"status": "failed", "message": "本轮对话超时，请重试"}
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # 模型连接由浏览器配置，异常正文可能包含服务地址或上游数据
+            logging.getLogger(__name__).error("视觉对话失败")
+            result = {"status": "failed", "message": "视觉对话失败，请稍后重试"}
+        finally:
+            # 旧回合清理时只释放自己的编辑权，新的回合可以已经开始
+            if self._agent_turn is turn:
+                self._agent_turn = None
+                self._schedule_broadcast()
+        if turn.connection in self.connections:
+            await report(**result)
+
+    def _apply_agent_parameters(self, turn: AgentTurn, fields: dict) -> dict:
+        """通过活动对话的编辑权提交参数并返回实际改动"""
+        before = turn.project.editor.snapshot.current_parameters.model_dump()
+        command = ParameterUpdate(expected_revision=turn.revision, parameters=fields)
+        state = self.apply_edit(
+            ParameterEditor.commit,
+            turn.connection,
+            turn.project.project_id,
+            command,
+            agent_turn=turn,
+        )
+        # 后续工具沿用本次提交确认的版本，继续读取结果或补调
+        turn.revision = state.revision
+        changes = {
+            key: {"from": before[key], "to": value}
+            for key, value in state.current_parameters.model_dump().items()
+            if value != before[key]
+        }
+        return {"revision": state.revision, "changes": changes}
+
+    async def _read_agent_frame(
+        self, turn: AgentTurn, source: str
+    ) -> tuple[ProjectSnapshot, PreviewResult]:
+        """读取同一版本的预览图和指标，当前帧未就绪时等待现有渲染"""
+        project = self._get_writable_project(turn.connection, turn.project.project_id)
+        if (
+            source == "current"
+            and self._preview_task is not None
+            and not project.preview_ready
+        ):
+            # 停止对话只取消等待，已提交参数的预览继续生成
+            await asyncio.shield(self._preview_task)
+        # 渲染等待期间可能已换图或停止对话，取帧前重新核对身份和版本
+        if self._agent_turn is not turn:
+            raise AgentError("本轮对话已停止")
+        self._get_writable_project(turn.connection, project.project_id)
+        snapshot = project.snapshot
+        if snapshot.parameters.revision != turn.revision:
+            raise AgentError("项目参数已更新，请重新发起对话")
+        key = (
+            "original"
+            if source == "original"
+            else (
+                snapshot.preview.preview_key if snapshot.preview is not None else None
+            )
+        )
+        preview = (
+            project.get_preview(project.project_id, key) if key is not None else None
+        )
+        if preview is None:
+            raise AgentError("当前预览尚未就绪，请等待预览完成或重试渲染")
+        return snapshot, preview
 
     def _notify_autosave(self, project: ImageProject) -> None:
         """登记已绑定项目的文件快照，由持久化层防抖写入"""
@@ -429,11 +637,18 @@ class SocketServer:
         """构造项目状态响应与事件共用的 JSON 载荷"""
         # JSON 模式将历史中的 UUID 等类型转换为可直接发送的值
         return {
+            "agent_busy": self._agent_turn is not None,
+            "disk_project_id": (
+                str(self.active_project.disk_project.project_id)
+                if self.active_project is not None
+                and self.active_project.disk_project is not None
+                else None
+            ),
             "project": (
                 self.active_project.snapshot.model_dump(mode="json")
                 if self.active_project is not None
                 else None
-            )
+            ),
         }
 
     async def broadcast_project_state(self) -> None:
@@ -499,6 +714,8 @@ class SocketServer:
                 str(error),
                 {"revision": error.current_revision},
             )
+        except AgentError as error:
+            await connection.send_failure(request.id, "AGENT_BUSY", str(error))
         except ExportError as error:
             await connection.send_failure(request.id, error.code, str(error))
         except EncoderUnavailableError as error:
@@ -562,6 +779,9 @@ class SocketServer:
                 {
                     "parameter_definitions": self._parameter_definitions,
                     "export_formats": self._export_formats,
+                    "agent_available": can_start_agent(websocket),
+                    "agent_history_limit": AGENT_HISTORY_LIMIT,
+                    "agent_history_bytes": AGENT_HISTORY_BYTES,
                     **self._build_project_state_payload(),
                 },
             )
@@ -612,6 +832,11 @@ class SocketServer:
             pass
         finally:
             self.connections.discard(connection)
+            if (
+                self._agent_turn is not None
+                and self._agent_turn.connection is connection
+            ):
+                self.stop_agent()
             self.exports.disconnect(connection)
             pending = self.active_import
             if pending is not None and pending.connection is connection:

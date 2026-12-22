@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from io import BytesIO
 from pathlib import Path
 from uuid import UUID
@@ -41,13 +41,20 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-        """启动时在工作线程建立项目库索引"""
+        """启动项目库并在应用退出时停止 Agent"""
         try:
             await asyncio.to_thread(socket_server.storage.list_projects)
         except OSError:
             # 目录暂时不可读时仍可编辑内存项目，下次访问项目库时重试
             logging.getLogger(__name__).exception("初始化项目库失败")
-        yield
+        try:
+            yield
+        finally:
+            # 等待活动回合退出并关闭模型连接
+            task = socket_server.stop_agent()
+            if task is not None:
+                with suppress(asyncio.CancelledError):
+                    await task
 
     app = FastAPI(title="PrismTune", lifespan=lifespan)
     frontend = FrontendFiles(directory=FRONTEND_DIR, html=True)

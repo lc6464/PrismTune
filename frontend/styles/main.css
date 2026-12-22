@@ -724,6 +724,39 @@ fieldset small button:disabled {
 	border-right: 0;
 }
 
+#agent article+article {
+	margin-top: 12px;
+}
+
+#agent [role="log"]>div+div {
+	margin-top: 16px;
+}
+
+#agent details fieldset {
+	display: grid;
+	gap: 6px;
+	margin: 8px 0 0;
+	padding: 0;
+	border: 0;
+}
+
+#agent details input {
+	display: block;
+	width: 100%;
+}
+
+#agent article p {
+	margin: 4px 0 0;
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+}
+
+#agent form p {
+	margin: 0;
+	color: var(--muted);
+	font-size: 11px;
+}
+
 form {
 	display: grid;
 	gap: 10px;

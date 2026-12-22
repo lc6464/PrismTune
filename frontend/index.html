@@ -10,6 +10,10 @@
 	<link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
 	<link rel="stylesheet" href="styles/main.css" />
 	<link rel="modulepreload" href="scripts/main.js" />
+	<link rel="modulepreload" href="scripts/agent.js" />
+	<link rel="modulepreload" href="scripts/agent-provider.js" />
+	<link rel="modulepreload" href="scripts/agent-store.js" />
+	<link rel="modulepreload" href="scripts/agent-transcript.js" />
 	<link rel="modulepreload" href="scripts/analysis.js" />
 	<link rel="modulepreload" href="scripts/export.js" />
 	<link rel="modulepreload" href="scripts/history.js" />
@@ -173,14 +177,25 @@
 		<aside id="agent" aria-label="Agent">
 			<header>
 				<h2>Agent</h2>
-				<span>尚未接入</span>
+				<span role="status">正在连接</span>
 			</header>
 			<div class="panel-content">
-				<p>暂无对话</p>
+				<div role="log" aria-label="修图对话记录"></div>
 			</div>
 			<form aria-label="Agent 对话">
-				<label>修图要求<textarea rows="3" placeholder="Agent 服务尚未接入" disabled></textarea></label>
+				<details>
+					<summary>模型设置</summary>
+					<fieldset>
+						<label>接口地址<input name="endpoint" type="url" required /></label>
+						<label>模型名称<input name="model" required /></label>
+						<label>API Key<input name="api_key" type="password" required autocomplete="off" /></label>
+					</fieldset>
+				</details>
+				<p>发送时，所选模型服务会收到图像预览、必要指标和对话上下文。</p>
+				<label>修图要求<textarea rows="3" maxlength="2000" required disabled></textarea></label>
 				<button type="submit" disabled>发送</button>
+				<button type="button" hidden>停止</button>
+				<button type="button" data-delete-round disabled>删除末轮</button>
 			</form>
 		</aside>
 	</div>
