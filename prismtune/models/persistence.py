@@ -130,24 +130,25 @@ class ParameterBounds(_FileModel):
         )
 
 
+def validate_project_name(value: object) -> str:
+    """命名确认与文件校验共用的项目显示名称约束"""
+    if not isinstance(value, str):
+        raise TypeError("项目名称必须是文本")
+    name = value.strip()
+    if not 1 <= len(name) <= 128 or not name.isprintable():
+        raise ValueError("项目名称须为 1 至 128 个可打印字符")
+    return name
+
+
 class ProjectSummary(_FileModel):
     """项目库中用于显示、按名称查重和匹配原图的磁盘项目摘要"""
 
     project_id: UUID
-    name: str
+    name: Annotated[str, AfterValidator(validate_project_name)]
     created_at: _UtcDatetime
     updated_at: _UtcDatetime
     source_format: SourceFormat
     source_image: SourceImageInfo
-
-    @field_validator("name")
-    @classmethod
-    def _validate_name(cls, value: str) -> str:
-        """去除项目名称首尾空白并校验显示文本"""
-        name = value.strip()
-        if not 1 <= len(name) <= 128 or not name.isprintable():
-            raise ValueError("项目名称须为 1 至 128 个可打印字符")
-        return name
 
 
 class ProjectLibrary(_FileModel):
@@ -156,6 +157,16 @@ class ProjectLibrary(_FileModel):
     projects: tuple[ProjectSummary, ...]
     unavailable: tuple[UUID, ...]
     limit: int
+
+    @property
+    def full(self) -> bool:
+        """不可用项目仍占用项目库名额"""
+        return len(self.projects) + len(self.unavailable) >= self.limit
+
+    def has_name(self, name: str) -> bool:
+        """按发布时的大小写规则检查已经校验的显示名称"""
+        key = name.casefold()
+        return any(item.name.casefold() == key for item in self.projects)
 
     def matching_source(self, digest: str) -> tuple[ProjectSummary, ...]:
         """从本次列表中找出使用同一份原图的项目"""

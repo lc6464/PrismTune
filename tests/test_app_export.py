@@ -1,11 +1,10 @@
-"""异步图像导入、导出与附件下载测试"""
+"""异步图像导出、预览缓存与基础上传协议测试"""
 
 import asyncio
 import threading
 import unittest
-from collections.abc import Awaitable, Callable
 from hashlib import sha256
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import imagecodecs
@@ -13,150 +12,35 @@ import numpy as np
 
 from prismtune import app as app_module
 from prismtune import exports
-from prismtune import socket as socket_module
-from prismtune.connection import ClientConnection
+from prismtune import imports as imports_module
 from prismtune.image.io import MAX_INPUT_BYTES, EncoderInitializationError
 from prismtune.models.requests import ParameterUpdate, RevisionRequest
-from prismtune.models.socket import SocketRequest
 from prismtune.project import ImageProject
+from tests.app_helpers import AppTestCase, asgi_request
 
 
-async def _asgi_request(
-    asgi_app,
-    method: str,
-    path: str,
-    *,
-    body: bytes = b"",
-    headers: dict[str, str] | None = None,
-    client: tuple[str, int] = ("127.0.0.1", 50000),
-    on_body: Callable[[], Awaitable[None]] | None = None,
-) -> tuple[int, dict[str, str], bytes]:
-    """直接调用 ASGI 应用，避免引入额外 HTTP 测试依赖"""
-    raw_headers = [
-        (key.lower().encode("latin-1"), value.encode("latin-1"))
-        for key, value in (headers or {}).items()
-    ]
-    scope = {
-        "type": "http",
-        "asgi": {
-            "version": "3.0",
-            "spec_version": "2.4",
-        },
-        "http_version": "1.1",
-        "method": method.upper(),
-        "scheme": "http",
-        "path": path,
-        "raw_path": path.encode("ascii"),
-        "query_string": b"",
-        "headers": raw_headers,
-        "client": client,
-        "server": ("127.0.0.1", 6127),
-    }
-    sent = False
-
-    async def receive():
-        nonlocal sent
-        if not sent:
-            sent = True
-            return {"type": "http.request", "body": body, "more_body": False}
-        return {"type": "http.disconnect"}
-
-    status_code = 500
-    response_headers: dict[str, str] = {}
-    chunks: list[bytes] = []
-
-    async def send(message):
-        nonlocal status_code
-        if message["type"] == "http.response.start":
-            status_code = message["status"]
-            response_headers.update(
-                {
-                    key.decode("latin-1").lower(): value.decode("latin-1")
-                    for key, value in message.get("headers", [])
-                }
-            )
-        elif message["type"] == "http.response.body":
-            if on_body is not None:
-                await on_body()
-            chunks.append(message.get("body", b""))
-
-    await asgi_app(scope, receive, send)
-    return status_code, response_headers, b"".join(chunks)
-
-
-def _make_png16_bytes(width: int = 1600, height: int = 120) -> tuple[bytes, np.ndarray]:
-    """生成超过预览上限的 16 位 RGB PNG 测试字节与原始像素数组"""
-    x = np.linspace(0, 65535, width, dtype=np.float32)
-    y = np.linspace(0, 65535, height, dtype=np.float32)
-    r = np.rint(np.broadcast_to(x[None, :], (height, width))).astype(np.uint16)
-    g = np.rint(np.broadcast_to(y[:, None], (height, width))).astype(np.uint16)
-    b = ((r.astype(np.uint32) + g.astype(np.uint32)) // 2).astype(np.uint16)
-    pixels = np.stack([r, g, b], axis=-1)
-    return bytes(imagecodecs.png_encode(pixels, level=6)), pixels
-
-
-class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.png16_bytes, cls.png16_pixels = _make_png16_bytes()
-
-    async def _create_app_with_project(self):
-        app = app_module.create_app()
-        await app.state.socket_server.activate_project(ImageProject(self.png16_bytes))
-        if suggestions := app.state.socket_server._suggestion_task:
-            await suggestions
-        if broadcast := app.state.socket_server._broadcast_task:
-            await broadcast
-        project = app.state.socket_server.active_project
-        assert project is not None
-        return app, project
-
-    def _connect(self, app, host="127.0.0.1"):
-        """将该连接收到的响应和事件按发送顺序交给测试读取"""
-        messages = asyncio.Queue()
-
-        socket = Mock()
-        socket.client.host = host
-        socket.send_json = AsyncMock(side_effect=messages.put)
-        connection = ClientConnection(socket)
-        app.state.socket_server.connections.add(connection)
-        return connection, messages
-
-    async def _request(self, app, client, method="export.start", **fields):
-        server = app.state.socket_server
-        connection, messages = client
-        if method == "export.start":
-            fields = {
-                "project_id": str(server.active_project.project_id),
-                "expected_revision": 0,
-                "format": "PNG",
-                **fields,
-            }
-        request = SocketRequest(type="request", id="1", method=method, payload=fields)
-        await server.handlers[method](connection, request)
-        return messages.get_nowait()
-
+class ExportHttpTests(AppTestCase):
     async def test_preview_cache_validation(self) -> None:
         app, project = await self._create_app_with_project()
         path = f"/api/projects/{project.project_id}/preview/original"
-        status, headers, data = await _asgi_request(app, "GET", path)
+        status, headers, data = await asgi_request(app, "GET", path)
         self.assertEqual(status, 200)
         etag = f'"{sha256(data).hexdigest()}"'
         self.assertEqual(headers["etag"], etag)
         self.assertEqual(headers["cache-control"], "private, max-age=3600")
         for candidate in (etag, f'"old", W/{etag}', "*"):
-            status, cached, body = await _asgi_request(
+            status, cached, body = await asgi_request(
                 app, "GET", path, headers={"If-None-Match": candidate}
             )
             self.assertEqual((status, body), (304, b""))
             self.assertEqual(cached["etag"], etag)
             self.assertEqual(cached["cache-control"], headers["cache-control"])
 
-        status, _, body = await _asgi_request(
+        status, _, body = await asgi_request(
             app, "GET", path, headers={"If-None-Match": '"old"'}
         )
         self.assertEqual((status, body), (200, data))
-        status, missing, _ = await _asgi_request(
+        status, missing, _ = await asgi_request(
             app,
             "GET",
             path.replace("original", "0" * 64),
@@ -180,7 +64,7 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
 
         path = f"/api/projects/{project_id}/exports/{export_id}"
         self.assertEqual(
-            (await _asgi_request(app, "GET", path, client=("192.0.2.1", 1)))[0], 403
+            (await asgi_request(app, "GET", path, client=("192.0.2.1", 1)))[0], 403
         )
 
         # 模拟附件分块发送中切换项目，旧下载仍应完整
@@ -191,10 +75,10 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         with patch.object(app_module, "_EXPORT_CHUNK_BYTES", 1024):
-            status, headers, content = await _asgi_request(
+            status, headers, content = await asgi_request(
                 app, "GET", path, on_body=switch
             )
-        self.assertEqual((await _asgi_request(app, "GET", path))[0], 404)
+        self.assertEqual((await asgi_request(app, "GET", path))[0], 404)
         self.assertEqual(status, 200)
         self.assertEqual(headers["content-type"], "image/png")
         self.assertEqual(headers["cache-control"], "no-store")
@@ -342,16 +226,6 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(a[1].empty() and b[1].empty())
         self.assertFalse(server.exports._cache)
 
-    async def _upload(self, app, path, data, **headers):
-        status, _, _ = await _asgi_request(
-            app,
-            "POST",
-            path,
-            body=data,
-            headers={"content-type": "application/octet-stream", **headers},
-        )
-        return status
-
     async def test_import_reservation_and_expiry(self) -> None:
         app, _ = await self._create_app_with_project()
         client = self._connect(app)
@@ -366,7 +240,7 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(large["code"], "FILE_TOO_LARGE")
 
-        with patch.object(socket_module, "_UPLOAD_START_TIMEOUT", 0):
+        with patch.object(imports_module, "_UPLOAD_START_TIMEOUT", 0):
             response = await self._request(app, client, "import.prepare", size=1)
         self.assertEqual(
             (await self._request(app, client))["code"], "IMPORT_IN_PROGRESS"
@@ -374,7 +248,7 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.01)
         path = "/api/imports/" + response["payload"]["import_id"]
         self.assertEqual(await self._upload(app, path, b"x"), 409)
-        self.assertIsNone(app.state.socket_server.active_import)
+        self.assertIsNone(app.state.socket_server.imports.active)
 
     async def test_upload_validation_and_failed_decode_keep_project(self) -> None:
         app, project = await self._create_app_with_project()
@@ -393,70 +267,19 @@ class ExportHttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self._upload(app, path, data), 409)
         event = await asyncio.wait_for(client[1].get(), 5)
         self.assertEqual(event["event"], "import.updated")
+        self.assertEqual(event["payload"]["status"], "awaiting_name")
+        confirm = await self._request(
+            app,
+            client,
+            "import.confirm",
+            import_id=event["payload"]["import_id"],
+            name="坏图",
+        )
+        self.assertTrue(confirm["success"], confirm)
+        event = await asyncio.wait_for(client[1].get(), 5)
         self.assertEqual(event["payload"]["code"], "DECODE_FAILED")
         self.assertIs(server.active_project, project)
-        self.assertIsNone(server.active_import)
-
-    async def test_import_holds_slot_until_publish(self) -> None:
-        app = app_module.create_app()
-        server = app.state.socket_server
-        client = self._connect(app)
-        response = await self._request(
-            app, client, "import.prepare", size=len(self.png16_bytes)
-        )
-        import_id = response["payload"]["import_id"]
-        started, release = threading.Event(), threading.Event()
-        broadcast_started, publish = asyncio.Event(), asyncio.Event()
-        broadcast = server.broadcast_project_state
-
-        def create_project(data):
-            started.set()
-            if not release.wait(5):
-                raise TimeoutError
-            return ImageProject(data)
-
-        async def wait_to_publish():
-            broadcast_started.set()
-            await asyncio.wait_for(publish.wait(), 5)
-            await broadcast()
-
-        with (
-            patch.object(socket_module, "ImageProject", side_effect=create_project),
-            patch.object(
-                server, "broadcast_project_state", side_effect=wait_to_publish
-            ),
-        ):
-            try:
-                status = await self._upload(
-                    app, f"/api/imports/{import_id}", self.png16_bytes
-                )
-                self.assertEqual(status, 202)
-                self.assertTrue(await asyncio.to_thread(started.wait, 5))
-                self.assertIsNone(server.active_project)
-                release.set()
-                await asyncio.wait_for(broadcast_started.wait(), 5)
-                busy = await self._request(app, client, "import.prepare", size=1)
-                self.assertEqual(busy["code"], "IMPORT_IN_PROGRESS")
-            finally:
-                release.set()
-                publish.set()
-            await asyncio.wait_for(server.active_import.task, 5)
-
-        first = client[1].get_nowait()
-        self.assertEqual(first["event"], "project.state")
-        event = first
-        while event["event"] == "project.state":
-            event = client[1].get_nowait()
-        self.assertEqual(event["event"], "import.updated")
-        self.assertEqual(
-            event["payload"],
-            {
-                "import_id": import_id,
-                "status": "completed",
-                "project_id": first["payload"]["project"]["project_id"],
-            },
-        )
-        self.assertIsNone(server.active_import)
+        self.assertIsNone(server.imports.active)
 
 
 if __name__ == "__main__":

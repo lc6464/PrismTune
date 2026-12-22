@@ -278,6 +278,19 @@ main section>header {
 	overflow-wrap: anywhere;
 }
 
+#save-error:not(:empty),
+#creation-warning:not(:empty) {
+	padding: 6px 16px;
+	border-bottom: 1px solid var(--border);
+	background: var(--subtle);
+	color: var(--red);
+}
+
+#name-error {
+	color: var(--red);
+}
+
+#name-dialog,
 #export-dialog {
 	width: min(360px, calc(100vw - 24px));
 	padding: 0;
@@ -287,27 +300,32 @@ main section>header {
 	color: var(--text);
 }
 
+#name-form,
 #export-form {
 	display: block;
 	padding: 0;
 	border-top: 0;
 }
 
+#name-dialog::backdrop,
 #export-dialog::backdrop {
 	background: rgb(0 0 0 / 45%);
 }
 
+#name-dialog header,
 #export-dialog header {
 	padding: 12px 16px;
 	border-bottom: 1px solid var(--border);
 }
 
+.name-fields,
 .export-fields {
 	display: grid;
 	gap: 12px;
 	padding: 14px 16px;
 }
 
+.name-fields label,
 .export-fields label {
 	display: grid;
 	gap: 4px;
@@ -330,6 +348,7 @@ main section>header {
 	display: none;
 }
 
+#project-name,
 .export-fields select,
 .export-fields input[type="number"] {
 	width: 100%;
@@ -341,6 +360,7 @@ main section>header {
 	font: inherit;
 }
 
+#name-dialog footer,
 #export-dialog footer {
 	display: flex;
 	justify-content: flex-end;
@@ -350,6 +370,7 @@ main section>header {
 	background: var(--subtle);
 }
 
+#name-confirm:enabled,
 #export-confirm:enabled {
 	color: var(--blue);
 	border-color: var(--blue);

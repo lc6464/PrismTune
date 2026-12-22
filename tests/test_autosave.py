@@ -250,3 +250,65 @@ class ProjectAutosaveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.failures), 1)
         self.assertEqual(self.read_saved(), latest)
         self.assertIsNone(self.autosave.unresolved_error)
+
+    async def test_project_registration_failure_and_clean_flush(self) -> None:
+        # 干净项目切换刷新不得重新捕获快照
+        with patch.object(
+            self.project, "capture_file", wraps=self.project.capture_file
+        ) as capture:
+            self.assertTrue(await self.autosave.flush_project(self.project))
+            capture.assert_not_called()
+        self.assertEqual(
+            self.autosave.state_for(self.project),
+            {"status": "saved", "unresolved_error": None},
+        )
+
+        # 较早快照落盘成功不能清除更新修改的登记失败，直至覆盖它的快照写入成功
+        self.edit(1.1)
+        self.assertTrue(self.autosave.schedule_project(self.project))
+        self.edit(1.2)
+        with (
+            self.assertLogs("prismtune.autosave", level="ERROR"),
+            patch.object(self.project, "capture_file", side_effect=ValueError),
+        ):
+            self.assertFalse(self.autosave.schedule_project(self.project))
+            self.assertFalse(await self.autosave.flush_project(self.project))
+        await self.autosave.flush()
+        self.assertEqual(
+            self.autosave.state_for(self.project),
+            {
+                "status": "failed",
+                "unresolved_error": {
+                    "code": "SAVE_SNAPSHOT_FAILED",
+                    "message": "无法记录最新编辑状态，请重新保存",
+                },
+            },
+        )
+        self.assertEqual(self.read_saved().parameters.current_parameters.gamma, 1.1)
+
+        latest = self.edit(1.3)
+        self.assertTrue(self.autosave.schedule_project(self.project))
+        pending_state = self.autosave.state_for(self.project)
+        self.assertEqual(pending_state["status"], "pending")
+        self.assertEqual(
+            pending_state["unresolved_error"]["code"], "SAVE_SNAPSHOT_FAILED"
+        )
+        self.assertTrue(await self.autosave.flush_project(self.project))
+        self.assertEqual(
+            self.autosave.state_for(self.project),
+            {"status": "saved", "unresolved_error": None},
+        )
+        self.assertEqual(self.read_saved().parameters, latest.parameters)
+
+    async def test_close_project_flushes_earlier_edit_when_recapture_fails(self) -> None:
+        first = self.edit(1.1)
+        self.assertTrue(self.autosave.schedule_project(self.project))
+        self.edit(1.2)
+        with (
+            self.assertLogs("prismtune.autosave", level="ERROR"),
+            patch.object(self.project, "capture_file", side_effect=ValueError),
+        ):
+            self.assertFalse(self.autosave.schedule_project(self.project))
+            await self.autosave.close_project(self.project)
+        self.assertEqual(self.read_saved().parameters, first.parameters)
+        self.assertEqual(self.autosave.state_for(self.project)["status"], "failed")

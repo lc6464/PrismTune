@@ -14,6 +14,7 @@ from starlette.staticfiles import NotModifiedResponse
 from starlette.types import Scope
 
 from .connection import can_write_project
+from .project_storage import ProjectStorage
 from .socket import SocketServer
 
 _EXPORT_CHUNK_BYTES = 64 * 1024
@@ -35,19 +36,23 @@ class FrontendFiles(StaticFiles):
         return response
 
 
-def create_app() -> FastAPI:
+def create_app(*, project_root: Path = Path("data/projects")) -> FastAPI:
     """创建共享同一活动项目和项目库的 HTTP 与 WebSocket 应用"""
-    socket_server = SocketServer()
+    storage = ProjectStorage(project_root)
+    socket_server = SocketServer(storage=storage)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-        """启动时在工作线程建立项目库索引"""
+        """启动时建立项目库索引，正常退出时刷新已提交的修改"""
         try:
             await asyncio.to_thread(socket_server.storage.list_projects)
         except OSError:
-            # 目录暂时不可读时仍可编辑内存项目，下次访问项目库时重试
+            # 目录暂时不可读时允许应用启动，下次访问项目库时重试
             logging.getLogger(__name__).exception("初始化项目库失败")
-        yield
+        try:
+            yield
+        finally:
+            await socket_server.close()
 
     app = FastAPI(title="PrismTune", lifespan=lifespan)
     frontend = FrontendFiles(directory=FRONTEND_DIR, html=True)
@@ -68,16 +73,14 @@ def create_app() -> FastAPI:
 
     @app.post("/api/imports/{import_id}", tags=["project"], status_code=202)
     async def upload_image(import_id: UUID, request: Request) -> Response:
-        """按一次性申请接收原始文件，完整接收后交给后台创建项目"""
+        """按一次性申请接收原始文件，完整接收后交给后台查重并等待命名"""
         if not can_write_project(request):
             raise HTTPException(403, "当前仅支持本机导入图像")
 
         # 首次匹配即消费申请，后续请求无法复用同一标识
-        pending = socket_server.active_import
-        if pending is None or pending.id != import_id or pending.expiry is None:
+        pending = socket_server.imports.begin_upload(import_id)
+        if pending is None:
             raise HTTPException(409, "上传申请已失效，请重新导入")
-        pending.expiry.cancel()
-        pending.expiry = None
         try:
             if request.headers.get("content-type") != "application/octet-stream":
                 raise HTTPException(415, "请以 application/octet-stream 上传原始文件")
@@ -96,6 +99,8 @@ def create_app() -> FastAPI:
                     raise HTTPException(422, "上传文件不完整")
                 data = buffer.getvalue()
 
+            if not socket_server.imports.is_active(pending):
+                raise HTTPException(409, "上传申请已失效")
             pending.task = asyncio.create_task(
                 socket_server.process_import(pending, data)
             )
@@ -107,7 +112,7 @@ def create_app() -> FastAPI:
         finally:
             # HTTP 中断或校验失败时立即释放，受理后由后台任务负责释放
             if pending.task is None:
-                socket_server.release_import(pending)
+                socket_server.imports.release(pending)
 
     @app.get("/api/projects/{project_id}/preview/{preview_key}", tags=["project"])
     async def get_preview(

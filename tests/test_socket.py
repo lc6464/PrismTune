@@ -5,6 +5,8 @@ import json
 import unittest
 from contextlib import asynccontextmanager
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
@@ -20,6 +22,7 @@ from prismtune.models.parameters import ImageParameters, SuggestedParameters
 from prismtune.models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from prismtune.models.socket import SocketRequest
 from prismtune.project import ImageProject
+from prismtune.project_storage import ProjectStorage
 from prismtune.socket import SocketServer
 
 
@@ -29,8 +32,9 @@ class SuggestionTests(unittest.IsolatedAsyncioTestCase):
             Image.new("RGB", (32, 32)).save(data, "PNG")
             self.project = ImageProject(data.getvalue())
         self.project.disk_project = self.project.create_file("测试").summary
-        self.save = Mock()
-        self.server = SocketServer(schedule_autosave=self.save)
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.server = SocketServer(storage=ProjectStorage(root))
+        self.save = self.enterContext(patch.object(self.server.autosave, "schedule"))
         self.server.broadcast_project_state = AsyncMock()
         self.values = SuggestedParameters(
             exposure=0.0, gamma=1.4, contrast=0.0, denoising=0.0, sharpening=0.0
@@ -126,8 +130,11 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
             Image.new("RGB", (32, 32)).save(data, "PNG")
             self.project = ImageProject(data.getvalue())
         self.project.disk_project = self.project.create_file("编辑").summary
-        self.schedule_autosave = Mock()
-        self.server = SocketServer(schedule_autosave=self.schedule_autosave)
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.server = SocketServer(storage=ProjectStorage(root))
+        self.schedule_autosave = self.enterContext(
+            patch.object(self.server.autosave, "schedule")
+        )
         self.connection = ClientConnection(
             WebSocket(
                 {"type": "websocket", "client": ("127.0.0.1", 12345)}, Mock(), Mock()
@@ -227,7 +234,7 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_autosave_scheduling_error_preserves_committed_state(self) -> None:
         self.schedule_autosave.side_effect = RuntimeError
-        with self.assertLogs("prismtune.socket", level="ERROR"):
+        with self.assertLogs("prismtune.autosave", level="ERROR"):
             result = self.server.apply_edit(
                 ParameterEditor.commit,
                 self.connection,
@@ -285,7 +292,7 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         )
         response = json.loads(send.call_args.args[0]["text"])
         self.assertIn("import_id", response["payload"])
-        self.assertIsNone(self.server.active_import)
+        self.assertIsNone(self.server.imports.active)
 
     async def test_edit_and_history_requests_over_websocket(self) -> None:
         baseline = str(self.project.editor.snapshot.history.baseline.id)

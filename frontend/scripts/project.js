@@ -31,6 +31,9 @@ export class ProjectClient extends EventTarget {
 	/** @type {ProjectSnapshot | null} */
 	#snapshot = null;
 
+	/** @type {{status: string, unresolved_error: {code: string, message: string} | null} | null} */
+	#save = null;
+
 	// 每次换图或重连后重新建立提交上下文
 	/** @type {{id: string, revision: number, pending: Promise<void>} | null} */
 	#session = null;
@@ -42,6 +45,7 @@ export class ProjectClient extends EventTarget {
 		connection.addEventListener("statuschange", () => {
 			this.#session = null;
 			this.#snapshot = null;
+			this.#save = null;
 		});
 		connection.addEventListener("message", event => {
 			const message = /** @type {MessageEvent} */ (event).data;
@@ -50,9 +54,9 @@ export class ProjectClient extends EventTarget {
 			}
 			if (message.event === "session.initialized") {
 				this.dispatchEvent(new CustomEvent("initialized", { detail: message.payload }));
-				this.#update(message.payload.project);
+				this.#update(message.payload);
 			} else if (message.event === "project.state") {
-				this.#update(message.payload.project);
+				this.#update(message.payload);
 			}
 		});
 	}
@@ -62,11 +66,23 @@ export class ProjectClient extends EventTarget {
 		return this.#snapshot;
 	}
 
-	/**
-	 * 应用服务端快照，同一版本的预览变化也会触发更新
-	 * @param {ProjectSnapshot | null} project - 当前活动项目
-	 */
-	#update(project) {
+	/** 当前连接可见的保存状态，未绑定时为空 */
+	get save() {
+		return this.#save;
+	}
+
+	/** 切换前等待已登记的编辑，失败或换图时由调用方取消本次切换 */
+	async waitForEdits() {
+		const session = this.#session;
+		await session?.pending;
+		if (session !== this.#session) {
+			throw new Error("项目已切换或连接已断开");
+		}
+	}
+
+	/** 首连、广播和冲突恢复共用完整状态，保存进度独立于编辑版本 */
+	#update({ project, save }) {
+		this.#save = save ?? null;
 		if (!project) {
 			this.#session = null;
 		} else if (this.#session?.id !== project.project_id) {
@@ -122,7 +138,7 @@ export class ProjectClient extends EventTarget {
 			if (session === this.#session && ["PROJECT_CHANGED", "REVISION_CONFLICT"].includes(error.cause?.code)) {
 				const state = await this.#connection.request("project.get_state");
 				if (session === this.#session) {
-					this.#update(state.project);
+					this.#update(state);
 				}
 			}
 			throw error;

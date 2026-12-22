@@ -26,7 +26,7 @@ git branch recover/project-management-eac37de eac37de15fea46c7d72d8505e0fda07d49
 
 ## 项目管理交接
 
-**当前边界**　应用已接入异步导入、内存编辑和 `project.list`。上传成功后直接激活内存项目，尚未接入命名确认、首次落盘、自动保存和从列表打开。导入流程以 [API 文档](API.md) 为准，目录结构以 [ProjectStorage](prismtune/project_storage.py) 为准。项目计划中的旧上传路径和目录示例待更新。
+**当前边界**　已接入上传后命名、首次创建、切换前刷新、自动保存、失败提示和 `project.list`。从列表打开、手动保存、同源恢复与覆盖仍待接入。导入流程以 [API 文档](API.md) 为准，目录结构以 [ProjectStorage](prismtune/project_storage.py) 为准。项目计划中的旧上传路径和目录示例待更新。
 
 | 共享入口 | B 负责 | A 负责 |
 | --- | --- | --- |
@@ -38,7 +38,7 @@ git branch recover/project-management-eac37de eac37de15fea46c7d72d8505e0fda07d49
 
 ### 已有入口
 
-默认应用只导入到内存。项目库位于启动目录下的 `data/projects`，应用内复用 `server.storage`。每个项目目录用磁盘 UUID 命名，仅包含 `project.json` 和 `original.{ext}`。原图文件名取 `ProjectFile.source_filename`。项目名用于显示，去掉首尾空白后为 1～128 个可打印字符，按 casefold 判重。
+默认应用在用户确认名称后创建磁盘项目。项目库位于启动目录下的 `data/projects`，应用内复用 `server.storage`。每个项目目录用磁盘 UUID 命名，仅包含 `project.json` 和 `original.{ext}`。原图文件名取 `ProjectFile.source_filename`。项目名用于显示，去掉首尾空白后为 1～128 个可打印字符，按 casefold 判重。
 
 - 参照 `SocketServer.handle_project_list` 与 API.md 的 `project.list`。客户端通过 `connection.request("project.list")` 读取 projects、unavailable、limit 和 active_project_id。两组长度相加得到已用数量。列表 ID 用于磁盘操作，编辑、预览和导出使用 `project.get_state` 中的运行时 ID。
 - `library = await asyncio.to_thread(server.storage.list_projects)` 后用 `library.matching_source(digest)` 得到同源项目。摘要取自服务器收到的原图字节。列表只检查 JSON 和文件属性，打开、覆盖时还须读取和验证原图。
@@ -66,29 +66,35 @@ project = await asyncio.to_thread(ImageProject.from_file, saved, data)
 await server.activate_project(project)
 ```
 
-在 `create_app()` 内组装同一个 ProjectStorage 和同步回调，传给 `SocketServer(storage=storage, schedule_autosave=schedule_autosave)`。回调签名是 `schedule_autosave(file: ProjectFile) -> None`。只登记传入的不可变快照，实际刷新时执行 `await asyncio.to_thread(storage.save_project, file)`。手动保存可用 `project.capture_file()`。尚未绑定磁盘身份的预览项目不会触发保存。
+`create_app()` 创建唯一的 `ProjectStorage` 并传给 `SocketServer(storage=storage)`。服务端用同一实例构造 `ProjectAutosave`。编辑与建议发布在事件循环中同步调用 `autosave.schedule_project(project)`，切换前和正常关闭分别通过 `autosave.flush_project(project)` 与 `autosave.close_project(project)` 完成补登记和刷新，实际写入由保存对象在工作线程调用 `storage.save_project()`。未绑定的内存项目仍可编辑和预览。
+
+同步回调安排合并广播，实际发送时再读取最新保存状态。每次失败独立通知有写权限的连接，发送前固定本次打开的运行时身份和磁盘身份。公共状态不增加磁盘名称和标识。重新登记只清除补登记需求，未解决错误保留至新的完整快照成功写入。首次创建的根目录同步警告通过导入结果单独说明。
 
 启动时 lifespan 在工作线程建立内存摘要索引。列表、同源匹配、重名与容量检查复用索引。创建、保存、改名与删除统一使用同一个存储实例，磁盘发布后同步索引。保存前只读取目标 JSON，核对文件完整性与项目绑定。外部修改项目库后重启服务。
 
 覆盖时从已核验的原图创建全新 ImageProject，赋予目标的 `saved.summary`，用 `capture_file()` 取得新状态，调用 `save_project` 后再激活。按原图重新计算建议时统一使用 `ImageProject.set_suggestions`。手动调色扩展后仍保存完整快照，建议字段可能少于手动参数。
 
-### 接入顺序
+### 导入与切换
 
-1. 先走通命名、创建、自动保存、重启后从列表打开。再接重复上传选择、重命名和删除。项目包排在完整编辑流程之后。
-2. 复用 `import.prepare` 和 `POST /api/imports/{import_id}`。在 `SocketServer.process_import` 构造 `ImageProject` 前，按服务端收到的原图字节计算 SHA-256 并查重。用浏览器文件名去掉最后一个扩展名预填项目名。所有新图确认命名后才解码、生成首帧、创建磁盘项目并激活。
-   等待选择期间沿用 `ImageImport` 和原申请标识，仅暂存上传字节和匹配信息。将名额释放延后至选择处理结束，取消、等待超时或等待期间断线也要释放。建议等待时限为 120 秒，与上传开始时限分开。
-3. 同源列表顶部可改名新建，下方每个项目均可恢复或覆盖。覆盖二次确认后才发送命令，返回保留输入。核对原图摘要，复用原图、磁盘 UUID、名称与创建时间，重建中性参数、基线和建议。
-4. 打开和导入共用名额，读取原图前检查导出互斥。恢复当前项目时保留现状。活动项目禁删。上传预申请和实际创建时均检查容量，达到容量时禁止上传，仍可打开、编辑、删除和导出。
+- `import.prepare` 查询容量后，重新核对连接、权限、导入及导出名额，检查和占用之间不让出事件循环。上传开始、文件接收、等待命名分别限时 15、120、120 秒。
+- HTTP 接收原图后，服务端计算 SHA-256 并查重，浏览器去掉文件名的最后一个扩展名预填名称。发送 `awaiting_name` 前建立等待。先确认项目名称再解码并创建项目。重名保留上传及用户输入，发布时发现重名则解除切换保护并重新等待。关闭期间不进入新的交互等待。
+- 客户端通过 `ProjectClient.waitForEdits()` 等待本标签页已排队的编辑。先前编辑失败、断线或项目身份变化时不自动确认。HTTP 202 可能晚于命名事件，保留已进入的状态。
+- 确认受理时锁定退出中的运行时项目，暂停其编辑、历史及后台建议发布。必要时补登记后刷新全部在途和待写快照。切换失败后恢复原项目，重新调度暂停期间已完成的建议。新项目激活后可立即发布自己的建议，即使广播尚未结束。
 
 ### 保存时序
 
-- 服务正常关闭时复用 `prismtune/app.py` 中 `create_app()` 定义的 `lifespan`。接入自动保存后，将 `yield` 放入 `try`，在 `finally` 中等待同一自动保存实例完成最终刷新。先停止接收新快照并撤销防抖定时器，等待正在进行的写入，再保存剩余的最新快照。刷新失败时记录项目标识和异常。
-- 编辑和建议更新都会触发保存。建议可能在同一 revision 下更新，防抖保留最后一份快照。预览生成、缩放和查看原图无需保存。
-- 约 750 ms 防抖，同一项目串行写入。写入过程中有更新时再写最后一份。手动保存、Ctrl+S、切换项目和服务正常关闭时刷新。浏览器断开后继续保存。
-- 切换前暂停旧项目的编辑与建议提交，排空写入。覆盖当前项还要撤销旧防抖，防止旧写入覆盖新状态。失败时恢复待保存状态并允许重试。
+- 编辑和建议更新都会触发保存。建议可能在同一 revision 下更新，按登记先后保留最新快照。预览生成、缩放和查看原图无需保存。
+- 约 750 ms 防抖，同一项目串行写入。写入中有更新时再写最后一份。浏览器断开后继续保存。切换干净项目不重写文件。
+- 正常关闭时 `lifespan` 在 `finally` 中等待 `SocketServer.close()`。停止新提交、取消命名等待、等待已受理的创建，再由 `autosave.close_project(project)` 补登记并完成最终刷新。即使补登记失败，也要最终刷新已登记的修改。失败日志包含磁盘项目标识和异常。
+
+### 后续接入顺序
+
+1. 从列表打开。请求使用 `disk_project_id`，结果中的 `project_id` 仍为运行时标识。打开任务单独持有引用，与导入共用名额判断，导出也检查该名额。仅上传申请具有 HTTP 上传资格。打开当前项目时保留现状，容量已满仍可打开。
+2. 手动保存和 Ctrl+S。重新捕获后立即刷新，保存失败不能连带丢弃排队的后续独立编辑。请求超时按结果未知处理，重连后以完整保存状态为准。
+3. 同源恢复与覆盖、重命名和删除。覆盖需二次确认，复用原图、磁盘 UUID、名称与创建时间，排空旧写入后重建中性参数、基线和建议。禁止删除当前项目。项目包排在完整编辑流程之后。
 
 ### 联调验收
 
 1. 首批先用真实照片确认命名并编辑，撤销一步，等待建议完成后正常关闭服务。重启后从列表免上传打开并重做。核对磁盘 UUID 保持不变、运行时 ID 已更新、历史游标和建议生成时间正确、原图字节未变。
 2. 在防抖期间切换项目，模拟写入失败并重试。验证失败后仍可继续编辑原项目，重试保存的是最新快照。覆盖当前项目后等待旧任务结束，确认旧历史不会重新出现。
-3. 调色接入后，修改颜色再应用全部建议。仅应用有值的建议，保留手动颜色参数和有效的零值。保存重开后核对预览、历史与导出结果。
+3. 调色接入后，修改颜色再应用全部建议。仅应用有值的建议，保留手动颜色参数和有效的零值。保存重开后核对预览、历史 ID、重做分支和原图，再继续调节并导出原始分辨率照片。检查双标签页同步、浏览器控制台和窄屏布局。

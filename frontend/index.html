@@ -18,6 +18,7 @@
 	<link rel="modulepreload" href="scripts/parameters.js" />
 	<link rel="modulepreload" href="scripts/preview.js" />
 	<link rel="modulepreload" href="scripts/project.js" />
+	<link rel="modulepreload" href="scripts/project-management.js" />
 	<link rel="modulepreload" href="scripts/socket.js" />
 	<link rel="modulepreload" href="scripts/viewer.js" />
 	<script type="module" src="scripts/main.js"></script>
@@ -30,6 +31,8 @@
 		<p id="service-status" role="status" aria-live="polite" data-state="pending">正在连接服务</p>
 		<button type="button" disabled title="项目保存尚未接入">保存项目</button>
 	</header>
+	<p id="save-error" role="alert"></p>
+	<p id="creation-warning" role="alert"></p>
 	<nav aria-label="工作区面板">
 		<button type="button" data-panel="editor" aria-controls="editor" aria-pressed="true">预览</button>
 		<button type="button" data-panel="parameters" aria-controls="parameters" aria-pressed="false">参数</button>
@@ -45,7 +48,6 @@
 				<section aria-label="项目操作">
 					<h3>项目</h3>
 					<div class="file-actions">
-						<button type="button" disabled title="项目创建尚未接入">新建项目</button>
 						<button type="button" disabled title="项目读取尚未接入">打开项目</button>
 						<input type="file"
 							accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif,.hif" hidden />
@@ -188,6 +190,20 @@
 		<span id="preview-size" role="status">未载入预览</span>
 		<span>PrismTune</span>
 	</footer>
+	<dialog id="name-dialog" aria-labelledby="name-title">
+		<form id="name-form">
+			<header><h2 id="name-title">新建项目</h2></header>
+			<div class="name-fields">
+				<label>项目名称<input id="project-name" required autocomplete="off" autofocus /></label>
+				<p id="name-hint"></p>
+				<p id="name-error" role="alert"></p>
+			</div>
+			<footer>
+				<button type="button" id="name-cancel">取消</button>
+				<button type="submit" id="name-confirm">创建项目</button>
+			</footer>
+		</form>
+	</dialog>
 	<dialog id="export-dialog" aria-labelledby="export-dialog-title">
 		<form id="export-form" method="dialog">
 			<header>

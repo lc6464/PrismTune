@@ -21,7 +21,7 @@
 
 当前仅接受应用所见客户端地址为 `127.0.0.1` 或 `::1` 的上传。反向代理需正确传递客户端地址。
 
-完整接收后返回 `202`，后台创建项目。提供 `Content-Length` 时须与申请大小一致。首次匹配申请的本机请求开始接收时即消耗标识，上传失败后可重新申请。
+完整接收后返回 `202`，后台计算原图摘要并通过 WebSocket 请求命名。确认前不解码、不创建项目、不写入项目库。提供 `Content-Length` 时须与申请大小一致。首次匹配申请的本机请求开始接收时即消耗标识，上传失败后可重新申请。
 
 | 状态码 | 条件                                             |
 | ------ | ------------------------------------------------ |
@@ -71,6 +71,7 @@
 | 字段                    | 内容                                                         |
 | ----------------------- | ------------------------------------------------------------ |
 | `project`               | 与 `project.get_state` 相同的项目快照，未打开项目时为 `null` |
+| `save`                  | 与 `project.get_state` 相同的保存状态                          |
 | `parameter_definitions` | 以参数名为键的调节定义                                       |
 | `export_formats`        | 以格式标识为键的可用编码选项                                 |
 
@@ -152,7 +153,9 @@
 #### `project.get_state`
 
 - 参数：无
-- 返回：`{"project": ...}`，`project` 为当前项目状态快照，无活动项目时为 `null`
+- 返回 `{"project": ..., "save": ...}`。没有活动项目时两者均为 `null`。仅在内存中的项目仍返回完整的 `project`，此时 `save` 为 `null`。
+- 已绑定磁盘的项目向有写权限的客户端返回 `save`，例如 `{"status":"pending","unresolved_error":null}`。其他连接的 `save` 为 `null`。公共项目快照不包含项目名称和磁盘 UUID，获授权的客户端可通过 `project.list` 查询。
+- `status` 取 `saved`、`pending`、`saving` 或 `failed`，分别表示最新编辑已保存、等待写入、正在写入和保存失败。`unresolved_error` 为 `null` 或 `{"code":"SAVE_FAILED","message":"项目保存失败，请稍后重试"}`。重新登记或重试期间仍可能有未解决的错误。仅在覆盖相应修改的最新快照实际保存成功后清除。
 
 | 快照字段            | 内容                                                                   |
 | ------------------- | ---------------------------------------------------------------------- |
@@ -240,7 +243,17 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 本机客户端上传前发送 `{"size":123456}`，`size` 为原始文件的字节数，须为正整数。成功返回 `{"import_id":"<UUID>"}`，占用唯一导入名额，与全分辨率导出互斥。
 
-服务端须在批准后 15 秒内收到上传请求。使用反向代理时，缓冲整个请求体可能导致申请过期。开始接收前 WebSocket 断开即释放申请。开始接收后以 HTTP 上传结果为准，文件完整受理后独立完成后台处理。
+申请和确认时均检查项目库容量，不可用项目也计入上限。服务端须在批准后 15 秒内收到上传请求。使用反向代理时，缓冲整个请求体可能导致申请过期。接收请求体另有 120 秒时限。上传开始前断线立即释放名额，上传过程中断开 WebSocket 后不再进入命名等待。
+
+#### `import.confirm`
+
+收到 `awaiting_name` 后，申请连接发送 `{"import_id":"<UUID>","name":"校园晚霞"}`。名称去除首尾空白后须为 1～128 个可打印字符，按 `casefold()` 判重。名称无效或重复时保留本轮等待，可更正后再次确认，无需重新上传。客户端确认前先等待本标签页已排队的编辑提交完成。
+
+成功响应 `{"import_id":"<UUID>"}` 仅表示已受理。服务端暂停旧项目的持久化提交，完成旧项目刷新后再解码、创建并激活新项目。已受理的创建在申请连接断开后继续执行。创建结果通过 `import.updated` 通知。
+
+#### `import.cancel`
+
+申请连接在命名等待期间发送 `{"import_id":"<UUID>"}`。成功返回同一标识，随后收到 `cancelled`。确认已受理、等待已结束或标识不符时拒绝取消。
 
 #### `export.start`
 
@@ -272,8 +285,35 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 仅发送给申请连接，按 `import_id` 关联请求。事件与 HTTP 回执可能先后到达。
 
-- 成功时先向所有连接推送新项目的 `project.state`，再向申请方发送 `{"import_id":"<UUID>","status":"completed","project_id":"<UUID>"}`。
-- 创建失败时保留原项目，发送 `{"import_id":"<UUID>","status":"failed","code":"DECODE_FAILED","message":"无法解码图像数据"}`。解码错误使用 `DECODE_FAILED`，其他处理错误使用 `IMPORT_FAILED`。
+- `awaiting_name` 为非终态，附带 `matching_count` 表示同一原图已有的项目数量。每轮等待 120 秒，迟到的 HTTP 回执不能覆盖命名状态。发布阶段才发现重名时，先恢复原项目的编辑能力，再用原标识发送带 `NAME_CONFLICT` 和提示的下一轮命名事件。
+- `cancelled` 表示等待已取消。等待期间断线或关闭服务也会结束等待，释放名额。
+- `completed` 先向所有连接广播新项目的 `project.state`，再向申请方发送 `{"import_id":"<UUID>","status":"completed","project_id":"<运行时 UUID>"}`。
+- `failed` 携带 `code` 和 `message`。命名超时为 `IMPORT_EXPIRED`，旧项目无法刷新为 `PROJECT_FLUSH_FAILED`，解码失败为 `DECODE_FAILED`，其他导入失败为 `IMPORT_FAILED`。发布前失败保留原活动项目。
+
+首次创建已发布但项目库根目录同步未确认时，结果附带 `warning`，其中 `code` 为 `CREATE_DURABILITY_UNCONFIRMED`，`message` 为用户提示。重新读取并核验成功后可以激活。无法核验时返回 `failed` 与 `PROJECT_BIND_FAILED`，保留原活动项目。两种情况均不要重复创建。后续编辑保存成功只表示项目内容更新成功，不能确认首次发布时的根目录同步。
+
+### 保存失败事件 `project.save_failed`
+
+仅发送给有写权限的连接。每次实际失败单独通知，按运行时项目标识过滤迟到事件。事件用于即时提示，重连或冲突恢复时读取完整状态。
+
+```json
+{
+  "type": "event",
+  "event": "project.save_failed",
+  "payload": {
+    "project_id": "<运行时 UUID>",
+    "disk_project_id": "<磁盘 UUID>",
+    "code": "SAVE_FAILED",
+    "message": "项目保存失败，请稍后重试"
+  }
+}
+```
+
+| code | 含义 |
+| --- | --- |
+| `SAVE_SNAPSHOT_FAILED` | 最新编辑已经生效，暂未成功捕获或登记快照 |
+| `SAVE_FAILED` | 写入失败，保留最新快照供重试 |
+| `SAVE_DURABILITY_UNCONFIRMED` | JSON 已发布，项目目录同步未确认 |
 
 ### 导出状态事件 `export.updated`
 
@@ -293,7 +333,8 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
   "request_id": "0123456789abcdef",
   "success": true,
   "payload": {
-    "project": null
+    "project": null,
+    "save": null
   }
 }
 ```
@@ -318,8 +359,11 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 | code                  | 条件                                                    |
 | --------------------- | ------------------------------------------------------- |
 | `INVALID_PARAMS`      | 必要参数缺失、类型或取值不符合方法要求                  |
-| `FORBIDDEN`           | 客户端无项目写入权限                                    |
+| `FORBIDDEN`           | 客户端无写权限、并非申请方，或项目切换或关闭中暂停提交   |
 | `LIBRARY_UNAVAILABLE` | 无法读取项目库目录                                      |
+| `LIBRARY_FULL`        | 项目库已满，无法新建                                    |
+| `IMPORT_EXPIRED`      | 申请已失效或当前不在命名等待阶段                        |
+| `NAME_CONFLICT`       | 名称已存在，保留上传并允许重新命名                      |
 | `PROJECT_CHANGED`     | 无活动项目或项目标识已变化                              |
 | `REVISION_CONFLICT`   | 预期版本与当前版本不一致，`payload.revision` 为当前版本 |
 | `FILE_TOO_LARGE`      | 文件超过上传大小限制                                    |
@@ -332,7 +376,7 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 ### 项目状态事件
 
-项目切换、有效编辑、建议计算状态变化或预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
+项目切换、有效编辑、保存或建议计算状态变化、预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
 
 同一版本可收到多次更新。`preview` 为 `null` 时等待预览，若 `preview_failed` 为 `true` 则可调用 `preview.retry`。重试开始时仅向请求方返回响应，渲染结束后广播结果。预览就绪后使用快照中的 `preview_key` 获取图像。
 
@@ -341,7 +385,8 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
   "type": "event",
   "event": "project.state",
   "payload": {
-    "project": null
+    "project": null,
+    "save": null
   }
 }
 ```

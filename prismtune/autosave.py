@@ -7,6 +7,7 @@ from typing import Literal, NamedTuple
 from uuid import UUID
 
 from .models.persistence import ProjectFile
+from .project import ImageProject
 from .project_storage import ProjectDurabilityError, ProjectStorage
 
 _DEBOUNCE_SECONDS = 0.75
@@ -40,6 +41,8 @@ class ProjectAutosave:
         self._timer: asyncio.TimerHandle | None = None
         self._saving: asyncio.Task[Exception | None] | None = None
         self._error: SaveFailure | None = None
+        self._unscheduled = False
+        self._snapshot_error: SaveFailure | None = None
         self._closed = False
 
         # 建议更新可能不改变编辑版本，刷新只等待调用时已经登记的修改
@@ -87,15 +90,23 @@ class ProjectAutosave:
 
         # 在途写入结束时直接接续最新快照，无需再启动定时器
         was_idle = self._saving is None and self._timer is None
+        was_unscheduled = self._unscheduled
         if self._saving is None:
             loop = asyncio.get_running_loop()
             if self._timer is not None:
                 self._timer.cancel()
             self._timer = loop.call_later(_DEBOUNCE_SECONDS, self._start_write)
+        if (
+            self._snapshot_error is not None
+            and self._snapshot_error.disk_project_id != file.project_id
+        ):
+            self._snapshot_error = None
         self._project_id = file.project_id
         self._scheduled += 1
         self._pending = file
-        if was_idle:
+        # 登记成功只表示最新修改已交给写入队列，登记错误留待对应快照落盘后再清除
+        self._unscheduled = False
+        if was_idle or was_unscheduled:
             self._notify()
 
     def _start_write(self, *, notify: bool = True) -> asyncio.Task[Exception | None]:
@@ -144,6 +155,9 @@ class ProjectAutosave:
             self._start_write(notify=False)
         else:
             self._error = None
+            # 仅当覆盖最新修改的完整快照落盘后才清除登记错误
+            if not self._unscheduled:
+                self._snapshot_error = None
             self._notify()
         return None
 
@@ -167,3 +181,93 @@ class ProjectAutosave:
         if self._saving is not None:
             await asyncio.shield(self._saving)
         await self.flush()
+
+    def _has_unscheduled_for(self, project: ImageProject | None) -> bool:
+        """判断指定活动项目是否存在尚未登记成功的修改"""
+        if project is None or project.disk_project is None:
+            return False
+        return (
+            self._unscheduled
+            and self._snapshot_error is not None
+            and self._snapshot_error.disk_project_id == project.disk_project.project_id
+        )
+
+    def clear_registration_error(self) -> None:
+        """切换到新活动项目时清除旧项目的登记错误，避免跨项目继承"""
+        self._unscheduled = False
+        self._snapshot_error = None
+
+    def schedule_project(self, project: ImageProject) -> bool:
+        """为已绑定磁盘的活动项目捕获并登记快照
+
+        未绑定磁盘的项目无需自动保存，直接返回 True；仅在捕获或登记失败时返回 False。
+        手动保存入口须先确认项目已绑定磁盘。
+        """
+        disk = project.disk_project
+        if disk is None:
+            return True
+        try:
+            self.schedule(project.capture_file())
+        except Exception:
+            _logger.exception("登记项目 %s 自动保存失败", disk.project_id)
+            self._unscheduled = True
+            self._snapshot_error = SaveFailure(
+                disk.project_id,
+                "SAVE_SNAPSHOT_FAILED",
+                "无法记录最新编辑状态，请重新保存",
+            )
+            self._notify(self._snapshot_error)
+            return False
+        return True
+
+    def state_for(self, project: ImageProject | None) -> dict | None:
+        """合并指定活动项目的登记错误与实际写入状态"""
+        if project is None or project.disk_project is None:
+            return None
+        disk_id = project.disk_project.project_id
+        snapshot_error = (
+            self._snapshot_error
+            if self._snapshot_error is not None
+            and self._snapshot_error.disk_project_id == disk_id
+            else None
+        )
+        if self._unscheduled and snapshot_error is not None:
+            status = "failed"
+            error: SaveFailure | None = snapshot_error
+        elif self._project_id == disk_id:
+            status = self.status
+            error = self._error or snapshot_error
+        else:
+            status = "saved"
+            error = None
+        return {
+            "status": status,
+            "unresolved_error": (
+                {"code": error.code, "message": error.message} if error else None
+            ),
+        }
+
+    async def flush_project(self, project: ImageProject | None) -> bool:
+        """补登记失败修改并排空写入，干净项目不重新捕获快照"""
+        if (
+            project is not None
+            and self._has_unscheduled_for(project)
+            and not self.schedule_project(project)
+        ):
+            return False
+        try:
+            await self.flush()
+        except Exception:
+            # 仅把已记录并通知的写入错误转换为切换失败
+            if self._error is None:
+                raise
+            return False
+        return True
+
+    async def close_project(self, project: ImageProject | None) -> None:
+        """补登记未记录的最新修改，即使失败也继续刷新已登记快照"""
+        try:
+            if project is not None and self._has_unscheduled_for(project):
+                self.schedule_project(project)
+        finally:
+            await self.close()
