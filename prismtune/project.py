@@ -3,9 +3,10 @@
 import asyncio
 import json
 from collections import OrderedDict
+from datetime import datetime, timezone
 from hashlib import sha256
 from threading import Event
-from typing import NamedTuple
+from typing import NamedTuple, Self
 from uuid import UUID, uuid4
 
 import numpy as np
@@ -17,6 +18,7 @@ from .image.pipeline import render_image
 from .image.preview import prepare_preview_from_bytes
 from .image.suggestions.pipeline import suggest_parameters
 from .models.parameters import ImageParameters, SuggestedParameters
+from .models.persistence import ProjectFile, ProjectSummary, SuggestionMetadata
 from .models.project import (
     PreviewSnapshot,
     ProjectSnapshot,
@@ -29,13 +31,16 @@ from .models.snapshot import ParameterSnapshot
 _NEUTRAL_PARAMETERS = ImageParameters()
 # 插入新预览前，历史预览的 WebP 数据最多保留 50 MiB
 _PREVIEW_CACHE_BYTE_LIMIT = 50 * 1024 * 1024
+# 标识生成建议的算法组合，既有项目沿用生成时记录的版本
+_SUGGESTION_VERSION = "1"
 
 
-class _PreviewResult(NamedTuple):
-    """同一次渲染生成的预览快照与 WebP 图像数据"""
+class PreviewResult(NamedTuple):
+    """同一次渲染生成的预览快照、WebP 数据及其强 ETag"""
 
     snapshot: PreviewSnapshot
     data: bytes
+    etag: str
 
 
 class ImageProject:
@@ -49,17 +54,18 @@ class ImageProject:
         初始化时同步生成只读预览源图和原图预览，恢复非中性参数时另行渲染当前结果。
         """
         # 解码前先恢复编辑状态，每次打开都分配独立的运行时项目标识
-        self.editor = (
-            ParameterEditor.from_snapshot(parameter_snapshot)
-            if parameter_snapshot is not None
-            else ParameterEditor()
-        )
+        self.editor = ParameterEditor(snapshot=parameter_snapshot)
         self._project_id = uuid4()
         self.suggestion_status: SuggestionStatus = "idle"
+        self._suggestion_metadata: SuggestionMetadata | None = None
+        # 上传预览可独立于磁盘项目存在，首次创建或重新打开后才绑定
+        self.disk_project: ProjectSummary | None = None
 
         # 从原始文件逐通道缩图，省去全分辨率三通道浮点数组
         # 保留只读预览源图，后续调节均从同一份像素数据开始
-        preview, (width, height), bit_depth = prepare_preview_from_bytes(data)
+        preview, (width, height), bit_depth, self._source_format = (
+            prepare_preview_from_bytes(data)
+        )
         preview.flags.writeable = False
         self._source_preview = preview
 
@@ -74,19 +80,65 @@ class ImageProject:
 
         # 原图对比、参数重置与建议计算共用同一份原图预览和指标
         original = self._render_preview(_NEUTRAL_PARAMETERS)
-        assert original is not None  # 初始化阶段同步生成预览，始终完成渲染
+        if original is None:
+            raise RuntimeError("初始化项目时未生成原图预览")
         self._original_preview = original
 
         # 项目内的预览源图和编码设置固定，按参数即可复用历史预览
-        self._preview_cache: OrderedDict[ImageParameters, _PreviewResult] = (
-            OrderedDict()
-        )
+        self._preview_cache: OrderedDict[ImageParameters, PreviewResult] = OrderedDict()
         parameters = self.editor.snapshot.current_parameters
         if parameters != _NEUTRAL_PARAMETERS:
             initial = self._render_preview(parameters)
-            assert initial is not None
+            if initial is None:
+                raise RuntimeError("恢复项目时未生成当前参数预览")
             self._preview_cache[parameters] = initial
         self._failed_preview_revision: int | None = None
+
+    @classmethod
+    def from_file(cls, project_file: ProjectFile, data: bytes) -> Self:
+        """从磁盘项目恢复编辑状态和建议来源，重新生成首帧与原图指标"""
+        project = cls(data, parameter_snapshot=project_file.parameters)
+        if (
+            project._source_format != project_file.source_format
+            or project._source_image != project_file.source_image
+        ):
+            raise ValueError("原图信息与项目文件不一致")
+        project.disk_project = project_file.summary
+        project._suggestion_metadata = project_file.suggestion_metadata
+        return project
+
+    def create_file(self, name: str) -> ProjectFile:
+        """为新项目分配磁盘标识并生成首次写入的文件快照"""
+        if self.disk_project is not None:
+            raise ValueError("当前项目已绑定磁盘项目")
+        return ProjectFile.from_project_snapshot(
+            self.snapshot,
+            project_id=uuid4(),
+            name=name,
+            suggestion_metadata=self._suggestion_metadata,
+        )
+
+    def capture_file(self) -> ProjectFile:
+        """在同一次编辑提交中捕获磁盘身份、参数和对应的建议生成信息"""
+        disk = self.disk_project
+        if disk is None:
+            raise ValueError("当前项目尚未绑定磁盘项目")
+        return ProjectFile.from_project_snapshot(
+            self.snapshot,
+            project_id=disk.project_id,
+            name=disk.name,
+            created_at=disk.created_at,
+            suggestion_metadata=self._suggestion_metadata,
+        )
+
+    def set_suggestions(self, suggestions: SuggestedParameters) -> None:
+        """接收当前原图的建议结果并记录生成时间与算法版本"""
+        self._suggestion_metadata = SuggestionMetadata(
+            source_sha256=self._source_image.sha256,
+            algorithm_version=_SUGGESTION_VERSION,
+            generated_at=datetime.now(timezone.utc),
+        )
+        self.editor.set_suggestions(suggestions)
 
     @property
     def project_id(self) -> UUID:
@@ -112,23 +164,37 @@ class ImageProject:
         )
 
         # 取组合安全回退后的最终值，仅用初始降噪诊断判断该项是否可用
-        values = result.parameters.model_dump()
+        # 手动调节项可以多于算法提供的建议项
+        values = result.parameters.model_dump(
+            include=set(SuggestedParameters.model_fields)
+        )
         if not result.initial_denoising.is_available:
             values["denoising"] = None
         return SuggestedParameters.model_validate(values)
 
     def _render_preview(
         self, parameters: ImageParameters, cancel: Event | None = None
-    ) -> _PreviewResult | None:
+    ) -> PreviewResult | None:
         """渲染预览并计算指标，收到取消信号时在阶段之间提前返回 None"""
         # 任务在线程池中等待期间也可能发生编辑或换图
         if cancel is not None and cancel.is_set():
             return None
 
         # 中性参数直接统计和编码只读源图，省去渲染管线的工作副本
-        rendered = self.source_preview
-        if parameters != _NEUTRAL_PARAMETERS:
-            rendered = render_image(rendered, parameters, validate_input=False)
+        if parameters == _NEUTRAL_PARAMETERS:
+            rendered = self.source_preview
+            key = "original"
+        else:
+            rendered = render_image(
+                self.source_preview, parameters, validate_input=False
+            )
+            # 按固定字段顺序生成参数摘要，使相同参数对应同一预览地址
+            # 正负零在参数比较时相等，序列化前统一为正零
+            values = {
+                name: 0.0 if value == 0.0 else value
+                for name, value in parameters.model_dump().items()
+            }
+            key = sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
         if cancel is not None and cancel.is_set():
             return None
 
@@ -138,21 +204,15 @@ class ImageProject:
         if cancel is not None and cancel.is_set():
             return None
 
-        # 按固定字段顺序生成参数摘要，使相同参数对应同一预览地址
-        # 正负零在参数比较时相等，序列化前统一为正零
-        values = {
-            name: 0.0 if value == 0.0 else value
-            for name, value in parameters.model_dump().items()
-        }
-        key = sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
-
-        # 缓存 WebP 和对应指标，减少多份浮点图像的内存占用
-        return _PreviewResult(
+        # 资源地址由参数决定，强 ETag 则对应实际返回的 WebP 字节
+        data = encode_image(rendered, "WEBP", validate_input=False)
+        return PreviewResult(
             PreviewSnapshot(preview_key=key, metrics=metrics),
-            encode_image(rendered, "WEBP", validate_input=False),
+            data,
+            f'"{sha256(data).hexdigest()}"',
         )
 
-    def _get_cached_preview(self) -> _PreviewResult | None:
+    def _get_cached_preview(self) -> PreviewResult | None:
         """取得原图或当前调节结果，将命中的历史预览移至缓存末尾"""
         parameters = self.editor.snapshot.current_parameters
         if parameters == _NEUTRAL_PARAMETERS:
@@ -228,6 +288,7 @@ class ImageProject:
         preview = self._get_cached_preview()
         return ProjectSnapshot(
             project_id=self._project_id,
+            source_format=self._source_format,
             source_image=self._source_image,
             original_metrics=self._original_preview.snapshot.metrics,
             parameters=self.editor.snapshot,
@@ -236,7 +297,7 @@ class ImageProject:
             preview_failed=self.preview_failed,
         )
 
-    def get_preview_bytes(self, project_id: UUID, preview_key: str) -> bytes | None:
+    def get_preview(self, project_id: UUID, preview_key: str) -> PreviewResult | None:
         """按项目标识读取原图或当前结果的 WebP 预览
 
         original 指向固定的原图预览，参数摘要仅匹配当前编辑结果。
@@ -245,10 +306,10 @@ class ImageProject:
         if project_id != self._project_id:
             return None
         if preview_key == "original":
-            return self._original_preview.data
+            return self._original_preview
 
         # 参数修改后，浏览器仍可能请求上一次状态快照中的预览地址
         preview = self._get_cached_preview()
         if preview is None or preview.snapshot.preview_key != preview_key:
             return None
-        return preview.data
+        return preview

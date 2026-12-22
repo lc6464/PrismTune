@@ -15,6 +15,7 @@ from PIL import Image
 from prismtune import project as project_module
 from prismtune.connection import ClientConnection
 from prismtune.editor import ParameterEditor, RevisionConflictError
+from prismtune.image.io import IMAGE_FORMATS, OUTPUT_FORMATS
 from prismtune.models.parameters import ImageParameters, SuggestedParameters
 from prismtune.models.requests import HistoryRestore, ParameterUpdate, RevisionRequest
 from prismtune.models.socket import SocketRequest
@@ -27,6 +28,7 @@ class SuggestionTests(unittest.IsolatedAsyncioTestCase):
         with BytesIO() as data:
             Image.new("RGB", (32, 32)).save(data, "PNG")
             self.project = ImageProject(data.getvalue())
+        self.project.disk_project = self.project.create_file("测试").summary
         self.save = Mock()
         self.server = SocketServer(schedule_autosave=self.save)
         self.server.broadcast_project_state = AsyncMock()
@@ -71,25 +73,34 @@ class SuggestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current.current_parameters.gamma, 1.2)
         self.assertEqual(current.suggested_parameters, self.values)
         self.assertIs(self.project.snapshot.preview, preview)
-        self.save.assert_called_once_with(self.project, current)
+        self.save.assert_called_once()
+        saved = self.save.call_args.args[0]
+        self.assertEqual(saved.parameters, current)
+        self.assertEqual(
+            saved.suggestion_metadata.source_sha256, saved.source_image.sha256
+        )
         self.assertEqual(self.server.broadcast_project_state.await_count, 2)
 
     async def test_reopen_discards_old_result_and_reuses_restored_suggestions(
         self,
     ) -> None:
         replacement = ImageProject(self.project.source_bytes)
+        replacement.disk_project = replacement.create_file("新项目").summary
         with patch.object(replacement, "compute_suggestions", return_value=self.values):
             async with self.pause_computation():
                 await self.server.activate_project(replacement)
         self.assertIsNone(self.project.editor.snapshot.suggested_parameters)
         self.assertEqual(self.project.suggestion_status, "idle")
-        self.save.assert_called_once_with(replacement, replacement.editor.snapshot)
-        restored = ImageProject(
-            replacement.source_bytes, parameter_snapshot=replacement.editor.snapshot
-        )
+        self.save.assert_called_once()
+        saved = self.save.call_args.args[0]
+        self.assertEqual(saved.project_id, replacement.disk_project.project_id)
+        restored = ImageProject.from_file(saved, replacement.source_bytes)
         await self.server.activate_project(restored)
         self.assertIsNone(self.server._suggestion_task)
         self.assertEqual(restored.editor.snapshot.suggested_parameters, self.values)
+        self.assertEqual(
+            restored.capture_file().suggestion_metadata, saved.suggestion_metadata
+        )
 
     async def test_failure_allows_retry(self) -> None:
         with (
@@ -112,6 +123,7 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         with BytesIO() as data:
             Image.new("RGB", (32, 32)).save(data, "PNG")
             self.project = ImageProject(data.getvalue())
+        self.project.disk_project = self.project.create_file("编辑").summary
         self.schedule_autosave = Mock()
         self.server = SocketServer(schedule_autosave=self.schedule_autosave)
         self.connection = ClientConnection(
@@ -124,7 +136,7 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         # 编辑与预览测试使用已有建议，避免后台计算干扰广播及保存次数
-        self.project.editor.set_suggestions(
+        self.project.set_suggestions(
             SuggestedParameters(**ImageParameters().model_dump())
         )
         await self.server.activate_project(self.project)
@@ -161,8 +173,9 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
             (changed, undone, redone, restored),
             strict=True,
         ):
-            self.assertIs(call.args[0], self.project)
-            self.assertIs(call.args[1], state)
+            saved = call.args[0]
+            self.assertEqual(saved.project_id, self.project.disk_project.project_id)
+            self.assertEqual(saved.parameters, state)
         await self.wait_for_updates()
 
     def test_unchanged_and_failed_edits_skip_autosave(self) -> None:
@@ -251,6 +264,25 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["request_id"], request.id)
         return response
 
+    async def test_disconnect_releases_unused_upload(self) -> None:
+        request = SocketRequest(
+            type="request", id="1", method="import.prepare", payload={"size": 42}
+        )
+        receive = AsyncMock(
+            side_effect=[
+                {"type": "websocket.connect"},
+                {"type": "websocket.receive", "text": request.model_dump_json()},
+                {"type": "websocket.disconnect"},
+            ]
+        )
+        send = AsyncMock()
+        await self.server.handle_connection(
+            WebSocket(self.connection.websocket.scope, receive, send)
+        )
+        response = json.loads(send.call_args.args[0]["text"])
+        self.assertIn("import_id", response["payload"])
+        self.assertIsNone(self.server.active_import)
+
     async def test_edit_and_history_requests_over_websocket(self) -> None:
         baseline = str(self.project.editor.snapshot.history.baseline.id)
         operations = [
@@ -286,6 +318,26 @@ class ProjectEditTests(unittest.IsolatedAsyncioTestCase):
         await self.server.handle_connection(websocket)
         await self.wait_for_updates()
         frames = [json.loads(call.args[0]["text"]) for call in send.call_args_list[1:]]
+        initial = frames[0]
+        self.assertEqual(initial["event"], "session.initialized")
+        payload = initial["payload"]
+        self.assertEqual(payload["project"]["project_id"], str(self.project.project_id))
+        self.assertEqual(
+            payload["parameter_definitions"], ImageParameters.definitions()
+        )
+        formats = payload["export_formats"]
+        self.assertEqual(set(formats), OUTPUT_FORMATS)
+        for name, options in formats.items():
+            info = IMAGE_FORMATS[name]
+            self.assertEqual(options["display_name"], info.display_name)
+            self.assertEqual(options["media_type"], info.media_type)
+            self.assertEqual(options["extension"], info.extension)
+            self.assertEqual(options["bit_depths"], list(info.bit_depths))
+            self.assertEqual(options["default_quality"], info.default_quality)
+            self.assertEqual(
+                options["accepts_lossless_option"], info.accepts_lossless_option
+            )
+
         responses = [frame for frame in frames if frame["type"] == "response"]
         self.assertEqual(
             [r["request_id"] for r in responses], ["0", "1", "2", "3", "4"]

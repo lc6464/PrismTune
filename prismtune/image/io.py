@@ -1,6 +1,7 @@
 """静态图像的解码、色彩转换与编码"""
 
 import warnings
+from collections.abc import Callable
 from contextlib import closing
 from io import BytesIO
 from typing import NamedTuple
@@ -15,15 +16,51 @@ from .core import validate_image
 # 预览与导出均从主图生成，跳过缩略图、深度图和其他辅助图像
 pillow_heif.register_heif_opener(thumbnails=False, depth_images=False, aux_images=False)
 
-_PIXEL_DECODERS = {
-    "JPEG": imagecodecs.jpeg_decode,
-    "PNG": imagecodecs.png_decode,
-    "WEBP": imagecodecs.webp_decode,
+
+class ImageFormat(NamedTuple):
+    """静态图像的文件信息和编解码选项"""
+
+    display_name: str
+    media_type: str
+    extension: str
+    default_quality: int | None
+    """编码质量默认值，固定无损的 PNG 省略质量参数"""
+    pixel_decoder: Callable[[bytes], np.ndarray] | None
+    """直接解码文件字节的函数，HEIF 由专用路径处理容器变换和高位深像素"""
+    bit_depths: tuple[int, ...] = (8,)
+    """可输出的每通道位深，首项为默认值"""
+    accepts_lossless_option: bool = False
+    """是否允许通过 lossless 参数切换有损与无损编码"""
+
+
+IMAGE_FORMATS = {
+    "JPEG": ImageFormat("JPEG", "image/jpeg", "jpg", 92, imagecodecs.jpeg_decode),
+    "PNG": ImageFormat(
+        "PNG", "image/png", "png", None, imagecodecs.png_decode, bit_depths=(8, 16)
+    ),
+    "WEBP": ImageFormat(
+        "WebP",
+        "image/webp",
+        "webp",
+        80,
+        imagecodecs.webp_decode,
+        accepts_lossless_option=True,
+    ),
+    "HEIF": ImageFormat("HEIC", "image/heic", "heic", 85, None),
 }
-# 部分 libheif 构建只提供解码器，插件仅在支持 HEVC 编码时注册保存入口
-OUTPUT_FORMATS = frozenset(_PIXEL_DECODERS)
-if "HEIF" in Image.SAVE:
-    OUTPUT_FORMATS |= {"HEIF"}
+# 编码库的格式名和文件扩展名都可作为输入，例如 JPEG 和 JPG
+FORMAT_NAMES = {
+    alias: name
+    for name, info in IMAGE_FORMATS.items()
+    for alias in (name, info.extension.upper())
+}
+# 部分 libheif 构建只支持解码，pillow-heif 仅在支持 HEVC 编码时注册保存入口
+OUTPUT_FORMATS = frozenset(IMAGE_FORMATS)
+if "HEIF" not in Image.SAVE:
+    OUTPUT_FORMATS -= {"HEIF"}
+
+# 按行复用双精度缓冲区，最大宽度下 32 行占用约 12 MiB
+_QUANTIZE_STRIP_ROWS = 32
 # 原始文件大小上限为 50 MiB
 MAX_INPUT_BYTES = 50 * 1024 * 1024
 # 图像编解码允许的最大像素总数
@@ -36,7 +73,15 @@ class ImageDecodeError(ValueError):
     """图像文件无法解码或不符合导入要求"""
 
 
-def _png_bit_depth(data: bytes) -> int:
+class EncoderUnavailableError(RuntimeError):
+    """当前运行环境缺少请求输出格式所需的编码器"""
+
+
+class EncoderInitializationError(RuntimeError):
+    """HEIC 整帧与分块编码的初始化均失败"""
+
+
+def _read_png_bit_depth(data: bytes) -> int:
     """从 PNG 的 IHDR 数据块读取原始位深"""
     # 首个数据块应为 IHDR，包含 13 字节的图像头数据
     if (
@@ -57,11 +102,13 @@ def _check_image_dimensions(width: int, height: int) -> None:
         raise ValueError("图像宽度和高度必须大于 0")
     if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
         raise ValueError(
-            f"图像尺寸为 {width}x{height}，超过单边限制 {MAX_IMAGE_DIMENSION} 像素"
+            f"图像尺寸为 {width}x{height}，超过单边限制 {MAX_IMAGE_DIMENSION:,} 像素"
         )
     pixel_count = width * height
     if pixel_count > MAX_IMAGE_PIXELS:
-        raise ValueError(f"图像像素数 {pixel_count} 超过限制 {MAX_IMAGE_PIXELS}")
+        raise ValueError(
+            f"图像尺寸为 {width}x{height}，总像素数 {pixel_count:,} 超过上限 {MAX_IMAGE_PIXELS:,}"
+        )
 
 
 def _check_input_size(width: int, height: int) -> None:
@@ -121,8 +168,8 @@ def _unpremultiply_alpha(pixels: np.ndarray, bit_depth: int) -> np.ndarray:
     return result
 
 
-def _decode_source_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None]:
-    """读取方向校正后的整数像素、原始位深和嵌入的 ICC Profile"""
+def _decode_source_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None, str]:
+    """读取方向校正后的整数像素、原始位深、嵌入的 ICC Profile 和文件格式"""
     # libheif 在解码时应用主图的容器变换，保留 10/12 位样本的原始数值
     if pillow_heif.is_supported(data):
         mime = pillow_heif.get_file_mimetype(data)
@@ -140,12 +187,13 @@ def _decode_source_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None]:
             if photo.premultiplied_alpha:
                 pixels = _unpremultiply_alpha(pixels, bit_depth)
             pixels = _orient_pixels(pixels, _heif_orientation(photo))
-            return pixels, bit_depth, photo.info.get("icc_profile")
+            return pixels, bit_depth, photo.info.get("icc_profile"), "HEIF"
 
     # Pillow 负责文件识别和元数据，像素由对应解码器直接写入 NumPy 数组
     with BytesIO(data) as buffer, closing(Image.open(buffer)) as image:
         fmt = image.format or "未知"
-        if fmt not in _PIXEL_DECODERS:
+        info = IMAGE_FORMATS.get(fmt)
+        if info is None or info.pixel_decoder is None:
             raise ImageDecodeError(f"不支持的图像格式：{fmt}")
         _check_input_size(*image.size)
 
@@ -155,15 +203,15 @@ def _decode_source_pixels(data: bytes) -> tuple[np.ndarray, int, bytes | None]:
         if image.mode not in {"1", "RGB", "L", "RGBA", "LA", "P", "I;16"}:
             raise ImageDecodeError(f"不支持的颜色模式：{image.mode}")
 
-        bit_depth = _png_bit_depth(data) if fmt == "PNG" else 8
+        bit_depth = _read_png_bit_depth(data) if fmt == "PNG" else 8
         # PNG 未在文件头提供 EXIF 时，getexif 会触发整图解码
         orientation = 1
         if fmt != "PNG" or "exif" in image.info or b"eXIf" in data:
             orientation = image.getexif().get(274, 1)
         profile = image.info.get("icc_profile")
 
-    pixels = _PIXEL_DECODERS[fmt](data)
-    return _orient_pixels(pixels, orientation), bit_depth, profile
+    pixels = info.pixel_decoder(data)
+    return _orient_pixels(pixels, orientation), bit_depth, profile, fmt
 
 
 def _convert_to_working_srgb(
@@ -214,6 +262,8 @@ class DecodedPixels(NamedTuple):
     """解码后的透明通道上限"""
     bit_depth: int
     """原图每通道位深"""
+    source_format: str
+    """解码时识别的文件格式，HEIC 统一记为 HEIF"""
 
     def to_float32_srgb(self) -> np.ndarray:
         """将整数像素归一化为 float32 sRGB 图像，透明区域合成到白底"""
@@ -255,7 +305,7 @@ def decode_integer_pixels(data: bytes) -> DecodedPixels:
         # 将 Pillow 的超大图像警告作为解码错误处理
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            pixels, bit_depth, profile = _decode_source_pixels(data)
+            pixels, bit_depth, profile, source_format = _decode_source_pixels(data)
 
             # 低位深 PNG 和调色板由解码器展开到 8 位，HEIF 的有效位数可能小于 16
             sample_max = 255 if pixels.dtype == np.uint8 else (1 << bit_depth) - 1
@@ -280,6 +330,7 @@ def decode_integer_pixels(data: bytes) -> DecodedPixels:
                 color_max=color_max,
                 alpha_max=sample_max,
                 bit_depth=bit_depth,
+                source_format=source_format,
             )
     except ImageDecodeError:
         raise
@@ -300,66 +351,189 @@ def decode_image(data: bytes) -> tuple[np.ndarray, int]:
     return decoded.to_float32_srgb(), decoded.bit_depth
 
 
-def _validate_quality(quality: object) -> int:
-    if isinstance(quality, bool) or not isinstance(quality, int):
-        raise TypeError("quality 必须是 1 到 100 的整数")
-    if quality < 1 or quality > 100:
-        raise ValueError("quality 必须位于 [1, 100]")
-    return quality
+def _quantize_rgb_strips(image: np.ndarray, bit_depth: int) -> np.ndarray:
+    """将 [0, 1] 的 float32 sRGB 图像按行就近舍入量化为 uint8 或 uint16 数组"""
+    height, width, _ = image.shape
+    dtype = np.uint16 if bit_depth == 16 else np.uint8
+    scale = np.iinfo(dtype).max
+    quantized = np.empty(image.shape, dtype=dtype)
+
+    # 48 MP 的三通道 float64 临时数组约占 1.07 GiB，按行复用缓冲区控制峰值内存
+    # 最后一组只处理剩余行数，返回时释放行缓冲区
+    strip_height = min(height, _QUANTIZE_STRIP_ROWS)
+    buffer = np.empty((strip_height, width, 3), dtype=np.float64)
+    for start in range(0, height, strip_height):
+        end = min(start + strip_height, height)
+        strip = buffer[: end - start]
+
+        # 将 [0, 1] 映射到目标整数范围后一次舍入
+        # 两种位深都用双精度保存乘积，避免单精度提前舍入到半整数
+        np.multiply(image[start:end], scale, dtype=np.float64, out=strip)
+        np.rint(strip, out=strip)
+        quantized[start:end] = strip
+    return quantized
 
 
-def _encoding_options(
-    format: str,
-    quality: int | None,
-    lossless: bool | None,
-) -> dict[str, object]:
-    """校验输出格式和编码参数，生成 Pillow 保存选项"""
-    # 将常用扩展名映射到 Pillow 注册的编码器
-    if not isinstance(format, str):
-        raise TypeError("format 必须是字符串")
-    output_format = format.upper()
-    if output_format == "JPG":
-        output_format = "JPEG"
-    elif output_format == "HEIC":
-        output_format = "HEIF"
-    if output_format not in OUTPUT_FORMATS:
-        raise ValueError(f"不支持的输出格式：{format}")
+class ImageEncoder:
+    """按指定格式和选项编码 sRGB 图像的编码器
 
-    if lossless is not None and not isinstance(lossless, bool):
-        raise TypeError("lossless 必须是 bool 或 None")
+    创建时校验编码选项并确定输出格式、位深和默认质量，便于在解码原图前检查导出请求。
+    同一编码器可重复使用，每次编码独立分配像素缓冲区。
+    """
 
-    if output_format == "PNG":
+    def __init__(
+        self,
+        format: str,
+        *,
+        quality: int | None = None,
+        lossless: bool | None = None,
+        bit_depth: int | None = None,
+    ) -> None:
+        # 统一文件扩展名与编码库的格式标识
+        if not isinstance(format, str):
+            raise TypeError("format 必须是字符串")
+        name = FORMAT_NAMES.get(format.upper())
+        if name is None:
+            raise ValueError("不支持的输出格式")
+        info = IMAGE_FORMATS[name]
+
+        # 按所选格式确定输出位深，保留显式指定的值参与校验
+        if bit_depth is None:
+            bit_depth = info.bit_depths[0]
+        elif isinstance(bit_depth, bool) or not isinstance(bit_depth, int):
+            raise TypeError("bit_depth 必须是整数")
+        elif bit_depth not in info.bit_depths:
+            depths = " 或 ".join(map(str, info.bit_depths))
+            raise ValueError(f"{name} 仅支持 {depths} 位输出")
+
+        # 显式传入 False 也表示选择了有损编码，仅适用于可切换压缩模式的格式
+        if lossless is not None:
+            if not isinstance(lossless, bool):
+                raise TypeError("lossless 必须是 bool 或 None")
+            if not info.accepts_lossless_option:
+                raise ValueError(f"{name} 不接受 lossless 参数")
+
+        # PNG 固定使用无损压缩，其他格式按各自的质量默认值编码
+        # WebP 有损模式下 quality 控制图像质量，无损模式下控制压缩工作量
         if quality is not None:
-            raise ValueError("PNG 不接受 quality 参数")
-        if lossless is not None:
-            raise ValueError("PNG 固定使用无损压缩，不接受 lossless 参数")
-        return {"format": output_format, "compress_level": 6}
+            if info.default_quality is None:
+                raise ValueError(f"{name} 不接受 quality 参数")
+            if isinstance(quality, bool) or not isinstance(quality, int):
+                raise TypeError("quality 必须是 1 到 100 的整数")
+            if not 1 <= quality <= 100:
+                raise ValueError("quality 必须位于 [1, 100]")
+        if name not in OUTPUT_FORMATS:
+            raise EncoderUnavailableError(
+                "当前运行环境缺少 HEVC 编码器，暂不支持导出 HEIC"
+            )
 
-    if output_format == "HEIF":
-        if lossless is not None:
-            raise ValueError("HEIC 不接受 lossless 参数")
-        return {
-            "format": output_format,
-            "quality": 85 if quality is None else _validate_quality(quality),
-        }
+        self._format = name
+        self._info = info
+        self._bit_depth = bit_depth
+        self._quality = info.default_quality if quality is None else quality
+        self._lossless = bool(lossless)
 
-    if output_format == "JPEG":
-        if lossless is not None:
-            raise ValueError("JPEG 不接受 lossless 参数")
-        jpeg_quality = 92 if quality is None else _validate_quality(quality)
-        return {
-            "format": output_format,
-            "quality": jpeg_quality,
-            "subsampling": 0,
-            "optimize": True,
-        }
+    @property
+    def format(self) -> str:
+        """编码库使用的格式标识"""
+        return self._format
 
-    # WebP 有损编码的 quality 控制图像质量，无损编码的 quality 控制压缩工作量
-    webp_quality = 80 if quality is None else _validate_quality(quality)
-    options: dict[str, object] = {"format": output_format, "quality": webp_quality}
-    if lossless is not None:
-        options["lossless"] = lossless
-    return options
+    @property
+    def bit_depth(self) -> int:
+        """输出图像每通道的位深"""
+        return self._bit_depth
+
+    @property
+    def encoding_key(self) -> tuple[str, int, int | None, bool]:
+        """用于复用编码结果的格式、位深、质量与无损选项"""
+        return self._format, self._bit_depth, self._quality, self._lossless
+
+    @property
+    def media_type(self) -> str:
+        """导出附件的媒体类型"""
+        return self._info.media_type
+
+    @property
+    def extension(self) -> str:
+        """导出文件的扩展名"""
+        return self._info.extension
+
+    def encode(self, image: np.ndarray, *, validate_input: bool = True) -> bytes:
+        """将范围为 [0, 1] 的 (H, W, 3) float32 sRGB 图像编码为文件字节
+
+        默认校验输入像素，已通过管线校验的结果可指定 validate_input=False 跳过整图扫描。
+        图像尺寸始终在像素扫描与量化缓冲区分配前检查。
+        量化时将各通道直接舍入到目标位深，16 位输出保留原始浮点结果中的细节。
+        """
+        if not isinstance(validate_input, bool):
+            raise TypeError("validate_input 必须是 bool")
+        if isinstance(image, np.ndarray) and image.ndim >= 2:
+            height, width = image.shape[:2]
+            _check_image_dimensions(width, height)
+        if validate_input:
+            validate_image(image)
+
+        # 两种位深的 PNG 都直接从整数数组编码，省去 Pillow 的整图副本
+        pixels = _quantize_rgb_strips(image, self._bit_depth)
+        if self._format == "PNG":
+            try:
+                return imagecodecs.png_encode(pixels, level=6)
+            except (imagecodecs.PngError, OSError, ValueError, RuntimeError) as error:
+                raise RuntimeError(f"无法编码 {self._bit_depth} 位 PNG") from error
+
+        # Pillow 将 RGB 数组复制到内部图像，编码期间可释放量化数组
+        with closing(Image.fromarray(pixels)) as output, BytesIO() as buffer:
+            del pixels
+            try:
+                if self._format == "HEIF":
+                    self._save_heic(output, buffer)
+                else:
+                    # 保存选项仅在本次编码期间使用，避免多次调用共享可变状态
+                    options = {"quality": self._quality}
+                    if self._format == "JPEG":
+                        # 保留完整色度分辨率，使用标准编码表以免高熵图像耗尽优化编码缓冲区
+                        options["subsampling"] = 0
+                    if self._info.accepts_lossless_option:
+                        options["lossless"] = self._lossless
+                    output.save(buffer, format=self._format, **options)
+            except EncoderInitializationError:
+                raise
+            except (OSError, ValueError, RuntimeError) as error:
+                raise RuntimeError(
+                    f"当前 Pillow 环境无法编码 {self._format}"
+                ) from error
+            return buffer.getvalue()
+
+    def _save_heic(self, image: Image.Image, buffer: BytesIO) -> None:
+        """优先整帧编码 HEIC，x265 初始化失败时按原始尺寸分块重试"""
+        # pillow-heif 1.9 仅通过 RuntimeError 文本报告初始化失败
+        # 只匹配 x265 的打开失败提示，其他异常沿用常规编码错误处理
+        x265_open_error = "x265 encoder could not be opened"
+        try:
+            image.save(buffer, format="HEIF", quality=self._quality)
+            return
+        except RuntimeError as error:
+            if x265_open_error not in str(error):
+                raise
+
+        # 极窄或极长的图像可能无法初始化整帧编码器
+        # 清除首次写入的数据，改用 4:4:4 色度采样以支持奇数边长的分块
+        buffer.seek(0)
+        buffer.truncate()
+        try:
+            image.save(
+                buffer,
+                format="HEIF",
+                quality=self._quality,
+                tile_size=256,
+                chroma="444",
+            )
+        except RuntimeError as error:
+            if x265_open_error not in str(error):
+                raise
+            raise EncoderInitializationError(
+                f"HEIC 编码器初始化失败（图像尺寸 {image.width}x{image.height}），请尝试其他导出格式"
+            ) from error
 
 
 def encode_image(
@@ -368,35 +542,18 @@ def encode_image(
     *,
     quality: int | None = None,
     lossless: bool | None = None,
+    bit_depth: int | None = None,
     validate_input: bool = True,
 ) -> bytes:
-    """将标准 sRGB 图像编码为 JPEG、PNG、WebP 或 HEIC 文件内容
+    """将标准 sRGB 图像编码为 PNG、JPEG、WebP 或 HEIC 文件字节
 
-    输入为范围 [0, 1] 的 (H, W, 3) float32 数组，编码前逐通道舍入到 8 位整数。
-    PNG 与无损 WebP 保留量化后的 RGB8 像素值。
-    validate_input 默认校验输入图像，关闭时由调用方保证图像符合上述约定。
-    编码参数和图像尺寸始终按输出要求检查。
+    输入为范围 [0, 1] 的 (H, W, 3) float32 数组，按目标位深逐通道就近舍入。
+    PNG 默认输出 8 位，可指定 bit_depth=16 保留高位深精度。
+    其他格式输出 8 位，质量范围为 1 到 100，WebP 支持无损模式。
+    已通过管线校验的图像可指定 validate_input=False 跳过像素校验。
+    编码选项和尺寸始终在像素扫描与缓冲区分配前校验。
     """
-    options = _encoding_options(format, quality, lossless)
-
-    # 在遍历像素和分配量化缓冲区前检查图像尺寸
-    if isinstance(image, np.ndarray) and image.ndim >= 2:
-        height, width = image.shape[:2]
-        _check_image_dimensions(width, height)
-    if validate_input:
-        validate_image(image)
-
-    # 将通道值映射到 [0, 255]，复用缩放结果进行原地舍入
-    scaled = np.multiply(image, np.float32(255.0), dtype=np.float32)
-    np.rint(scaled, out=scaled)
-    quantized = scaled.astype(np.uint8)
-    # 48 MP 时 float32 中间量约 549 MiB，编码前先释放
-    del scaled
-
-    # 编码器故障与输入文件的解码错误分别交由调用方处理
-    try:
-        with closing(Image.fromarray(quantized)) as encoded_image, BytesIO() as buffer:
-            encoded_image.save(buffer, **options)
-            return buffer.getvalue()
-    except (OSError, ValueError, RuntimeError) as error:
-        raise RuntimeError(f"当前 Pillow 环境无法编码 {format}") from error
+    encoder = ImageEncoder(
+        format, quality=quality, lossless=lossless, bit_depth=bit_depth
+    )
+    return encoder.encode(image, validate_input=validate_input)

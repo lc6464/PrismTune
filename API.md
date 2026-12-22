@@ -13,9 +13,70 @@
 | GET  | `/styles/...`、`/scripts/...` | 返回前端静态文件，不存在时为 404                     |
 | GET  | `/api/hello`                  | 返回 `200` 和 `{"success":true}`，用于基础可达性检查 |
 
-### `GET /api/parameters`
+### `POST /api/imports/{import_id}`
 
-返回以参数名为键的调节定义，打开项目前即可读取。`min` 和 `max` 为含端点的取值范围，`default` 为重置时的中性值，`step` 为手动调节步长。
+使用 `import.prepare` 返回的一次性标识，以 `Content-Type: application/octet-stream` 直接发送单张图片的文件字节。文件上限为 50 MiB，图像上限为 48,000,000 像素，单边最多 16,383 像素。
+
+支持 JPEG、PNG、WebP 和 HEIC/HEIF 静态照片。多图 HEIF 文件只读取主图，图像序列通过 `import.updated` 报告解码失败。16 位 PNG 和 10/12 位 HEIF 保留高位深样本，原始位深随项目快照返回。交互预览使用 8 位 WebP。
+
+当前仅接受应用所见客户端地址为 `127.0.0.1` 或 `::1` 的上传。反向代理需正确传递客户端地址。
+
+完整接收后返回 `202`，后台创建项目。提供 `Content-Length` 时须与申请大小一致。首次匹配申请的本机请求开始接收时即消耗标识，上传失败后可重新申请。
+
+| 状态码 | 条件                                             |
+| ------ | ------------------------------------------------ |
+| 400    | 上传期间 HTTP 连接中断                           |
+| 403    | 客户端地址不符合本机限制                         |
+| 408    | 开始接收后 120 秒内未收齐请求体                  |
+| 409    | 申请不存在、已使用或已过期                       |
+| 413    | 实际上传超过申请大小                             |
+| 415    | 请求的 Content-Type 不符合要求                   |
+| 422    | 标识格式无效、声明长度与申请不符或文件接收不完整 |
+
+### `GET /api/projects/{project_id}/preview/{preview_key}`
+
+使用项目快照中的 `project_id` 和以下任一 `preview_key` 获取预览。
+
+| `preview_key`              | 图像                           | 对应指标           |
+| -------------------------- | ------------------------------ | ------------------ |
+| `original`                 | 原图预览，整个项目打开期间可用 | `original_metrics` |
+| `preview.preview_key` 的值 | 当前编辑结果预览               | `preview.metrics`  |
+
+中性参数下 `preview.preview_key` 为 `original`，其余为调节参数的 SHA-256 摘要。客户端按项目 ID 和预览键共同定位资源。
+
+成功返回 `200` 和 `image/webp`，附带 `Cache-Control: private, max-age=3600` 和由 WebP 字节计算的强 `ETag`。浏览器可在一小时内直接复用预览，包括切换项目前缓存的内容。服务端收到 `If-None-Match` 时先检查资源是否可用，标签匹配则返回 `304`。
+
+项目已切换、结果预览尚未就绪或参数摘要已过期时，服务端返回 `404` 和 `Cache-Control: no-store`。项目标识格式无效时返回 `422`。
+
+### `GET /api/projects/{project_id}/exports/{export_id}`
+
+通过 WebSocket 取得 `completed` 状态后下载附件。仅允许本机访问。成功返回 `200`、对应格式的图像数据、`Content-Disposition: attachment`、`Content-Length` 与 `Cache-Control: no-store`。浏览器按确认导出时的版本命名为 `prismtune-<项目 ID 前 8 位>-r<版本>.<扩展名>`。
+
+| 状态码 | 条件                             |
+| ------ | -------------------------------- |
+| 403    | 客户端地址不符合本机限制         |
+| 404    | 项目已切换、结果尚未生成或已过期 |
+| 422    | 项目或导出标识格式无效           |
+
+下载期间可导入新图。切换项目后已开始的下载继续传输，旧项目的下载地址失效。
+
+## WebSocket
+
+端点为 `/`，与 HTTP 首页按协议区分，例如 `ws://localhost:6127/`，HTTPS 部署使用 WSS，消息使用 JSON 文本帧。
+
+### 连接初始化事件 `session.initialized`
+
+建立 WebSocket 连接后，服务端首先发送此事件。`payload` 包含以下字段，参数定义与导出格式仅在初始化时发送。
+
+| 字段                    | 内容                                                         |
+| ----------------------- | ------------------------------------------------------------ |
+| `project`               | 与 `project.get_state` 相同的项目快照，未打开项目时为 `null` |
+| `parameter_definitions` | 以参数名为键的调节定义                                       |
+| `export_formats`        | 以格式标识为键的可用编码选项                                 |
+
+#### `parameter_definitions`
+
+`min` 和 `max` 为含端点的取值范围，`default` 为重置时的中性值，`step` 为手动调节步长。
 
 ```json
 {
@@ -27,40 +88,32 @@
 }
 ```
 
-### `POST /api/images`
+#### `export_formats`
 
-以 `Content-Type: application/octet-stream` 直接发送单张图片的文件字节。文件上限为 50 MiB，图像上限为 48,000,000 像素，单边最多 16,383 像素。
+以下仅展示 PNG 和 WebP 条目。
 
-支持 JPEG、PNG、WebP 和 HEIC/HEIF 静态照片。多图 HEIF 文件只读取主图，图像序列返回 `422`。16 位 PNG 和 10/12 位 HEIF 保留高位深样本，原始位深随项目快照返回。交互预览使用 8 位 WebP。
+```json
+{
+  "PNG": {
+    "display_name": "PNG",
+    "media_type": "image/png",
+    "extension": "png",
+    "bit_depths": [8, 16],
+    "default_quality": null,
+    "accepts_lossless_option": false
+  },
+  "WEBP": {
+    "display_name": "WebP",
+    "media_type": "image/webp",
+    "extension": "webp",
+    "bit_depths": [8],
+    "default_quality": 80,
+    "accepts_lossless_option": true
+  }
+}
+```
 
-当前仅接受应用所见客户端地址为 `127.0.0.1` 或 `::1` 的上传。反向代理需正确传递客户端地址。
-
-导入成功返回 `204`，服务端通过 WebSocket 向所有已连接客户端发送 `project.state`。导入失败保留原项目。
-
-| 状态码 | 条件                           |
-| ------ | ------------------------------ |
-| 403    | 客户端地址不符合本机限制       |
-| 409    | 已有导入正在进行               |
-| 413    | 文件超过大小限制               |
-| 415    | 请求的 Content-Type 不符合要求 |
-| 422    | 无法解码或图像不符合导入要求   |
-
-以上错误的响应体为 `{"detail":"错误说明"}`。
-
-### `GET /api/projects/{project_id}/preview/{preview_key}`
-
-使用项目快照中的 `project_id` 和以下任一 `preview_key` 获取预览。
-
-| `preview_key`              | 图像                           | 对应指标           |
-| -------------------------- | ------------------------------ | ------------------ |
-| `original`                 | 原图预览，整个项目打开期间可用 | `original_metrics` |
-| `preview.preview_key` 的值 | 当前编辑结果预览               | `preview.metrics`  |
-
-成功返回 `200` 和 `image/webp`。项目已切换、结果预览尚未就绪或参数摘要已过期时返回 `404`，项目标识格式无效时返回 `422`。
-
-## WebSocket
-
-端点为 `/`，与 HTTP 首页按协议区分，例如 `ws://localhost:6127/`，HTTPS 部署使用 WSS，消息使用 JSON 文本帧。
+`display_name` 为界面展示名称，`media_type` 和 `extension` 分别为附件媒体类型和扩展名。`bit_depths` 首项为默认位深。`default_quality` 为 `null` 时省略质量选项。`accepts_lossless_option` 表示是否允许切换有损与无损编码。支持 HEVC 编码时返回 `HEIF` 条目，附件扩展名为 `heic`。
 
 ### 请求
 
@@ -80,6 +133,18 @@
 
 ### 方法
 
+#### `project.list`
+
+- 参数：无
+- 成功时返回本机项目库，按修改时间降序排列。列表中的标识均为磁盘 UUID。
+
+| 字段                | 内容                                                                                                 |
+| ------------------- | ---------------------------------------------------------------------------------------------------- |
+| `projects`          | 项目摘要数组，包含 `project_id`、`name`、`created_at`、`updated_at`、`source_format`、`source_image` |
+| `unavailable`       | 无法读取的项目 UUID 数组，仍计入容量                                                                 |
+| `limit`             | 项目数量上限                                                                                         |
+| `active_project_id` | 活动项目对应的磁盘 UUID，尚未绑定时为 `null`                                                         |
+
 #### `project.get_state`
 
 - 参数：无
@@ -88,6 +153,7 @@
 | 快照字段            | 内容                                                                   |
 | ------------------- | ---------------------------------------------------------------------- |
 | `project_id`        | 本次导入的项目 UUID                                                    |
+| `source_format`     | 解码时识别的原图格式，HEIC 统一记为 `HEIF`                             |
 | `source_image`      | 原文件 `sha256`、原始位深 `bit_depth` 和方向校正后的 `width`、`height` |
 | `original_metrics`  | 中性参数下的预览指标                                                   |
 | `parameters`        | `revision`、`current_parameters`、`suggested_parameters` 和 `history`  |
@@ -160,6 +226,55 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 | `denoising`  | 0 至 1         | 0      |
 | `sharpening` | 0 至 1         | 0      |
 
+#### `import.prepare`
+
+本机客户端上传前发送 `{"size":123456}`，`size` 为原始文件的字节数，须为正整数。成功返回 `{"import_id":"<UUID>"}`，占用唯一导入名额，与全分辨率导出互斥。
+
+服务端须在批准后 15 秒内收到上传请求。使用反向代理时，缓冲整个请求体可能导致申请过期。开始接收前 WebSocket 断开即释放申请。开始接收后以 HTTP 上传结果为准，文件完整受理后独立完成后台处理。
+
+#### `export.start`
+
+本机客户端按当前项目和参数版本发起原始分辨率导出。示例载荷如下。
+
+```json
+{
+  "project_id": "08e61c59-3ec1-47ca-93d0-dfdf93399c1f",
+  "expected_revision": 27,
+  "format": "PNG",
+  "bit_depth": 16
+}
+```
+
+- 必填 `project_id`、`expected_revision` 和 `format`。格式取自 `session.initialized` 的 `export_formats`，大小写不敏感，支持别名 `JPG` 和 `HEIC`。
+- 可选 `bit_depth`、`quality`、`lossless`，传入 `null` 等同于省略。位深和质量默认值见 `export_formats`。质量为 1 到 100 的整数，WebP 默认有损，选择无损时质量控制压缩工作量。
+
+成功立即返回 `{"export_id":"<UUID>","status":"running"}`。状态为 `queued`（排队）、`running`（运行）或 `completed`（可直接下载）。
+
+服务端同时受理一个运行任务和一个等待任务。每条连接最多等待一项导出。相同项目、图像参数与有效编码选项共享任务或结果，后续编辑保留已受理的参数快照。断线后任务继续执行，重连后可按当前版本再次请求，复用相同任务或结果。
+
+结果按最近使用顺序缓存，最多 3 项、128 MiB，单个超限结果单独保留。空闲 5 分钟后过期。
+
+#### `export.cancel`
+
+参数为 `{"export_id":"<UUID>"}`。成功返回 `{"export_id":"<UUID>","status":"cancelled"}`，仅撤销当前连接的等待。更换任务时先取消再提交。所有请求均主动取消后，等待任务立即移除，运行任务在处理阶段之间停止，工作线程结束后释放名额。
+
+### 导入状态事件 `import.updated`
+
+仅发送给申请连接，按 `import_id` 关联请求。事件与 HTTP 回执可能先后到达。
+
+- 成功时先向所有连接推送新项目的 `project.state`，再向申请方发送 `{"import_id":"<UUID>","status":"completed","project_id":"<UUID>"}`。
+- 创建失败时保留原项目，发送 `{"import_id":"<UUID>","status":"failed","code":"DECODE_FAILED","message":"无法解码图像数据"}`。解码错误使用 `DECODE_FAILED`，其他处理错误使用 `IMPORT_FAILED`。
+
+### 导出状态事件 `export.updated`
+
+仅向等待此任务的连接推送。载荷包含 `export_id` 与 `status`。排队转为运行时发送 `running`，成功发送 `completed`，失败发送 `failed` 并附带 `code` 与 `message`。
+
+| code                            | 条件                                        |
+| ------------------------------- | ------------------------------------------- |
+| `DECODE_FAILED`                 | 原图重新解码失败                            |
+| `ENCODER_INITIALIZATION_FAILED` | HEIC 整帧及原尺寸分块重试均无法初始化编码器 |
+| `EXPORT_FAILED`                 | 其他渲染或编码错误                          |
+
 ### 成功响应
 
 ```json
@@ -190,16 +305,24 @@ Lab 统计最多取 65,536 个像素，超出时按行序分段，每段取一�
 
 `request_id` 对应请求的 `id`，`payload` 为业务失败的附加数据，视具体失败原因而定。
 
-| code                | 条件                                                    |
-| ------------------- | ------------------------------------------------------- |
-| `INVALID_PARAMS`    | 必要参数缺失、类型或取值不符合方法要求                  |
-| `FORBIDDEN`         | 客户端无项目写入权限                                    |
-| `PROJECT_CHANGED`   | 无活动项目或项目标识已变化                              |
-| `REVISION_CONFLICT` | 预期版本与当前版本不一致，`payload.revision` 为当前版本 |
+| code                  | 条件                                                    |
+| --------------------- | ------------------------------------------------------- |
+| `INVALID_PARAMS`      | 必要参数缺失、类型或取值不符合方法要求                  |
+| `FORBIDDEN`           | 客户端无项目写入权限                                    |
+| `LIBRARY_UNAVAILABLE` | 无法读取项目库目录                                      |
+| `PROJECT_CHANGED`     | 无活动项目或项目标识已变化                              |
+| `REVISION_CONFLICT`   | 预期版本与当前版本不一致，`payload.revision` 为当前版本 |
+| `FILE_TOO_LARGE`      | 文件超过上传大小限制                                    |
+| `IMPORT_IN_PROGRESS`  | 已有上传申请或正在导入图像                              |
+| `EXPORT_IN_PROGRESS`  | 导出任务尚未结束，暂时无法申请导入                      |
+| `ENCODER_UNAVAILABLE` | 当前环境缺少所需编码器                                  |
+| `EXPORT_PENDING`      | 本连接正在等待另一项导出                                |
+| `EXPORT_QUEUE_FULL`   | 运行和等待名额均已占用                                  |
+| `EXPORT_NOT_PENDING`  | 取消时本连接未等待指定任务                              |
 
 ### 项目状态事件
 
-连接建立、项目切换、有效编辑、建议计算状态变化或预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
+项目切换、有效编辑、建议计算状态变化或预览生成结束时，服务端推送 `project.state`。连续变化可合并为最新快照，`payload` 与 `project.get_state` 的返回结构相同。
 
 同一版本可收到多次更新。`preview` 为 `null` 时等待预览，若 `preview_failed` 为 `true` 则可调用 `preview.retry`。重试开始时仅向请求方返回响应，渲染结束后广播结果。预览就绪后使用快照中的 `preview_key` 获取图像。
 

@@ -10,6 +10,7 @@
  * 当前项目的服务端快照
  * @typedef {object} ProjectSnapshot
  * @property {string} project_id
+ * @property {string} source_format
  * @property {{width: number, height: number, bit_depth: number, sha256: string}} source_image
  * @property {import("./analysis.js").ImageMetrics} original_metrics
  * @property {ParameterSnapshot} parameters
@@ -20,6 +21,7 @@
 
 /**
  * 同步活动项目快照，按提交顺序执行带版本的项目操作
+ * @fires ProjectClient#initialized 首连和重连时在应用项目快照前触发
  * @fires ProjectClient#change 每次收到完整快照时触发
  */
 export class ProjectClient extends EventTarget {
@@ -42,7 +44,13 @@ export class ProjectClient extends EventTarget {
 		});
 		connection.addEventListener("message", event => {
 			const message = /** @type {MessageEvent} */ (event).data;
-			if (message.type === "event" && message.event === "project.state") {
+			if (message.type !== "event") {
+				return;
+			}
+			if (message.event === "session.initialized") {
+				this.dispatchEvent(new CustomEvent("initialized", { detail: message.payload }));
+				this.#update(message.payload.project);
+			} else if (message.event === "project.state") {
 				this.#update(message.payload.project);
 			}
 		});

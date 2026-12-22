@@ -160,8 +160,8 @@ class SuggestionPipelineTests(unittest.TestCase):
         self.assertEqual(added_shadow, 0.0)
 
     def test_preview_scale_detects_thin_highlight_overflow(self) -> None:
-        # 1280x852 渐变图每隔 8 列插入一列近饱和红色细线，512 缩图会平滑掉细线，
-        # 最终预览尺度安全校验必须捕获实际溢出并严格满足配置上限
+        # 在 1280x852 渐变图中每隔 8 列插入一列近饱和红色细线
+        # 最长边缩至 512 像素时细线会被平滑，需在预览图上复核并限制新增高光裁剪
         source = _make_gradient_rgb(0.35, 0.60, height=852, width=1280)
         source[:, ::8, 0] = 0.98
 
@@ -209,8 +209,8 @@ class SuggestionPipelineTests(unittest.TestCase):
         self.assertLessEqual(gain, config.max_sharpening_laplacian_gain)
 
     def test_preview_scale_detects_thin_color_dot_sharpening_gain(self) -> None:
-        # 1280x852 灰度渐变图每隔 8 像素加入等亮度红点（缩图至 512 时被平滑），
-        # 验证预览尺度锐化增益复核能捕获异常放大并使最终预览增益严格满足默认上限
+        # 在 1280x852 灰度渐变图中沿两个方向每隔 8 像素加入等加权灰度的红点
+        # 最长边缩至 512 像素时红点会被平滑，需在预览图上复核锐化增益并限制在默认上限内
         source = _make_gradient_rgb(0.40, 0.56, height=852, width=1280)
         dot_y = slice(None, None, 8)
         dot_x = slice(None, None, 8)

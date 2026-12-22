@@ -157,7 +157,7 @@ class SnapshotRecoveryTests(unittest.TestCase):
             SuggestedParameters(**ImageParameters(gamma=1.2).model_dump())
         )
 
-        recovered = ParameterEditor.from_snapshot(snapshot)
+        recovered = ParameterEditor(snapshot=snapshot)
         self.assertEqual(recovered.snapshot, snapshot)
         redone = recovered.redo(_revision(recovered))
         self.assertEqual(redone.revision, snapshot.revision + 1)
@@ -188,16 +188,16 @@ class SnapshotRecoveryTests(unittest.TestCase):
             {"entries": (current, redo.model_copy(update={"parameters": invalid}))},
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                ParameterEditor.from_snapshot(
-                    snapshot.model_copy(
+                ParameterEditor(
+                    snapshot=snapshot.model_copy(
                         update={"history": history.model_copy(update=change)}
                     )
                 )
         suggestions = SuggestedParameters(**ImageParameters().model_dump())
         invalid_suggestions = suggestions.model_copy(update={"gamma": 0.0})
         with self.assertRaises(ValidationError):
-            ParameterEditor.from_snapshot(
-                snapshot.model_copy(
+            ParameterEditor(
+                snapshot=snapshot.model_copy(
                     update={"suggested_parameters": invalid_suggestions}
                 )
             )
@@ -210,7 +210,7 @@ class SnapshotSerializationTests(unittest.TestCase):
             snapshot = ParameterEditor().set_suggestions(SuggestedParameters(**values))
             restored = ParameterSnapshot.model_validate_json(snapshot.model_dump_json())
             self.assertEqual(restored.suggested_parameters.denoising, strength)
-            self.assertEqual(ParameterEditor.from_snapshot(restored).snapshot, snapshot)
+            self.assertEqual(ParameterEditor(snapshot=restored).snapshot, snapshot)
 
     def test_snapshot_json_roundtrip(self) -> None:
         editor = ParameterEditor()
@@ -224,15 +224,12 @@ class SnapshotSerializationTests(unittest.TestCase):
 
         self.assertEqual(restored, editor.snapshot)
 
-    def test_legacy_exposure_only_history_loads_with_neutral_defaults(self) -> None:
-        legacy = ParameterSnapshot(
-            revision=1,
-            current_parameters=ImageParameters(exposure=0.5),
-        ).model_dump(mode="json")
-        legacy["current_parameters"] = {"exposure": 0.5}
-        legacy["history"]["baseline"]["parameters"] = {"exposure": 0.0}
+    def test_partial_runtime_parameters_use_neutral_defaults(self) -> None:
+        payload = _commit(ParameterEditor(), exposure=0.5).model_dump(mode="json")
+        payload["current_parameters"] = {"exposure": 0.5}
+        payload["history"]["baseline"]["parameters"] = {"exposure": 0.0}
 
-        snapshot = ParameterSnapshot.model_validate_json(json.dumps(legacy))
+        snapshot = ParameterSnapshot.model_validate_json(json.dumps(payload))
 
         self.assertEqual(snapshot.current_parameters, ImageParameters(exposure=0.5))
         self.assertEqual(snapshot.history.baseline.parameters, ImageParameters())

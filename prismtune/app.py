@@ -1,18 +1,25 @@
 import asyncio
+import logging
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
+from starlette.staticfiles import NotModifiedResponse
 from starlette.types import Scope
 
 from .connection import can_write_project
-from .image.io import MAX_INPUT_BYTES, ImageDecodeError
-from .models.parameters import ImageParameters
-from .project import ImageProject
 from .socket import SocketServer
+
+_EXPORT_CHUNK_BYTES = 64 * 1024
+
+# 上传开始后限制整个请求体的接收时间，避免停滞的连接长期占用导入与导出名额
+_UPLOAD_RECEIVE_TIMEOUT = 120
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
@@ -29,13 +36,22 @@ class FrontendFiles(StaticFiles):
 
 
 def create_app() -> FastAPI:
-    """创建 PrismTune Web 应用"""
-    app = FastAPI(title="PrismTune")
-
-    # 每个应用实例独立持有连接集合与活动项目
+    """创建共享同一活动项目和项目库的 HTTP 与 WebSocket 应用"""
     socket_server = SocketServer()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+        """启动时在工作线程建立项目库索引"""
+        try:
+            await asyncio.to_thread(socket_server.storage.list_projects)
+        except OSError:
+            # 目录暂时不可读时仍可编辑内存项目，下次访问项目库时重试
+            logging.getLogger(__name__).exception("初始化项目库失败")
+        yield
+
+    app = FastAPI(title="PrismTune", lifespan=lifespan)
+    frontend = FrontendFiles(directory=FRONTEND_DIR, html=True)
     app.state.socket_server = socket_server
-    import_lock = asyncio.Lock()
 
     # 路由按 ASGI 协议类型匹配，根 WebSocket 与 HTTP 首页共用路径
     app.add_api_websocket_route("/", socket_server.handle_connection)
@@ -50,55 +66,106 @@ def create_app() -> FastAPI:
         """服务可达性检查接口"""
         return {"success": True}
 
-    parameter_definitions = ImageParameters.definitions()
-
-    @app.get("/api/parameters", tags=["project"])
-    async def get_parameters() -> dict[str, dict[str, float]]:
-        """获取全局图像调节参数的控件定义"""
-        return parameter_definitions
-
-    @app.post("/api/images", tags=["project"], status_code=204)
-    async def import_image(request: Request) -> Response:
-        """从请求体导入单张图像并向已连接的客户端推送新项目快照"""
+    @app.post("/api/imports/{import_id}", tags=["project"], status_code=202)
+    async def upload_image(import_id: UUID, request: Request) -> Response:
+        """按一次性申请接收原始文件，完整接收后交给后台创建项目"""
         if not can_write_project(request):
             raise HTTPException(403, "当前仅支持本机导入图像")
-        if request.headers.get("content-type") != "application/octet-stream":
-            raise HTTPException(415, "请以 application/octet-stream 上传原始文件")
 
-        # 从接收文件到发布首帧只允许一次导入，避免多个全分辨率解码任务同时占用内存
-        if import_lock.locked():
-            raise HTTPException(409, "正在导入其他图像")
-        async with import_lock:
-            # 按实际接收的字节数限制文件大小，兼容未提供 Content-Length 的请求
+        # 首次匹配即消费申请，后续请求无法复用同一标识
+        pending = socket_server.active_import
+        if pending is None or pending.id != import_id or pending.expiry is None:
+            raise HTTPException(409, "上传申请已失效，请重新导入")
+        pending.expiry.cancel()
+        pending.expiry = None
+        try:
+            if request.headers.get("content-type") != "application/octet-stream":
+                raise HTTPException(415, "请以 application/octet-stream 上传原始文件")
+            length = request.headers.get("content-length")
+            if length is not None and length != str(pending.size):
+                raise HTTPException(422, "上传文件大小与申请不符")
+
+            # 申请大小已受文件上限约束，分块上传仍按实际字节数检查
             with BytesIO() as buffer:
-                async for chunk in request.stream():
-                    if buffer.tell() + len(chunk) > MAX_INPUT_BYTES:
-                        raise HTTPException(413, "图像文件超过大小限制")
-                    buffer.write(chunk)
+                async with asyncio.timeout(_UPLOAD_RECEIVE_TIMEOUT):
+                    async for chunk in request.stream():
+                        if buffer.tell() + len(chunk) > pending.size:
+                            raise HTTPException(413, "上传数据超过申请大小")
+                        buffer.write(chunk)
+                if buffer.tell() != pending.size:
+                    raise HTTPException(422, "上传文件不完整")
                 data = buffer.getvalue()
 
-            # 在工作线程中完成解码和首帧渲染，成功后才在事件循环中替换当前项目
-            try:
-                project = await asyncio.to_thread(ImageProject, data)
-            except ImageDecodeError as error:
-                raise HTTPException(422, str(error)) from error
-
-            await socket_server.activate_project(project)
-            return Response(status_code=204)
+            pending.task = asyncio.create_task(
+                socket_server.process_import(pending, data)
+            )
+            return Response(status_code=202)
+        except TimeoutError as error:
+            raise HTTPException(408, "上传超时，请重新导入") from error
+        except ClientDisconnect as error:
+            raise HTTPException(400, "上传连接已断开") from error
+        finally:
+            # HTTP 中断或校验失败时立即释放，受理后由后台任务负责释放
+            if pending.task is None:
+                socket_server.release_import(pending)
 
     @app.get("/api/projects/{project_id}/preview/{preview_key}", tags=["project"])
-    async def get_preview(project_id: UUID, preview_key: str) -> Response:
-        """读取活动项目的原图或当前编辑结果的 WebP 预览"""
+    async def get_preview(
+        project_id: UUID, preview_key: str, request: Request
+    ) -> Response:
+        """读取活动项目的原图或当前结果，按 WebP 内容摘要验证浏览器缓存"""
         project = socket_server.active_project
-        data = project.get_preview_bytes(project_id, preview_key) if project else None
-        if data is None:
-            raise HTTPException(404, "当前预览不存在")
-        return Response(
-            data, media_type="image/webp", headers={"Cache-Control": "no-store"}
+        preview = project.get_preview(project_id, preview_key) if project else None
+        if preview is None:
+            # 撤销或重做后同一地址可能再次可用
+            raise HTTPException(
+                404, "当前预览不存在", headers={"Cache-Control": "no-store"}
+            )
+
+        response = Response(
+            preview.data,
+            media_type="image/webp",
+            headers={"Cache-Control": "private, max-age=3600", "ETag": preview.etag},
+        )
+        # 复用 Starlette 对弱标签、候选列表和通配符的条件请求判断
+        if frontend.is_not_modified(response.headers, request.headers):
+            return NotModifiedResponse(response.headers)
+        return response
+
+    @app.get("/api/projects/{project_id}/exports/{export_id}", tags=["project"])
+    async def download_export(
+        project_id: UUID, export_id: UUID, request: Request
+    ) -> Response:
+        """发送已完成的导出附件，下载期间可切换项目"""
+        if not can_write_project(request):
+            raise HTTPException(403, "当前仅支持本机下载导出图像")
+        result = socket_server.exports.get_result(project_id, export_id)
+        if result is None:
+            raise HTTPException(404, "导出结果不存在或已过期，请重新导出")
+
+        # 多个版本可能共用相同图像数据，客户端按各自确认的版本命名
+        filename = f"prismtune-{project_id.hex[:8]}.{result.encoder.extension}"
+        headers = {
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Length": str(len(result.data)),
+            "Cache-Control": "no-store",
+        }
+        if len(result.data) <= _EXPORT_CHUNK_BYTES:
+            return Response(
+                result.data, media_type=result.encoder.media_type, headers=headers
+            )
+
+        # 分次交给 ASGI 服务器，让慢连接在下一次发送时等待写缓冲区排空
+        async def chunks() -> AsyncIterator[bytes]:
+            for start in range(0, len(result.data), _EXPORT_CHUNK_BYTES):
+                yield result.data[start : start + _EXPORT_CHUNK_BYTES]
+
+        return StreamingResponse(
+            chunks(), media_type=result.encoder.media_type, headers=headers
         )
 
     # 业务路由优先匹配，根静态挂载作为最后的路径匹配入口
-    app.mount("/", FrontendFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+    app.mount("/", frontend, name="frontend")
 
     return app
 

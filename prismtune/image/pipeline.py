@@ -112,19 +112,26 @@ def _run_pipeline(
 
 
 def render_image(
-    source: np.ndarray, parameters: ImageParameters, *, validate_input: bool = True
+    source: np.ndarray,
+    parameters: ImageParameters,
+    *,
+    validate_input: bool = True,
+    in_place: bool = False,
 ) -> np.ndarray:
     """按统一参数依次进行降噪、曝光、Gamma、对比度和锐化，返回标准图像
 
     输入为范围 [0, 1] 的 (H, W, 3) float32 sRGB 编码图像。
     validate_input 默认校验源图，关闭时由调用方保证源图符合上述约定。
-    每次从源图重新处理，返回独立数组，所有阶段关闭时返回原图副本。
+    默认返回独立数组，所有阶段关闭时返回原图副本。
+    仅当调用方独占可写源图时，才可传入 in_place=True 将结果写回源图。
     降噪强度映射到颜色尺度，锐化强度映射到细节倍率。两项强度均以 0 表示关闭。
     中间越界值保留至全部调节结束，再校验有限性并统一裁剪。
     """
     # 校验统一参数快照，model_copy 的更新也在此处重新校验
     if not isinstance(parameters, ImageParameters):
         raise TypeError("parameters 必须是 ImageParameters")
+    if not isinstance(in_place, bool):
+        raise TypeError("in_place 必须是 bool")
     parameters = ImageParameters.model_validate(parameters.model_dump())
 
     # 在图像扫描与分配前完成强度映射及各启用阶段的参数校验
@@ -142,12 +149,18 @@ def render_image(
     if parameters.sharpening > 0.0:
         validate_unsharp_parameters(_SHARPEN_SIGMA, sharpen_amount)
 
+    if in_place:
+        if not isinstance(source, np.ndarray):
+            raise TypeError("原地渲染要求输入为 numpy.ndarray")
+        if not source.flags.writeable:
+            raise ValueError("in_place=True 要求输入数组可写")
+
     # 已校验的预览源图可跳过整图扫描
     if validate_input:
         validate_image(source)
 
-    # 原图只读，后续各阶段写回本次渲染独有的工作图
-    working_image = source.copy()
+    # 预览保留源图，导出可复用本次独占的解码数组
+    working_image = source if in_place else source.copy()
     working_image = _run_pipeline(
         working_image, parameters, denoise_sigma_color, sharpen_amount
     )

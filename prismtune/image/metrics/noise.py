@@ -10,7 +10,7 @@
 import math
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from scipy import ndimage
 
 from ..core import validate_luma_image
@@ -50,6 +50,13 @@ class NoiseMetrics(BaseModel):
     is_reliable: bool = Field(
         description="本次估计是否通过平坦样本数量、覆盖比例和异常残差比例检查",
     )
+
+    @model_validator(mode="after")
+    def validate_reliability(self) -> "NoiseMetrics":
+        """校验噪声估计值与可靠性状态一致"""
+        if self.is_reliable != (self.estimated_luma_noise_std is not None):
+            raise ValueError("噪声估计值与可靠性状态不一致")
+        return self
 
 
 def _flat_mask(luma: np.ndarray) -> np.ndarray:
