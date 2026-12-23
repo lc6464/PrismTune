@@ -82,29 +82,16 @@ export class ProjectClient extends EventTarget {
 	/** 切换项目或启动对话前等候已登记的编辑，失败或换图时中止后续操作 */
 	async waitForEdits() {
 		const session = this.#session;
-		if (!session) {
-			await undefined;
-			if (this.#session !== null) {
-				throw new Error("项目已切换或连接已断开");
-			}
-			return;
-		}
-		await this.#drainEdits(session);
-	}
-
-	/** 依次排空当前会话已排队的编辑提交，先前编辑失败时向调用方传播错误 */
-	async #drainEdits(session) {
-		while (session === this.#session) {
-			const pending = session.pending;
+		// 首次导入时没有活动项目，同样需要在让出执行权后检查项目是否切换
+		// 等待期间可能又有新的编辑排入队尾
+		let pending;
+		do {
+			pending = session?.pending;
 			await pending;
 			if (session !== this.#session) {
 				throw new Error("项目已切换或连接已断开");
 			}
-			if (session.pending === pending) {
-				return;
-			}
-		}
-		throw new Error("项目已切换或连接已断开");
+		} while (session?.pending !== pending);
 	}
 
 	/** 项目库中已绑定的稳定标识 */
@@ -243,7 +230,7 @@ export class ProjectClient extends EventTarget {
 		if (!session) {
 			throw new Error("当前没有已同步的项目");
 		}
-		await this.#drainEdits(session);
+		await this.waitForEdits();
 		return this.#send(session, "project.save", {});
 	}
 }

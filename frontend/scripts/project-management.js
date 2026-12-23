@@ -14,6 +14,20 @@ function formatTimestamp(value) {
 	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+/** 为项目库和同源选择列表填充项目摘要与操作目标 */
+function createProjectItem(template, item, activeDiskId) {
+	const fragment = template.content.cloneNode(true);
+	fragment.querySelector("strong").textContent = item.name;
+	fragment.querySelector("small").textContent =
+		`${item.source_format} · ${item.source_image.width}x${item.source_image.height} · ${formatTimestamp(item.updated_at)}`;
+	fragment.querySelector(".project-current-badge").hidden = item.project_id !== activeDiskId;
+	for (const button of fragment.querySelectorAll("button")) {
+		button.dataset.diskProjectId = item.project_id;
+		button.dataset.projectName = item.name;
+	}
+	return fragment;
+}
+
 const SAVE_STATUS_LABELS = {
 	pending: "有未保存的修改",
 	saving: "正在保存",
@@ -392,21 +406,11 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 
 			projectsList.replaceChildren();
 			for (const item of library.projects) {
-				const fragment = projectItemTemplate.content.cloneNode(true);
-				fragment.querySelector("strong").textContent = item.name;
-				fragment.querySelector("small").textContent =
-					`${item.source_format} · ${item.source_image.width}x${item.source_image.height} · ${formatTimestamp(item.updated_at)}`;
-				const isCurrent = item.project_id === library.active_project_id;
-				const badge = fragment.querySelector(".project-current-badge");
-				const openItem = fragment.querySelector('button[data-project-action="open"]');
-				const renameItem = fragment.querySelector('button[data-project-action="rename"]');
-				const deleteItem = fragment.querySelector('button[data-project-action="delete"]');
-				badge.hidden = !isCurrent;
-				openItem.hidden = isCurrent;
-				deleteItem.hidden = isCurrent;
-				for (const actionButton of [openItem, renameItem, deleteItem]) {
-					actionButton.dataset.diskProjectId = item.project_id;
-					actionButton.dataset.projectName = item.name;
+				const fragment = createProjectItem(projectItemTemplate, item, library.active_project_id);
+				// 活动项目可以改名，不能重复打开或删除
+				if (item.project_id === library.active_project_id) {
+					fragment.querySelector('[data-project-action="open"]').hidden = true;
+					fragment.querySelector('[data-project-action="delete"]').hidden = true;
 				}
 				projectsList.append(fragment);
 			}
@@ -707,22 +711,9 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 	/** 渲染重复原图对应的同源项目选择列表 */
 	function renderNameMatches(matches, activeDiskId) {
 		matchesList.replaceChildren();
-		const list = Array.isArray(matches) ? matches : [];
-		matchesSection.hidden = list.length === 0;
-		for (const item of list) {
-			const fragment = matchTemplate.content.cloneNode(true);
-			fragment.querySelector("strong").textContent = item.name;
-			fragment.querySelector("small").textContent =
-				`${item.source_format} · ${item.source_image.width}x${item.source_image.height} · ${formatTimestamp(item.updated_at)}`;
-			const badge = fragment.querySelector(".project-current-badge");
-			badge.hidden = item.project_id !== activeDiskId;
-			const restoreBtn = fragment.querySelector('button[data-match-action="restore"]');
-			restoreBtn.dataset.diskProjectId = item.project_id;
-			restoreBtn.dataset.projectName = item.name;
-			const overwriteBtn = fragment.querySelector('button[data-match-action="overwrite"]');
-			overwriteBtn.dataset.diskProjectId = item.project_id;
-			overwriteBtn.dataset.projectName = item.name;
-			matchesList.append(fragment);
+		matchesSection.hidden = matches.length === 0;
+		for (const item of matches) {
+			matchesList.append(createProjectItem(matchTemplate, item, activeDiskId));
 		}
 	}
 
@@ -740,37 +731,21 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		syncSaveUi();
 		let requestSent = false;
 		try {
-			if (action === "create") {
+			// 取消导入不切换项目，旧项目的编辑可以继续提交
+			if (action !== "cancel") {
 				await client.waitForEdits();
 				if (task !== active) {
 					return false;
 				}
-				requestSent = true;
-				await connection.request("import.confirm", { import_id: task.id, name: name.value });
-			} else if (action === "restore") {
-				await client.waitForEdits();
-				if (task !== active) {
-					return false;
-				}
-				requestSent = true;
-				await connection.request("import.restore", {
-					import_id: task.id,
-					disk_project_id: options.diskProjectId,
-				});
-			} else if (action === "overwrite") {
-				await client.waitForEdits();
-				if (task !== active) {
-					return false;
-				}
-				requestSent = true;
-				await connection.request("import.overwrite", {
-					import_id: task.id,
-					disk_project_id: options.diskProjectId,
-				});
-			} else {
-				requestSent = true;
-				await connection.request("import.cancel", { import_id: task.id });
 			}
+			const payload = { import_id: task.id };
+			if (action === "create") {
+				payload.name = name.value;
+			} else if (action === "restore" || action === "overwrite") {
+				payload.disk_project_id = options.diskProjectId;
+			}
+			requestSent = true;
+			await connection.request(action === "create" ? "import.confirm" : `import.${action}`, payload);
 			if (task === active && task.phase === "submitting") {
 				task.phase = "accepted";
 				closeConfirmDialog();
@@ -795,7 +770,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 				finish(reason.message, true);
 				return false;
 			}
-			// 请求发出后因超时或断线未能确认结果，立即收口，禁止重复提交高风险操作
+			// 请求发出后因超时或断线未能确认结果，结束本次等待，避免重复提交
 			if (requestSent && !reason?.cause) {
 				finish("操作结果尚未确认，重连后请检查项目库", true);
 				return false;
@@ -873,7 +848,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 			openConfirmDialog({
 				title: "确认覆盖已有项目",
 				targetText: `目标项目：${projectName}`,
-				description: "将保留原图、项目名称与创建时间，清空当前参数、操作历史和调节建议并重置为中性状态。此操作不可撤销。",
+				description: "将保留原图、项目名称与创建时间，重置目标项目的参数、清空操作历史并重新计算建议。此操作不可撤销。",
 				backLabel: "返回",
 				submitLabel: "确认覆盖",
 				onConfirm: async () => {
@@ -925,7 +900,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		}
 		switch (payload.status) {
 			case "awaiting_name": {
-				const matches = Array.isArray(payload.matches) ? payload.matches : [];
+				const { matches } = payload;
 				const hasMatches = matches.length > 0;
 				active.phase = "naming";
 				status.textContent = hasMatches ? "发现相同原图的已有项目" : "等待确认项目名称";

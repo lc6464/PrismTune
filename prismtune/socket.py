@@ -170,7 +170,7 @@ class SocketServer:
     ) -> None:
         """申请唯一导入名额，异步查询容量后再同步核对资格并占用"""
         size = (request.payload or {}).get("size")
-        if not self._can_import(connection):
+        if not self._can_manage_projects(connection):
             await connection.send_failure(request.id, "FORBIDDEN", "当前无法导入图像")
             return
         if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
@@ -192,7 +192,7 @@ class SocketServer:
             )
             return
 
-        if not self._can_import(connection):
+        if not self._can_manage_projects(connection):
             await connection.send_failure(request.id, "FORBIDDEN", "当前无法导入图像")
         elif self._import_busy:
             await connection.send_failure(
@@ -219,8 +219,8 @@ class SocketServer:
         """图片导入或项目打开正在占用处理名额"""
         return self.imports.busy or self._opening_task is not None
 
-    def _can_import(self, connection: ClientConnection) -> bool:
-        """关闭期间不再受理新的申请或确认"""
+    def _can_manage_projects(self, connection: ClientConnection) -> bool:
+        """检查服务是否仍在运行且连接有权管理项目"""
         return (
             not self._closing
             and connection in self.connections
@@ -233,7 +233,7 @@ class SocketServer:
         """核对命名阶段的申请归属与等待状态，失败时直接发送业务错误"""
         fields = request.payload or {}
         pending = self.imports.active
-        if not self._can_import(connection) or (
+        if not self._can_manage_projects(connection) or (
             pending is not None and pending.connection is not connection
         ):
             await connection.send_failure(request.id, "FORBIDDEN", "无权处理本次导入")
@@ -278,7 +278,7 @@ class SocketServer:
 
         # 查询期间可能已超时、断线或进入另一轮命名
         if (
-            not self._can_import(connection)
+            not self._can_manage_projects(connection)
             or not self.imports.is_active(pending)
             or not pending.can_confirm(connection, round_id)
         ):
@@ -459,7 +459,7 @@ class SocketServer:
         self, connection: ClientConnection, request: SocketRequest
     ) -> None:
         """核对权限与名额后，在后台加载并切换到已有磁盘项目"""
-        if not self._can_import(connection):
+        if not self._can_manage_projects(connection):
             await connection.send_failure(request.id, "FORBIDDEN", "当前无法打开项目")
             return
         disk_project_id = self._parse_disk_project_id(
@@ -561,7 +561,7 @@ class SocketServer:
         self, connection: ClientConnection, request: SocketRequest
     ) -> None:
         """校验名称和并发资格后重命名项目，活动项目改名不中断编辑与历史"""
-        if not self._can_import(connection):
+        if not self._can_manage_projects(connection):
             await connection.send_failure(request.id, "FORBIDDEN", "当前无法重命名项目")
             return
         fields = request.payload or {}
@@ -589,7 +589,7 @@ class SocketServer:
             return
 
         async with self._rename_lock:
-            if not self._can_import(connection):
+            if not self._can_manage_projects(connection):
                 await connection.send_failure(
                     request.id, "FORBIDDEN", "当前无法重命名项目"
                 )
@@ -691,7 +691,7 @@ class SocketServer:
         self, connection: ClientConnection, request: SocketRequest
     ) -> None:
         """安全删除非活动磁盘项目，拒绝删除当前活动项目或正在操作的项目"""
-        if not self._can_import(connection):
+        if not self._can_manage_projects(connection):
             await connection.send_failure(request.id, "FORBIDDEN", "当前无法删除项目")
             return
         fields = request.payload or {}
@@ -905,7 +905,7 @@ class SocketServer:
         payload: dict[str, object] = {"import_id": str(pending.id)}
         try:
             # 文件上传期间申请方可能已经断线，此时无需计算摘要或查询项目库
-            if pending.connection is None or not self._can_import(pending.connection):
+            if pending.connection is None or not self._can_manage_projects(pending.connection):
                 return
             matches = await self.imports.prepare_source(pending, data)
             prompt: dict[str, object] = {
@@ -918,7 +918,7 @@ class SocketServer:
             while True:
                 try:
                     choice = await self.imports.wait_for_name(
-                        pending, prompt, self._can_import
+                        pending, prompt, self._can_manage_projects
                     )
                 except TimeoutError:
                     payload.update(
