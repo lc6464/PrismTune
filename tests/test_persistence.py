@@ -269,6 +269,8 @@ class ProjectFileJsonTests(unittest.TestCase):
         editor = ParameterEditor(snapshot=saved.parameters)
         self.assertEqual(editor.snapshot.revision, 4)
         self.assertEqual(editor.snapshot.history.cursor, 2)
+        # 旧文件没有记录操作来源，恢复时不能将历史一律标为手动调节
+        self.assertIsNone(editor.snapshot.history.current.source)
         self.assertEqual(editor.snapshot.suggested_parameters.denoising, 0.05)
         self.assertEqual(saved.suggestion_metadata.algorithm_version, "test-1.2")
         self.assertEqual(
@@ -277,6 +279,7 @@ class ProjectFileJsonTests(unittest.TestCase):
         )
         redone = editor.redo(_revision(editor))
         self.assertEqual(redone.current_parameters.contrast, -0.2)
+        self.assertIsNone(redone.history.current.source)
 
     def test_incompatible_parameters_and_suggestions(self) -> None:
         # 这些修改仍符合单个字段的取值范围，但会改变编辑含义或建议归属
