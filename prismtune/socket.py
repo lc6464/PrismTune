@@ -8,6 +8,7 @@ from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from threading import Event
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -37,7 +38,7 @@ from .imports import (
 )
 from .models.agent import AGENT_HISTORY_BYTES, AGENT_HISTORY_LIMIT, AgentStart
 from .models.parameters import ImageParameters
-from .models.persistence import validate_project_name
+from .models.persistence import ProjectLibrary, validate_project_name
 from .models.project import ProjectSnapshot
 from .models.requests import (
     ExportRequest,
@@ -131,8 +132,8 @@ class SocketServer:
         self.handlers: dict[str, SocketHandler] = {
             "import.prepare": self.handle_import_prepare,
             "import.confirm": self.handle_import_confirm,
-            "import.restore": self.handle_import_restore,
-            "import.overwrite": self.handle_import_overwrite,
+            "import.restore": partial(self.handle_import_existing, "restore"),
+            "import.overwrite": partial(self.handle_import_existing, "overwrite"),
             "import.cancel": self.handle_import_cancel,
             "export.start": partial(
                 self.handle_project_operation, ExportRequest, self.start_export
@@ -259,6 +260,34 @@ class SocketServer:
         pending.cancel()
         await connection.send_response(request.id, {"import_id": str(pending.id)})
 
+    async def _library_for_choice(
+        self,
+        connection: ClientConnection,
+        request: SocketRequest,
+        pending: ImageImport,
+        round_id: int,
+    ) -> ProjectLibrary | None:
+        """读取项目库，在返回摘要前复核本轮导入资格"""
+        try:
+            library = await asyncio.to_thread(self.storage.list_projects)
+        except OSError:
+            await connection.send_failure(
+                request.id, "LIBRARY_UNAVAILABLE", "无法读取项目库"
+            )
+            return None
+
+        # 查询期间可能已超时、断线或进入另一轮命名
+        if (
+            not self._can_import(connection)
+            or not self.imports.is_active(pending)
+            or not pending.can_confirm(connection, round_id)
+        ):
+            await connection.send_failure(
+                request.id, "IMPORT_EXPIRED", "导入申请已失效"
+            )
+            return None
+        return library
+
     async def handle_import_confirm(
         self, connection: ClientConnection, request: SocketRequest
     ) -> None:
@@ -273,23 +302,8 @@ class SocketServer:
         except (TypeError, ValueError) as error:
             await connection.send_failure(request.id, "INVALID_PARAMS", str(error))
             return
-        try:
-            library = await asyncio.to_thread(self.storage.list_projects)
-        except OSError:
-            await connection.send_failure(
-                request.id, "LIBRARY_UNAVAILABLE", "无法读取项目库"
-            )
-            return
-
-        # 查询期间可能已超时、断线或进入另一轮命名
-        if (
-            not self._can_import(connection)
-            or not self.imports.is_active(pending)
-            or not pending.can_confirm(connection, round_id)
-        ):
-            await connection.send_failure(
-                request.id, "IMPORT_EXPIRED", "导入申请已失效"
-            )
+        library = await self._library_for_choice(connection, request, pending, round_id)
+        if library is None:
             return
         if library.full:
             await connection.send_failure(
@@ -305,10 +319,13 @@ class SocketServer:
         pending.confirm(name)
         await connection.send_response(request.id, {"import_id": str(pending.id)})
 
-    async def handle_import_restore(
-        self, connection: ClientConnection, request: SocketRequest
+    async def handle_import_existing(
+        self,
+        action: Literal["restore", "overwrite"],
+        connection: ClientConnection,
+        request: SocketRequest,
     ) -> None:
-        """原连接在重复导入时恢复已有的同源项目，复用当前导入名额"""
+        """复用本轮导入名额，核对同源项目后受理恢复或覆盖"""
         resolved = await self._resolve_awaiting_import(connection, request)
         if resolved is None:
             return
@@ -322,24 +339,9 @@ class SocketServer:
             )
             return
 
-        try:
-            library = await asyncio.to_thread(self.storage.list_projects)
-        except OSError:
-            await connection.send_failure(
-                request.id, "LIBRARY_UNAVAILABLE", "无法读取项目库"
-            )
+        library = await self._library_for_choice(connection, request, pending, round_id)
+        if library is None:
             return
-
-        if (
-            not self._can_import(connection)
-            or not self.imports.is_active(pending)
-            or not pending.can_confirm(connection, round_id)
-        ):
-            await connection.send_failure(
-                request.id, "IMPORT_EXPIRED", "导入申请已失效"
-            )
-            return
-
         target = next(
             (item for item in library.projects if item.project_id == disk_project_id),
             None,
@@ -347,7 +349,7 @@ class SocketServer:
         if target is None:
             if disk_project_id in library.unavailable:
                 await connection.send_failure(
-                    request.id, "PROJECT_UNAVAILABLE", "目标项目不可用，无法恢复"
+                    request.id, "PROJECT_UNAVAILABLE", "目标项目不可用"
                 )
             else:
                 await connection.send_failure(
@@ -360,87 +362,21 @@ class SocketServer:
             )
             return
 
-        # 恢复当前已打开项目时保留内存状态与编辑，不触发切换锁定
-        active = self.active_project
-        is_current = (
-            active is not None
-            and active.disk_project is not None
-            and active.disk_project.project_id == disk_project_id
-        )
-        if not is_current:
-            self._begin_project_switch()
-        pending.choose(ImportChoice("restore", disk_project_id=disk_project_id))
-        await connection.send_response(request.id, {"import_id": str(pending.id)})
-
-    async def handle_import_overwrite(
-        self, connection: ClientConnection, request: SocketRequest
-    ) -> None:
-        """原连接在二次确认后覆盖已有同源项目，复用当前导入名额"""
-        resolved = await self._resolve_awaiting_import(connection, request)
-        if resolved is None:
-            return
-        pending, round_id = resolved
-        disk_project_id = self._parse_disk_project_id(
-            (request.payload or {}).get("disk_project_id")
-        )
-        if disk_project_id is None:
-            await connection.send_failure(
-                request.id, "INVALID_PARAMS", "磁盘项目标识无效"
-            )
-            return
-
-        try:
-            library = await asyncio.to_thread(self.storage.list_projects)
-        except OSError:
-            await connection.send_failure(
-                request.id, "LIBRARY_UNAVAILABLE", "无法读取项目库"
-            )
-            return
-
-        if (
-            not self._can_import(connection)
-            or not self.imports.is_active(pending)
-            or not pending.can_confirm(connection, round_id)
+        # 只允许覆盖用户本轮看到且名称未变化的项目
+        if action == "overwrite" and not any(
+            item.project_id == disk_project_id and item.name == target.name
+            for item in pending.matches
         ):
-            await connection.send_failure(
-                request.id, "IMPORT_EXPIRED", "导入申请已失效"
-            )
-            return
-
-        target = next(
-            (item for item in library.projects if item.project_id == disk_project_id),
-            None,
-        )
-        if target is None:
-            if disk_project_id in library.unavailable:
-                await connection.send_failure(
-                    request.id, "PROJECT_UNAVAILABLE", "目标项目不可用，无法覆盖"
-                )
-            else:
-                await connection.send_failure(
-                    request.id, "PROJECT_NOT_FOUND", "目标项目不存在"
-                )
-            return
-        if target.source_image.sha256 != pending.source_sha256:
-            await connection.send_failure(
-                request.id, "SOURCE_MISMATCH", "目标项目与本次上传的原图不一致"
-            )
-            return
-
-        # 确认前若目标项目被重命名或不在本轮同源列表中，拒绝静默覆盖
-        shown = next(
-            (item for item in pending.matches if item.project_id == disk_project_id),
-            None,
-        )
-        if shown is None or shown.name != target.name:
             await connection.send_failure(
                 request.id, "PROJECT_CHANGED", "目标项目信息已变化，请重新导入确认"
             )
             return
 
-        # 无论目标是否为当前活动项目，都须先锁定旧项目并排空在途自动保存
-        self._begin_project_switch()
-        pending.choose(ImportChoice("overwrite", disk_project_id=disk_project_id))
+        # 恢复当前项目保留内存编辑，覆盖当前项目仍须先排空旧写入
+        is_current = self._active_disk_project_id() == str(disk_project_id)
+        if action == "overwrite" or not is_current:
+            self._begin_project_switch()
+        pending.choose(ImportChoice(action, disk_project_id=disk_project_id))
         await connection.send_response(request.id, {"import_id": str(pending.id)})
 
     def _parse_disk_project_id(self, value: object) -> UUID | None:
@@ -993,29 +929,54 @@ class SocketServer:
                     payload.update(status="cancelled")
                     break
 
-                if choice.action == "restore":
-                    target_id = choice.disk_project_id
-                    if target_id is None:
-                        raise RuntimeError("恢复目标项目标识缺失")
-                    active = self.active_project
-                    if (
-                        active is not None
-                        and active.disk_project is not None
-                        and active.disk_project.project_id == target_id
-                    ):
-                        payload.update(
-                            status="completed",
-                            project_id=str(active.project_id),
-                            already_open=True,
+                # 恢复当前项目只结束本次上传，不重新加载，也不改动保存进度
+                target_id = choice.disk_project_id
+                active = self.active_project
+                if (
+                    choice.action == "restore"
+                    and active is not None
+                    and active.disk_project is not None
+                    and active.disk_project.project_id == target_id
+                ):
+                    payload.update(
+                        status="completed",
+                        project_id=str(active.project_id),
+                        already_open=True,
+                    )
+                    break
+
+                # 三种切换都必须先保存旧项目，再准备目标，最后复核资格并激活
+                if not await self.autosave.flush_project(active):
+                    payload.update(
+                        status="failed",
+                        code="PROJECT_FLUSH_FAILED",
+                        message="当前项目未能保存，已取消切换",
+                    )
+                    break
+
+                warning = None
+                if choice.action == "create":
+                    name = choice.name
+                    if name is None:
+                        raise RuntimeError("新建项目名称缺失")
+                    try:
+                        project, warning = await self.imports.create_project(
+                            pending, data, name
                         )
-                        break
-                    if not await self.autosave.flush_project(self.active_project):
-                        payload.update(
-                            status="failed",
-                            code="PROJECT_FLUSH_FAILED",
-                            message="当前项目未能保存，已取消切换",
+                    except ImportNameConflictError as error:
+                        self._finish_project_switch()
+                        matches = await self.imports.refresh_matches(pending)
+                        prompt.update(
+                            matching_count=len(matches),
+                            matches=[item.model_dump(mode="json") for item in matches],
+                            active_project_id=self._active_disk_project_id(),
+                            code="NAME_CONFLICT",
+                            message=str(error),
                         )
-                        break
+                        continue
+                elif target_id is None:
+                    raise RuntimeError("同源项目标识缺失")
+                elif choice.action == "restore":
                     project, failure = await self._load_project_from_disk(
                         target_id, expected_sha256=pending.source_sha256
                     )
@@ -1026,28 +987,7 @@ class SocketServer:
                         )
                         payload.update(status="failed", code=code, message=message)
                         break
-                    if (
-                        not self.imports.is_active(pending)
-                        or not self._can_commit_switch()
-                    ):
-                        raise RuntimeError("项目切换资格已失效")
-                    await self.activate_project(project)
-                    payload.update(
-                        status="completed", project_id=str(project.project_id)
-                    )
-                    break
-
-                if choice.action == "overwrite":
-                    target_id = choice.disk_project_id
-                    if target_id is None:
-                        raise RuntimeError("覆盖目标项目标识缺失")
-                    if not await self.autosave.flush_project(self.active_project):
-                        payload.update(
-                            status="failed",
-                            code="PROJECT_FLUSH_FAILED",
-                            message="当前项目未能保存，已取消覆盖",
-                        )
-                        break
+                else:
                     try:
                         project, warning = await self.imports.overwrite_project(
                             pending, target_id
@@ -1083,50 +1023,11 @@ class SocketServer:
                         )
                         break
 
-                    if (
-                        not self.imports.is_active(pending)
-                        or not self._can_commit_switch()
-                    ):
-                        raise RuntimeError("项目切换资格已失效")
-                    await self.activate_project(project)
-                    self._broadcast_library_updated()
-                    if warning is not None:
-                        payload["warning"] = warning
-                    payload.update(
-                        status="completed", project_id=str(project.project_id)
-                    )
-                    break
-
-                if not await self.autosave.flush_project(self.active_project):
-                    payload.update(
-                        status="failed",
-                        code="PROJECT_FLUSH_FAILED",
-                        message="当前项目未能保存，已取消切换",
-                    )
-                    break
-                name = choice.name
-                if name is None:
-                    raise RuntimeError("新建项目名称缺失")
-                try:
-                    project, warning = await self.imports.create_project(
-                        pending, data, name
-                    )
-                except ImportNameConflictError as error:
-                    self._finish_project_switch()
-                    matches = await self.imports.refresh_matches(pending)
-                    prompt.update(
-                        matching_count=len(matches),
-                        matches=[item.model_dump(mode="json") for item in matches],
-                        active_project_id=self._active_disk_project_id(),
-                        code="NAME_CONFLICT",
-                        message=str(error),
-                    )
-                    continue
-
                 if not self.imports.is_active(pending) or not self._can_commit_switch():
                     raise RuntimeError("项目切换资格已失效")
                 await self.activate_project(project)
-                self._broadcast_library_updated()
+                if choice.action != "restore":
+                    self._broadcast_library_updated()
                 if warning is not None:
                     payload["warning"] = warning
                 payload.update(status="completed", project_id=str(project.project_id))
@@ -1762,10 +1663,8 @@ class SocketServer:
             return
 
         # 扫描期间可能切换项目，响应时再读取当前绑定的磁盘标识
-        active = self.active_project
-        disk = active.disk_project if active is not None else None
         payload = library.model_dump(mode="json")
-        payload["active_project_id"] = str(disk.project_id) if disk else None
+        payload["active_project_id"] = self._active_disk_project_id()
         await connection.send_response(request.id, payload)
 
     async def handle_project_get_state(

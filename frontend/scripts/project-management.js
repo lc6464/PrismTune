@@ -87,8 +87,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 	let mutatingProject = false;
 	let listRequestId = 0;
 	let warningProjectId = null;
-	// 正在重命名的目标项目信息与打开弹窗时的活动运行时标识
-	/** @type {{diskId: string, runtimeProjectId: string | null, submitting: boolean} | null} */
+	/** @type {{diskId: string, submitting: boolean} | null} */
 	let renaming = null;
 
 	// 手动保存按运行时项目标识跟踪，避免旧项目迟到结果污染新项目状态
@@ -97,11 +96,9 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 	let saveUncertain = false;
 	let connectionReady = false;
 
-	// 名称随活动项目和项目库变化更新，不随编辑和保存广播重复查询
-	/** @type {{projectId: string, name: string} | null} */
+	// 按磁盘标识匹配项目名，查询期间保留同一对象，避免编辑广播重复请求
+	/** @type {{diskId: string, name: string | null} | null} */
 	let activeName = null;
-	let queriedNameForProjectId = null;
-	let nameQueryId = 0;
 
 	/** 判断当前是否正处于已受理的切换阶段，等待命名期间仍允许编辑和保存旧项目 */
 	function isSwitching() {
@@ -124,7 +121,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		if (!project) {
 			return "未打开项目";
 		}
-		if (activeName && activeName.projectId === project.project_id) {
+		if (activeName?.name && activeName.diskId === client.diskProjectId) {
 			return activeName.name;
 		}
 		return "已打开项目";
@@ -167,34 +164,34 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		saveButton.textContent = manualSaving ? "正在保存" : "保存项目";
 	}
 
-	/** 列表未打开时为获授权连接同步活动项目名称，跳过已有名称或已查询的项目 */
-	async function syncProjectName(project) {
-		if (!project) {
+	/** 只用当前绑定的磁盘项目更新顶栏，忽略切换或解绑前的结果 */
+	function showProjectName(diskId, name) {
+		if (diskId && diskId === client.diskProjectId && name) {
+			activeName = { diskId, name };
+			projectStatus.textContent = name;
+		}
+	}
+
+	/** 列表未打开时按当前磁盘标识补查名称 */
+	async function syncProjectName() {
+		const diskId = client.diskProjectId;
+		if (!diskId) {
 			activeName = null;
-			queriedNameForProjectId = null;
 			return;
 		}
-		if (activeName?.projectId !== project.project_id) {
-			activeName = null;
-		}
-		if (client.save === null || activeName !== null || queriedNameForProjectId === project.project_id) {
+		if (activeName?.diskId === diskId) {
 			return;
 		}
-		queriedNameForProjectId = project.project_id;
-		const queryId = ++nameQueryId;
-		const targetProjectId = project.project_id;
+		const query = { diskId, name: null };
+		activeName = query;
 		try {
 			const library = await connection.request("project.list");
-			if (queryId !== nameQueryId || client.snapshot?.project_id !== targetProjectId) {
-				return;
-			}
-			const current = library.projects.find(item => item.project_id === library.active_project_id);
-			if (current) {
-				activeName = { projectId: targetProjectId, name: current.name };
-				projectStatus.textContent = current.name;
+			if (activeName === query) {
+				const current = library.projects.find(item => item.project_id === diskId);
+				showProjectName(diskId, current?.name);
 			}
 		} catch {
-			// 名称展示为辅助信息，查询失败时保持默认“已打开项目”提示
+			// 查询失败时保持默认提示，待项目库变更或重新打开列表后再同步
 		}
 	}
 
@@ -286,15 +283,11 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 	}
 
 	/** 打开重命名弹窗并预填服务端当前项目名称 */
-	function openRenameDialog(diskId, currentName, isCurrent) {
+	function openRenameDialog(diskId, currentName) {
 		if (opening || mutatingProject || loadingList) {
 			return;
 		}
-		renaming = {
-			diskId,
-			runtimeProjectId: isCurrent ? client.snapshot?.project_id ?? null : null,
-			submitting: false,
-		};
+		renaming = { diskId, submitting: false };
 		renameInput.value = currentName;
 		renameError.textContent = "";
 		renameInput.disabled = false;
@@ -316,13 +309,9 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 	}
 
 	/** 结束打开项目的成功等待并关闭列表弹窗 */
-	function finishOpen(message, projectId = null, projectName = null) {
-		if (projectId && projectName) {
-			activeName = { projectId, name: projectName };
-			queriedNameForProjectId = projectId;
-			if (client.snapshot?.project_id === projectId) {
-				projectStatus.textContent = projectName;
-			}
+	function finishOpen(message, projectId) {
+		if (client.snapshot?.project_id === projectId) {
+			showProjectName(opening.diskId, opening.name);
 		}
 		opening = null;
 		listRefreshPending = false;
@@ -353,7 +342,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 			return;
 		}
 		if (payload.status === "completed") {
-			finishOpen(`已打开项目：${opening.name}`, payload.project_id, opening.name);
+			finishOpen(`已打开项目：${opening.name}`, payload.project_id);
 		} else {
 			failOpen(payload.message || "打开项目失败，请稍后重试");
 		}
@@ -368,8 +357,10 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		}
 		listRefreshPending = false;
 		const requestId = ++listRequestId;
-		nameQueryId += 1;
-		queriedNameForProjectId = null;
+		// 列表返回的摘要优先，忽略此前仍在等待的名称查询
+		if (activeName?.name === null) {
+			activeName = null;
+		}
 		loadingList = true;
 		projectsSummary.textContent = "正在读取项目库...";
 		projectsEmpty.hidden = true;
@@ -388,11 +379,9 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 					projectsError.textContent = "待删除项目已变化，已取消本次确认，请重新核对项目列表";
 				}
 			}
-			const activeSummary = library.projects.find(item => item.project_id === library.active_project_id);
-			if (activeSummary && client.snapshot) {
-				activeName = { projectId: client.snapshot.project_id, name: activeSummary.name };
-				queriedNameForProjectId = client.snapshot.project_id;
-				projectStatus.textContent = activeSummary.name;
+			const activeSummary = library.projects.find(item => item.project_id === client.diskProjectId);
+			if (activeSummary) {
+				showProjectName(activeSummary.project_id, activeSummary.name);
 			}
 
 			const used = library.projects.length + library.unavailable.length;
@@ -418,7 +407,6 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 				for (const actionButton of [openItem, renameItem, deleteItem]) {
 					actionButton.dataset.diskProjectId = item.project_id;
 					actionButton.dataset.projectName = item.name;
-					actionButton.dataset.isCurrent = String(isCurrent);
 				}
 				projectsList.append(fragment);
 			}
@@ -469,7 +457,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 				return;
 			}
 			if (result.status === "already_open") {
-				finishOpen(`已是当前项目：${task.name}`, result.project_id, task.name);
+				finishOpen(`已是当前项目：${task.name}`, result.project_id);
 				return;
 			}
 			task.id = result.open_id;
@@ -567,7 +555,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 			loadingList = false;
 			listRefreshPending = false;
 			activeName = null;
-			syncProjectName(client.snapshot);
+			syncProjectName();
 		}
 	}
 	projectsClose.addEventListener("click", closeProjectList);
@@ -586,7 +574,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		if (action === "open") {
 			openProject(diskProjectId, projectName);
 		} else if (action === "rename") {
-			openRenameDialog(diskProjectId, projectName, target.dataset.isCurrent === "true");
+			openRenameDialog(diskProjectId, projectName);
 		} else if (action === "delete") {
 			openConfirmDialog({
 				title: "确认删除项目",
@@ -636,11 +624,7 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 				return;
 			}
 			const updated = result.project;
-			if (task.runtimeProjectId && client.snapshot?.project_id === task.runtimeProjectId) {
-				activeName = { projectId: client.snapshot.project_id, name: updated.name };
-				queriedNameForProjectId = client.snapshot.project_id;
-				projectStatus.textContent = updated.name;
-			}
+			showProjectName(updated.project_id, updated.name);
 			if (result.warning?.message) {
 				warningProjectId = client.snapshot?.project_id ?? null;
 				creationWarning.textContent = result.warning.message;
@@ -909,10 +893,9 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 		if (message.event === "project.library_updated") {
 			if (projectsDialog.open) {
 				loadProjectList();
-			} else if (!mutatingProject && client.snapshot && client.save !== null && !isSwitching()) {
-				queriedNameForProjectId = null;
+			} else if (!mutatingProject && client.diskProjectId && !isSwitching()) {
 				activeName = null;
-				syncProjectName(client.snapshot);
+				syncProjectName();
 			}
 			return;
 		}
@@ -964,12 +947,8 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 			case "completed": {
 				const chosenName = active.targetName || name.value.trim();
 				const action = active.action ?? "create";
-				if (chosenName) {
-					activeName = { projectId: payload.project_id, name: chosenName };
-					queriedNameForProjectId = payload.project_id;
-					if (client.snapshot?.project_id === payload.project_id) {
-						projectStatus.textContent = chosenName;
-					}
+				if (client.snapshot?.project_id === payload.project_id) {
+					showProjectName(client.diskProjectId, chosenName);
 				}
 				warningProjectId = payload.project_id;
 				creationWarning.textContent = payload.warning?.message ?? "";
@@ -1016,15 +995,13 @@ export function initializeProjectManagement({ connection, client, onStateChange 
 				loadProjectList();
 			}
 		} else if (!isSwitching()) {
-			syncProjectName(project);
+			syncProjectName();
 		}
 		syncSaveUi();
 	});
 	connection.addEventListener("statuschange", () => {
 		connectionReady = false;
 		listRequestId += 1;
-		nameQueryId += 1;
-		queriedNameForProjectId = null;
 		activeName = null;
 		loadingList = false;
 		listRefreshPending = false;
