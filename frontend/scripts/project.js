@@ -79,7 +79,7 @@ export class ProjectClient extends EventTarget {
 		return this.#save;
 	}
 
-	/** 切换前等待已登记的编辑，失败或换图时由调用方取消本次切换 */
+	/** 切换项目或启动对话前等候已登记的编辑，失败或换图时中止后续操作 */
 	async waitForEdits() {
 		const session = this.#session;
 		if (!session) {

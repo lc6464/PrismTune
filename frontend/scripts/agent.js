@@ -135,6 +135,8 @@ export function initializeAgent(client, connection) {
 		notice = "";
 		update();
 		try {
+			// 本页已锁定新输入，先提交排队的调节，让首帧包含用户最后的修改
+			await client.waitForEdits();
 			// 浏览器锁覆盖登记、请求和终态归档，避免另一标签页删除正在写入的末轮
 			await withAgentSession(target, async () => {
 				if (turn !== pending || !ready) {

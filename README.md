@@ -15,7 +15,7 @@ python -m venv .venv
 
 访问 `http://localhost:6127/`；局域网联调使用 `--host 0.0.0.0`。保持单 worker，依赖统一维护在 `pyproject.toml`。
 
-通过 Agent 面板填写接口地址、模型名称和 API Key。默认使用 DeepSeek 官方 `deepseek-flash`，自定义接口应兼容 Chat Completions、Thinking 和图像工具消息。对话按项目保存于当前浏览器，密钥只在当前标签页保留。
+通过 Agent 面板填写接口地址、模型名称和 API Key。默认使用 DeepSeek 官方 `deepseek-flash`，自定义接口应兼容 Chat Completions、Thinking 和图像工具消息。对话按原图保存于当前浏览器，密钥只在当前标签页保留。
 
 反代到子目录（如 `/PrismTune/`）时，反代应当剥离该前缀后转发 HTTP 与 WebSocket，建议将 `/PrismTune` 重定向到 `/PrismTune/`。应用默认使用相对 URL，需要 FastAPI 文档等框架功能生成带前缀的 URL 时，可添加 Uvicorn 参数 `--root-path /PrismTune`。
 
